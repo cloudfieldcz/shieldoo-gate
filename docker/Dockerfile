@@ -69,11 +69,11 @@ RUN CGO_ENABLED=1 GOOS=linux go build \
 # and fails the build on mismatch — see docs/development/ci.md.
 # Trivy < 0.66 cannot decode CycloneDX 1.6 SBOMs; shdg's `trivy fs --format
 # cyclonedx` (no explicit spec version requested) emits CycloneDX 1.7 on both
-# 0.72.0 and this 0.76.2 pin (verified directly against real output — Trivy
+# 0.72.0 and this 0.77.0 pin (verified directly against real output — Trivy
 # picks the spec version, shdg does not request one), so the gate must run a
 # Trivy that can decode at least 1.6+ or every push-from-CI scan will
 # silently fall back to OSV-only and miss CVSS-derived severities.
-FROM aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb AS trivy
+FROM aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS trivy
 
 # Stage 3: Runtime image
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
