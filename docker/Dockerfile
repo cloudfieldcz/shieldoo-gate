@@ -93,7 +93,14 @@ COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 COPY --from=go-builder /shieldoo-gate /usr/local/bin/shieldoo-gate
 COPY --from=ui-builder /ui/dist /var/www/shieldoo-gate/ui
 
-RUN addgroup -S sgw && adduser -S sgw -G sgw \
+# sgw must be uid 100 / gid 101, identical to scanner-bridge/Dockerfile: the
+# two containers share /tmp (bridge-socket volume) and the gate writes 0600
+# artifacts there for the bridge to read. busybox 1.37.0-r32 added a `klogd`
+# account on 100/101, so an unpinned `adduser -S` silently drifted to 101/102.
+RUN for u in $(awk -F: '$3==100{print $1}' /etc/passwd); do deluser "$u"; done \
+ && for g in $(awk -F: '$3==101{print $1}' /etc/group); do delgroup "$g"; done \
+ && addgroup -S -g 101 sgw && adduser -S -u 100 -G sgw sgw \
+ && test "$(id -u sgw):$(id -g sgw)" = "100:101" \
  && mkdir -p /var/lib/shieldoo-gate /var/cache/shieldoo-gate /var/cache/trivy /var/log/shieldoo-gate \
  && chown sgw:sgw /var/lib/shieldoo-gate /var/cache/shieldoo-gate /var/cache/trivy /var/log/shieldoo-gate
 USER sgw
