@@ -26,7 +26,7 @@ const (
 	// this: the "Trivy version parity" step in .github/workflows/ci.yml
 	// greps both files and fails the build if the versions disagree. See
 	// docs/development/ci.md ("Trivy version lockstep").
-	trivyVersion = "0.76.2"
+	trivyVersion = "0.77.0"
 
 	// defaultTrivyBaseURL is the GitHub releases host. Override via the second
 	// arg to ensureTrivy in tests.
@@ -41,16 +41,16 @@ const (
 //
 // IMPLEMENTER: replace the placeholders below with real values from
 //
-//	curl -L https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_checksums.txt
+//	curl -L https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt
 //
 // A unit test (TestExpectedChecksums_AllPinned) FAILS the build if any value
 // is missing or still starts with the placeholder, so the placeholder cannot
 // ship to production.
 var expectedChecksums = map[string]string{
-	"trivy_0.76.2_Linux-64bit.tar.gz": "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf",
-	"trivy_0.76.2_Linux-ARM64.tar.gz": "ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3",
-	"trivy_0.76.2_macOS-64bit.tar.gz": "e08bb9ea449ecf66c6bfb03cbb8697c503ff33d35fc585c9747e3eaeb7ed4c7b",
-	"trivy_0.76.2_macOS-ARM64.tar.gz": "ae7ea358326960406b703c77b2ac490190797d80b306b5b50c2a27221da0a5b8",
+	"trivy_0.77.0_Linux-64bit.tar.gz": "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6",
+	"trivy_0.77.0_Linux-ARM64.tar.gz": "fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595",
+	"trivy_0.77.0_macOS-64bit.tar.gz": "80418b41b3371b2013a28d438f6051e0d430ba6619a71efb4bcb423b367fdfd7",
+	"trivy_0.77.0_macOS-ARM64.tar.gz": "83a0ed9b360e31c07b9bdfed3dadea01136f83fbe3b7f6f57112b2aa033783c5",
 }
 
 // ErrUnsupportedPlatform is returned when shdg runs on a (GOOS, GOARCH) for
@@ -243,11 +243,11 @@ func extractTrivyBinary(tarPath, target string) error {
 		//   2. exact-name match (not filepath.Base — `subdir/trivy` is skipped)
 		//   3. only regular files (no symlinks / hardlinks / devices)
 		//   4. per-entry size cap (400 MiB). Measured raw trivy binary sizes
-		//      at the 0.76.2 pin: Linux-64bit 176,386,208 B (~168.2 MiB),
-		//      Linux-ARM64 163,184,800 B (~155.6 MiB), macOS-64bit
-		//      180,501,536 B (~172.1 MiB, the largest), macOS-ARM64
-		//      168,530,818 B (~160.7 MiB) — measured directly by extracting
-		//      each release tarball, not estimated. 400 MiB leaves ~228 MiB
+		//      at the 0.77.0 pin: Linux-64bit 177,332,384 B (~169.1 MiB),
+		//      Linux-ARM64 164,036,768 B (~156.4 MiB), macOS-64bit
+		//      181,503,600 B (~173.1 MiB, the largest), macOS-ARM64
+		//      169,453,970 B (~161.6 MiB) — measured directly by extracting
+		//      each release tarball, not estimated. 400 MiB leaves ~227 MiB
 		//      of headroom over the largest (the cap is ~2.3x that binary),
 		//      versus the previous 200 MiB cap's ~35 MiB (~18% headroom) —
 		//      the old comment's "~150 MB raw" baseline was stale and the
