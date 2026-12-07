@@ -51,7 +51,7 @@ GATE_HOST_HEALTH="http://localhost:18080/api/v1/health"
 # bump tag + amd64 digest + package.json together. A minor bump ships a new
 # bundled Chromium revision, so leaving the image behind fails every test with
 # "browserType.launch: Executable doesn't exist at /ms-playwright/...".
-PW_IMAGE="mcr.microsoft.com/playwright:v1.65.1-jammy@sha256:6432732f927534b06dd1d25f88cd354d03951010001a9083487d88a233628dba"
+PW_IMAGE="mcr.microsoft.com/playwright:v1.65.2-jammy@sha256:df39c10b10cab1a83daf267b5455e09fd3813b172f581413b6823fbab9580bf1"
 
 UPDATE_ARG=""
 KEEP_STACK=false
