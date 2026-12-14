@@ -124,6 +124,83 @@ func TestNuGetAdapter_Passthrough_RepositorySignatures_Returns200(t *testing.T) 
 	assert.Contains(t, w.Body.String(), "allRepositorySigned")
 }
 
+// vulnerabilityIndexBody mimics api.nuget.org/v3/vulnerabilities/index.json,
+// which references its data pages by absolute upstream URL.
+func vulnerabilityIndexBody(upstreamBase string) string {
+	return `[{"@name":"base","@id":"` + upstreamBase + `/v3-vulnerabilities/2026.12.12.05.31.20/vulnerability.base.json","@updated":"2026-12-12T05:31:20Z"},` +
+		`{"@name":"update","@id":"` + upstreamBase + `/v3-vulnerabilities/2026.12.12.05.31.20/2026.12.12.05.31.20/vulnerability.update.json","@updated":"2026-12-12T05:31:20Z"}]`
+}
+
+func TestNuGetAdapter_VulnerabilityIndex_RewritesUpstreamURLs(t *testing.T) {
+	var upstreamBase, upstreamPath string
+
+	a, upstream := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(vulnerabilityIndexBody(upstreamBase)))
+	})
+	upstreamBase = upstream.URL
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/vulnerabilities/index.json", nil)
+	req.Host = "proxy.example.com"
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "/v3/vulnerabilities/index.json", upstreamPath)
+	body := w.Body.String()
+	// The NuGet client follows these URLs for the audit data — they must go
+	// through the proxy, never directly to upstream.
+	assert.NotContains(t, body, upstreamBase, "upstream base URL must not appear in rewritten response")
+	assert.Contains(t, body, "http://proxy.example.com/v3-vulnerabilities/2026.12.12.05.31.20/vulnerability.base.json")
+	assert.Contains(t, body, "http://proxy.example.com/v3-vulnerabilities/2026.12.12.05.31.20/2026.12.12.05.31.20/vulnerability.update.json")
+	assert.Equal(t, fmt.Sprintf("%d", len(body)), w.Header().Get("Content-Length"))
+}
+
+func TestNuGetAdapter_VulnerabilityIndex_BehindTLSProxy_RewritesToHTTPS(t *testing.T) {
+	var upstreamBase string
+
+	a, upstream := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(vulnerabilityIndexBody(upstreamBase)))
+	})
+	upstreamBase = upstream.URL
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/vulnerabilities/index.json", nil)
+	req.Host = "proxy.example.com"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	assert.NotContains(t, body, upstreamBase)
+	assert.Contains(t, body, "https://proxy.example.com/v3-vulnerabilities/2026.12.12.05.31.20/vulnerability.base.json")
+}
+
+func TestNuGetAdapter_Passthrough_VulnerabilityData_RelaysUpstreamBody(t *testing.T) {
+	const page = `[{"contoso.lib":[{"url":"https://github.com/advisories/GHSA-xxxx","severity":2,"versions":"(, 1.2.3)"}]}]`
+	var upstreamPath string
+
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(page))
+	})
+
+	const path = "/v3-vulnerabilities/2026.12.12.05.31.20/vulnerability.base.json"
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, path, upstreamPath)
+	assert.Equal(t, page, w.Body.String())
+}
+
 func TestNuGetAdapter_ServiceIndex_StripsRepositorySignatures_OverHTTP(t *testing.T) {
 	var upstreamBase string
 
