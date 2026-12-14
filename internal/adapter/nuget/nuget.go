@@ -128,11 +128,31 @@ func (a *NuGetAdapter) buildRouter() http.Handler {
 	// Route: /v3-flatcontainer/{id}/{version}/{id}.{version}.nupkg
 	r.Get("/v3-flatcontainer/{id}/{version}/{filename}", a.handleNupkgDownload)
 
+	// Vulnerability index (VulnerabilityInfo resource, used by NuGetAudit).
+	// It lists absolute URLs of the vulnerability data pages, so it must be
+	// rewritten like the service index or the client fetches them directly
+	// from upstream, bypassing the proxy.
+	r.Get(vulnerabilityIndexPath, a.handleVulnerabilityIndex)
+
 	// Catch-all for additional NuGet V3 resources (repository-signatures,
-	// vulnerability info, etc.) — proxy to upstream without scanning.
+	// vulnerability data pages, etc.) — proxy to upstream without scanning.
 	r.Get("/*", a.handlePassthrough)
 
 	return r
+}
+
+// vulnerabilityIndexPath is the path of the NuGet VulnerabilityInfo resource
+// advertised by the upstream service index.
+const vulnerabilityIndexPath = "/v3/vulnerabilities/index.json"
+
+// handleVulnerabilityIndex proxies the NuGet vulnerability index, rewriting the
+// absolute upstream URLs of the vulnerability data pages (base/update) to the
+// proxy origin. Without the rewrite the NuGet client (NuGetAudit, on by default
+// since .NET 8) downloads the pages straight from upstream, which fails with
+// NU1900 in environments where only the proxy is reachable. The pages
+// themselves are relayed by handlePassthrough under /v3-vulnerabilities/.
+func (a *NuGetAdapter) handleVulnerabilityIndex(w http.ResponseWriter, r *http.Request) {
+	a.proxyUpstreamRewrite(w, r, vulnerabilityIndexPath)
 }
 
 // handleServiceIndex proxies the NuGet V3 service index, rewriting upstream
@@ -362,7 +382,9 @@ func (a *NuGetAdapter) tryServeRegistration(w http.ResponseWriter, r *http.Reque
 
 // handlePassthrough proxies unrecognized NuGet API paths to upstream.
 // This handles ancillary resources like repository-signatures, vulnerability
-// info, and other V3 endpoints that don't need scanning.
+// data pages, and other V3 endpoints that don't need scanning. The response
+// body is relayed verbatim — a document that embeds absolute upstream URLs
+// needs its own rewriting route (see handleVulnerabilityIndex).
 // Only paths starting with known NuGet V3 prefixes are allowed.
 func (a *NuGetAdapter) handlePassthrough(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path

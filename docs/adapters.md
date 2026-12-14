@@ -243,6 +243,8 @@ npm config set registry http://shieldoo-gate:4873/
 | `GET` | `/v3/index.json` | Service index — lists available API resources |
 | `GET` | `/v3/registration/{id}/index.json` | Package metadata — registration page |
 | `GET` | `/v3-flatcontainer/{id}/{version}/{filename}` | **Download .nupkg** — triggers scan if not cached |
+| `GET` | `/v3/vulnerabilities/index.json` | Vulnerability index (`VulnerabilityInfo`) — data page URLs rewritten to the proxy |
+| `GET` | `/v3/*`, `/v3-index/*`, `/v3-vulnerabilities/*` | Passthrough for ancillary resources (repository signatures, vulnerability data pages) — relayed verbatim, never a `.nupkg` |
 
 ### How It Works
 
@@ -251,6 +253,8 @@ npm config set registry http://shieldoo-gate:4873/
 2. **Registration requests** are proxied and rewritten similarly.
 
 3. **Package downloads** (`/v3-flatcontainer/...`) trigger scanning. The adapter extracts the package ID, version, and filename, downloads the `.nupkg` file, scans it, and either serves or blocks it.
+
+4. **Vulnerability audit data** (`NuGetAudit`, enabled by default since .NET 8) also flows through the proxy. The client reads `/v3/vulnerabilities/index.json`, which lists the absolute URLs of the `vulnerability.base.json` / `vulnerability.update.json` data pages. The adapter rewrites those URLs to the proxy origin (same rule as the service index) and relays the pages themselves through the `/v3-vulnerabilities/` passthrough. A build host therefore needs network access to the proxy only — without the rewrite, `dotnet restore` in an egress-restricted environment fails with `NU1900` (*Error occurred while getting package vulnerability data*) because the client tries to reach `api.nuget.org` directly.
 
 ### Multi-Upstream Indexes
 
