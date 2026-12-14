@@ -101,8 +101,16 @@ Two structural problems made remediation harder than it should be:
    those two lines is itself a signal that one of them was missed.
 
    Bumping the Go patch level is done in lockstep across all **seven**
-   locations. The current target is **1.27.4** (go1.27.4, released 2026-11-10,
-   carries security fixes to cgo, the go command, the compiler, the linker and
+   locations. The current target is **1.27.5** (go1.27.5, released 2026-12-08,
+   carries the stdlib fixes for GO-2026-7052 (net/http/httputil `ReverseProxy`
+   trailers, including the bundled net/http/internal/http2), GO-2026-7051
+   (net/http IDNA processing), GO-2026-7049 (net/http HTTPS-proxy HTTP/2
+   connection pooling), GO-2026-7039 (mime/multipart), GO-2026-7038
+   (encoding/json) and GO-2026-7037 (media type parsing in net/http,
+   net/http/httputil and mime/multipart); GO-2026-7052 and GO-2026-7051 also
+   affect `golang.org/x/net` before v0.64.0, so that module moves to v0.65.0 in
+   the same change; previously 1.27.4, released 2026-11-10, which carried
+   security fixes to cgo, the go command, the compiler, the linker and
    net/http; previously 1.27.3, which carried the go1.27.2 fixes for
    GO-2026-6613 (net/http) and the bundled net/http/internal/http2 copy of
    GO-2026-6617 / GO-2026-6612; previously 1.27.0, which carried the go1.26.6 stdlib
