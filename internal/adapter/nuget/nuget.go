@@ -148,9 +148,10 @@ const vulnerabilityIndexPath = "/v3/vulnerabilities/index.json"
 // handleVulnerabilityIndex proxies the NuGet vulnerability index, rewriting the
 // absolute upstream URLs of the vulnerability data pages (base/update) to the
 // proxy origin. Without the rewrite the NuGet client (NuGetAudit, on by default
-// since .NET 8) downloads the pages straight from upstream, which fails with
-// NU1900 in environments where only the proxy is reachable. The pages
-// themselves are relayed by handlePassthrough under /v3-vulnerabilities/.
+// since .NET 8) downloads the pages straight from upstream. Where only the
+// proxy is reachable that download fails: restore emits warning NU1900 and
+// skips the vulnerability audit (an error only under warnings-as-errors). The
+// pages themselves are relayed by handlePassthrough under /v3-vulnerabilities/.
 func (a *NuGetAdapter) handleVulnerabilityIndex(w http.ResponseWriter, r *http.Request) {
 	a.proxyUpstreamRewrite(w, r, vulnerabilityIndexPath)
 }
