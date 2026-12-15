@@ -1,9 +1,12 @@
 package nuget_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -199,6 +202,225 @@ func TestNuGetAdapter_Passthrough_VulnerabilityData_RelaysUpstreamBody(t *testin
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, path, upstreamPath)
 	assert.Equal(t, page, w.Body.String())
+}
+
+// nugetOrgRegistrationHives are the registration hives api.nuget.org advertises
+// as RegistrationsBaseUrl resources in its service index.
+var nugetOrgRegistrationHives = []string{
+	"registration5-semver1",
+	"registration5-gz-semver1",
+	"registration5-gz-semver2",
+}
+
+// registrationIndexBody mimics a paged api.nuget.org registration index: the
+// pages are not inlined, the client fetches each one by its absolute @id.
+func registrationIndexBody(upstreamBase, hive string) string {
+	base := upstreamBase + "/v3/" + hive + "/dotnet-ef"
+	return `{"@id":"` + base + `/index.json","count":2,"items":[` +
+		`{"@id":"` + base + `/page/0.0.1-alpha/3.1.27.json","count":64,"lower":"0.0.1-alpha","upper":"3.1.27"},` +
+		`{"@id":"` + base + `/page/10.0.1/11.0.1.json","count":28,"lower":"10.0.1","upper":"11.0.1"}]}`
+}
+
+// registrationPageBody mimics one api.nuget.org registration page holding a
+// single leaf. Page, leaf, catalog entry and packageContent are all absolute
+// upstream URLs; projectUrl is a third-party link that must stay untouched.
+func registrationPageBody(upstreamBase, hive string) string {
+	base := upstreamBase + "/v3/" + hive + "/dotnet-ef"
+	return `{"@id":"` + base + `/page/10.0.1/11.0.1.json","count":1,"parent":"` + base + `/index.json","lower":"10.0.1","upper":"11.0.1","items":[` +
+		`{"@id":"` + base + `/11.0.1.json","@type":"Package",` +
+		`"catalogEntry":{"@id":"` + upstreamBase + `/v3/catalog0/data/2026.12.08.18.35.59/dotnet-ef.11.0.1.json","id":"dotnet-ef","version":"11.0.1","projectUrl":"https://docs.microsoft.com/ef/core/"},` +
+		`"packageContent":"` + upstreamBase + `/v3-flatcontainer/dotnet-ef/11.0.1/dotnet-ef.11.0.1.nupkg",` +
+		`"registration":"` + base + `/index.json"}]}`
+}
+
+// registrationLeafBody mimics an api.nuget.org registration leaf.
+func registrationLeafBody(upstreamBase, hive string) string {
+	base := upstreamBase + "/v3/" + hive + "/dotnet-ef"
+	return `{"@id":"` + base + `/11.0.1.json","@type":["Package","http://schema.nuget.org/catalog#Permalink"],` +
+		`"catalogEntry":"` + upstreamBase + `/v3/catalog0/data/2026.12.08.18.35.59/dotnet-ef.11.0.1.json","listed":true,` +
+		`"packageContent":"` + upstreamBase + `/v3-flatcontainer/dotnet-ef/11.0.1/dotnet-ef.11.0.1.nupkg",` +
+		`"registration":"` + base + `/index.json"}`
+}
+
+func TestNuGetAdapter_RegistrationHive_Index_RewritesPageURLs(t *testing.T) {
+	for _, hive := range nugetOrgRegistrationHives {
+		t.Run(hive, func(t *testing.T) {
+			var upstreamBase, upstreamPath string
+
+			a, upstream := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+				upstreamPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(registrationIndexBody(upstreamBase, hive)))
+			})
+			upstreamBase = upstream.URL
+
+			path := "/v3/" + hive + "/dotnet-ef/index.json"
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Host = "proxy.example.com"
+			w := httptest.NewRecorder()
+			a.ServeHTTP(w, req)
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, path, upstreamPath)
+			body := w.Body.String()
+			assert.NotContains(t, body, upstreamBase, "upstream base URL must not appear in rewritten response")
+			assert.Contains(t, body, "http://proxy.example.com/v3/"+hive+"/dotnet-ef/page/0.0.1-alpha/3.1.27.json")
+			assert.Contains(t, body, "http://proxy.example.com/v3/"+hive+"/dotnet-ef/page/10.0.1/11.0.1.json")
+			assert.Equal(t, strconv.Itoa(len(body)), w.Header().Get("Content-Length"))
+		})
+	}
+}
+
+func TestNuGetAdapter_RegistrationHive_Page_RewritesLeafAndPackageContentURLs(t *testing.T) {
+	const hive = "registration5-gz-semver2"
+	var upstreamBase, upstreamPath string
+
+	a, upstream := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(registrationPageBody(upstreamBase, hive)))
+	})
+	upstreamBase = upstream.URL
+
+	const path = "/v3/" + hive + "/dotnet-ef/page/10.0.1/11.0.1.json"
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Host = "proxy.example.com"
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, path, upstreamPath)
+	body := w.Body.String()
+	assert.NotContains(t, body, upstreamBase, "upstream base URL must not appear in rewritten response")
+	assert.Contains(t, body, `"@id":"http://proxy.example.com/v3/`+hive+`/dotnet-ef/11.0.1.json"`)
+	// packageContent must land on the scanned flat-container download route.
+	assert.Contains(t, body, `"packageContent":"http://proxy.example.com/v3-flatcontainer/dotnet-ef/11.0.1/dotnet-ef.11.0.1.nupkg"`)
+	assert.Contains(t, body, `"projectUrl":"https://docs.microsoft.com/ef/core/"`, "third-party links must stay untouched")
+	// No @id / packageContent may point at a foreign host or off the scanned route.
+	require.NoError(t, adapter.AssertNoForeignNuGetDownloadURLs(w.Body.Bytes(), "proxy.example.com"))
+}
+
+func TestNuGetAdapter_RegistrationHive_Leaf_RewritesPackageContentURL(t *testing.T) {
+	const hive = "registration5-gz-semver2"
+	var upstreamBase string
+
+	a, upstream := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(registrationLeafBody(upstreamBase, hive)))
+	})
+	upstreamBase = upstream.URL
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/"+hive+"/dotnet-ef/11.0.1.json", nil)
+	req.Host = "proxy.example.com"
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	assert.NotContains(t, body, upstreamBase, "upstream base URL must not appear in rewritten response")
+	assert.Contains(t, body, `"packageContent":"http://proxy.example.com/v3-flatcontainer/dotnet-ef/11.0.1/dotnet-ef.11.0.1.nupkg"`)
+	require.NoError(t, adapter.AssertNoForeignNuGetDownloadURLs(w.Body.Bytes(), "proxy.example.com"))
+}
+
+func TestNuGetAdapter_RegistrationHive_BehindTLSProxy_RewritesToHTTPS(t *testing.T) {
+	const hive = "registration5-gz-semver2"
+	var upstreamBase string
+
+	a, upstream := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(registrationIndexBody(upstreamBase, hive)))
+	})
+	upstreamBase = upstream.URL
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/"+hive+"/dotnet-ef/index.json", nil)
+	req.Host = "nuget.gate.example.com"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	assert.NotContains(t, body, upstreamBase)
+	assert.Contains(t, body, "https://nuget.gate.example.com/v3/"+hive+"/dotnet-ef/page/10.0.1/11.0.1.json")
+}
+
+// api.nuget.org stores the -gz- hives as gzip blobs and answers with
+// Content-Encoding: gzip (plus a Content-MD5 of the compressed bytes) whatever
+// the request's Accept-Encoding. The rewrite must work on the decoded JSON and
+// must not relay headers that describe the compressed upstream bytes.
+func TestNuGetAdapter_RegistrationHive_GzipUpstream_RewritesDecodedBody(t *testing.T) {
+	const hive = "registration5-gz-semver2"
+	var upstreamBase string
+
+	a, upstream := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		_, _ = zw.Write([]byte(registrationPageBody(upstreamBase, hive)))
+		_ = zw.Close()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-MD5", "OIliFtyu4UzE1dShCK8TIA==")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("ETag", "0x8DF555B0A81B077")
+		w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf.Bytes())
+	})
+	upstreamBase = upstream.URL
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/"+hive+"/dotnet-ef/page/10.0.1/11.0.1.json", nil)
+	req.Host = "proxy.example.com"
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	body := w.Body.String()
+	// Plain, rewritten JSON — not the gzip bytes.
+	assert.NotContains(t, body, upstreamBase, "upstream base URL must not appear in rewritten response")
+	assert.Contains(t, body, `"packageContent":"http://proxy.example.com/v3-flatcontainer/dotnet-ef/11.0.1/dotnet-ef.11.0.1.nupkg"`)
+	require.NoError(t, adapter.AssertNoForeignNuGetDownloadURLs(w.Body.Bytes(), "proxy.example.com"))
+
+	assert.Empty(t, w.Header().Get("Content-Encoding"), "body is served decoded")
+	assert.Empty(t, w.Header().Get("Content-MD5"), "digest of the upstream bytes no longer matches")
+	assert.Empty(t, w.Header().Get("Accept-Ranges"))
+	assert.Equal(t, strconv.Itoa(len(body)), w.Header().Get("Content-Length"))
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	assert.Equal(t, "0x8DF555B0A81B077", w.Header().Get("ETag"))
+}
+
+func TestNuGetAdapter_RegistrationHive_UpstreamNotFound_Relays404(t *testing.T) {
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/registration5-gz-semver2/no-such-package/index.json", nil)
+	req.Host = "proxy.example.com"
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code)
+}
+
+// The registration rewrite must not widen the passthrough: a .nupkg path under a
+// registration hive is still refused before any upstream request.
+func TestNuGetAdapter_RegistrationHive_NupkgPath_Returns404WithoutUpstreamCall(t *testing.T) {
+	upstreamCalled := false
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/registration5-gz-semver2/dotnet-ef/dotnet-ef.11.0.1.nupkg", nil)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code)
+	assert.False(t, upstreamCalled, "passthrough must refuse .nupkg before contacting upstream")
 }
 
 func TestNuGetAdapter_ServiceIndex_StripsRepositorySignatures_OverHTTP(t *testing.T) {

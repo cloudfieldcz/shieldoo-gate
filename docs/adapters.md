@@ -241,16 +241,17 @@ npm config set registry http://shieldoo-gate:4873/
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/v3/index.json` | Service index — lists available API resources |
-| `GET` | `/v3/registration/{id}/index.json` | Package metadata — registration page |
+| `GET` | `/v3/registration/{id}/index.json` | Package metadata — registration index, multi-index fan-out entry point (see [Multi-Upstream Indexes](#multi-upstream-indexes-2)) |
+| `GET` | `/v3/registration*/…` (any other registration path, e.g. `/v3/registration5-gz-semver2/{id}/index.json`, `…/{id}/page/{lower}/{upper}.json`, `…/{id}/{version}.json`) | Package metadata under the default upstream's own registration hives — index, pages and leaves, upstream URLs rewritten to the proxy |
 | `GET` | `/v3-flatcontainer/{id}/{version}/{filename}` | **Download .nupkg** — triggers scan if not cached |
 | `GET` | `/v3/vulnerabilities/index.json` | Vulnerability index (`VulnerabilityInfo`) — data page URLs rewritten to the proxy |
-| `GET` | `/v3/*`, `/v3-index/*`, `/v3-vulnerabilities/*`, `/v3-flatcontainer/*` (paths other than the download route above) | Passthrough for ancillary resources (repository signatures, vulnerability data pages, the flat-container version list `/v3-flatcontainer/{id}/index.json`) — relayed verbatim and unscanned, never a `.nupkg` |
+| `GET` | `/v3/*`, `/v3-index/*`, `/v3-vulnerabilities/*`, `/v3-flatcontainer/*` (paths other than the routes above) | Passthrough for ancillary resources (repository signatures, vulnerability data pages, the flat-container version list `/v3-flatcontainer/{id}/index.json`) — relayed verbatim and unscanned, never a `.nupkg` |
 
 ### How It Works
 
 1. **Service index** (`/v3/index.json`) is rewritten to point resource URLs at the local proxy instead of `api.nuget.org`.
 
-2. **Registration requests** are proxied and rewritten similarly.
+2. **Registration requests** are proxied and rewritten similarly. The client takes the registration base from the service index (`RegistrationsBaseUrl`), so against `api.nuget.org` it asks for `/v3/registration5-semver1/…`, `/v3/registration5-gz-semver1/…` or `/v3/registration5-gz-semver2/…` — never for the gate's own `/v3/registration/{id}/index.json` route. A registration index lists its pages, a page its leaves, and every leaf its `packageContent` download, all by absolute upstream URL. The adapter therefore rewrites every document under `/v3/registration*/` (index, pages, leaves) to the proxy origin: sub-pages are fetched through the proxy, and `packageContent` lands on the scanned `/v3-flatcontainer/{id}/{version}/{filename}` route instead of pointing at upstream. The `-gz-` hives are served gzip-encoded by upstream regardless of `Accept-Encoding`; the adapter rewrites the decoded JSON and serves it uncompressed, without the upstream `Content-MD5` / `Accept-Ranges` headers that describe the original bytes. Without the rewrite, a client that reads registration metadata — `dotnet tool restore` / `dotnet tool install`, which resolve the tool version from the registration pages, whereas a plain `dotnet restore` uses only the flat container — connects to `api.nuget.org` directly and fails in an egress-restricted environment (`The SSL connection could not be established` or a similar connection error). The typosquat pre-scan runs on the `/v3/registration/{id}/index.json` route and on every `.nupkg` download, not on these hive paths.
 
 3. **Package downloads** (`/v3-flatcontainer/...`) trigger scanning. The adapter extracts the package ID, version, and filename, downloads the `.nupkg` file, scans it, and either serves or blocks it.
 
@@ -265,7 +266,8 @@ the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32]
   fans out across indexes with ordered fallback + `packages` glob scoping; a
   scoped-miss is a hard **404** + namespaced `BLOCKED` audit. The **service index**
   (`/v3/index.json`) is served from the **default** only — it is index-wide, not
-  per-package.
+  per-package. The registration hives it advertises (`/v3/registration5-*/` on
+  nuget.org) are likewise served from the **default** only, with no fan-out.
 - **Download.** The flat-container route carries the id, so the serving index is
   recovered by re-resolution; artifacts store under `nuget__<index>`.
 - **Fail-closed rewrite.** The default index keeps the byte-identical
