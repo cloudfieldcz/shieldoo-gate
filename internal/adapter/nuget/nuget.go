@@ -136,9 +136,29 @@ func (a *NuGetAdapter) buildRouter() http.Handler {
 
 	// Catch-all for additional NuGet V3 resources (repository-signatures,
 	// vulnerability data pages, etc.) — proxy to upstream without scanning.
+	// Registration documents under the upstream's own registration hives
+	// (/v3/registration5-*/ on nuget.org) also arrive here and are rewritten,
+	// see registrationPathPrefix.
 	r.Get("/*", a.handlePassthrough)
 
 	return r
+}
+
+// registrationPathPrefix matches every registration hive of the default
+// upstream. The upstream service index advertises the hives as
+// RegistrationsBaseUrl resources; on nuget.org they are
+// /v3/registration5-semver1/, /v3/registration5-gz-semver1/ and
+// /v3/registration5-gz-semver2/, so the client never asks for the gate's own
+// /v3/registration/{id}/index.json route there. The hive name is an upstream
+// detail that has changed before (registration3 → registration5), hence a
+// prefix instead of a fixed list.
+const registrationPathPrefix = "/v3/registration"
+
+// isRegistrationPath reports whether path is a registration document (index,
+// page or leaf) of the default upstream. These documents reference their pages,
+// leaves and the .nupkg (packageContent) by absolute upstream URL.
+func isRegistrationPath(path string) bool {
+	return strings.HasPrefix(path, registrationPathPrefix)
 }
 
 // vulnerabilityIndexPath is the path of the NuGet VulnerabilityInfo resource
@@ -384,8 +404,10 @@ func (a *NuGetAdapter) tryServeRegistration(w http.ResponseWriter, r *http.Reque
 // handlePassthrough proxies unrecognized NuGet API paths to upstream.
 // This handles ancillary resources like repository-signatures, vulnerability
 // data pages, and other V3 endpoints that don't need scanning. The response
-// body is relayed verbatim — a document that embeds absolute upstream URLs
-// needs its own rewriting route (see handleVulnerabilityIndex).
+// body is relayed verbatim, with one exception: registration documents (see
+// isRegistrationPath) embed absolute upstream URLs and are rewritten to the
+// proxy origin. Any other document that embeds absolute upstream URLs needs
+// its own rewriting route (see handleVulnerabilityIndex).
 // Only paths starting with known NuGet V3 prefixes are allowed.
 func (a *NuGetAdapter) handlePassthrough(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
@@ -403,6 +425,16 @@ func (a *NuGetAdapter) handlePassthrough(w http.ResponseWriter, r *http.Request)
 	// security review) can never reach an artifact through the unscanned relay.
 	if strings.HasSuffix(strings.ToLower(path), ".nupkg") {
 		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	// Registration index, pages and leaves list their sub-pages (@id) and the
+	// package download (packageContent) by absolute upstream URL. Relayed
+	// verbatim, the client follows them straight to upstream: metadata requests
+	// fail where only the proxy is reachable (dotnet tool restore reads the
+	// registration pages), and a client that downloads via packageContent
+	// fetches the .nupkg from upstream directly, unscanned.
+	if isRegistrationPath(path) {
+		a.proxyUpstreamRewrite(w, r, path)
 		return
 	}
 	a.proxyUpstream(w, r, path)
@@ -854,8 +886,8 @@ func (a *NuGetAdapter) proxyUpstreamRewrite(w http.ResponseWriter, r *http.Reque
 	rewritten := strings.ReplaceAll(string(body), a.upstreamURL+"/", scheme+"://"+r.Host+"/")
 
 	for key, vals := range resp.Header {
-		if strings.EqualFold(key, "Content-Length") {
-			continue // length changed after rewrite
+		if isStaleAfterRewrite(key) {
+			continue
 		}
 		for _, v := range vals {
 			w.Header().Add(key, v)
@@ -864,6 +896,20 @@ func (a *NuGetAdapter) proxyUpstreamRewrite(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(rewritten)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.WriteString(w, rewritten)
+}
+
+// isStaleAfterRewrite reports whether an upstream response header describes
+// the original body bytes and must not be relayed with a rewritten body.
+// nuget.org serves its gzip registration hives with Content-MD5 (a digest of
+// the compressed blob) and Accept-Ranges. Content-Encoding needs no entry: the
+// upstream request sets no Accept-Encoding, so the Go transport negotiates gzip
+// itself, hands over the decoded body and removes that header.
+func isStaleAfterRewrite(key string) bool {
+	switch http.CanonicalHeaderKey(key) {
+	case "Content-Length", "Content-Md5", "Accept-Ranges":
+		return true
+	}
+	return false
 }
 
 // downloadToTempAuthed downloads url to a temp file, returning (path, size,
