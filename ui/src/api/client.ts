@@ -153,6 +153,8 @@ export const apiKeysApi = {
       .then((r) => r.data),
   update: (id: number, body: APIKeyUpdateRequest) =>
     api.patch<APIKey>(`/api-keys/${id}`, body).then((r) => r.data),
+  regenerate: (id: number) =>
+    api.post<APIKeyCreateResponse>(`/api-keys/${id}/regenerate`).then((r) => r.data),
   revoke: (id: number) => api.delete(`/api-keys/${id}`),
 }
 

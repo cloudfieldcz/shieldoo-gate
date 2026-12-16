@@ -1,11 +1,14 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { userApi, apiKeysApi, configApi } from '../api/client'
-import { Key, Plus, Copy, Check, Trash2, AlertTriangle, Pencil } from 'lucide-react'
+import { Key, Plus, Trash2, AlertTriangle, Pencil, RefreshCw } from 'lucide-react'
 import type { APIKey, PublicURLs, APIKeyScope } from '../api/types'
 import { ALL_SCOPES } from '../api/types'
 import APIKeyEditModal from '../components/apikeys/APIKeyEditModal'
+import APIKeyRegenerateDialog from '../components/apikeys/APIKeyRegenerateDialog'
 import ScopeCheckboxes from '../components/apikeys/ScopeCheckboxes'
+import ScopeChips from '../components/apikeys/ScopeChips'
+import TokenModal from '../components/apikeys/TokenModal'
 import { parseScopes } from '../components/apikeys/scopes'
 
 export default function Profile() {
@@ -21,6 +24,9 @@ export default function Profile() {
     queryKey: ['api-keys'],
     queryFn: apiKeysApi.list,
     staleTime: 2 * 60 * 1000,
+    // A background refetch that gets 401 navigates to the login page, which would lose a
+    // token that is being shown and cannot be shown again.
+    refetchOnReconnect: false,
     retry: (count, error) => {
       // Don't retry on 404 (proxy_auth disabled).
       if ((error as { response?: { status: number } })?.response?.status === 404) return false
@@ -212,57 +218,6 @@ function APIKeysSection({
   )
 }
 
-// --- Token Modal (non-dismissible) ---
-
-function TokenModal({ token, onClose }: { token: string; onClose: () => void }) {
-  const [copied, setCopied] = useState(false)
-
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(token)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className="bg-white rounded-xl shadow-2xl p-6 max-w-lg w-full mx-4 space-y-4">
-        <div className="flex items-center gap-2 text-amber-600">
-          <AlertTriangle className="w-5 h-5" />
-          <h3 className="text-base font-semibold">Save Your API Key</h3>
-        </div>
-        <p className="text-sm text-gray-600">
-          Make sure you have copied the token. You will not be able to see it again.
-        </p>
-        <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2">
-          <code className="flex-1 text-sm font-mono text-gray-900 break-all select-all">{token}</code>
-          <button
-            onClick={handleCopy}
-            className="flex-shrink-0 p-1.5 text-gray-500 hover:text-blue-600 rounded"
-            title="Copy to clipboard"
-          >
-            {copied ? <Check className="w-4 h-4 text-green-600" /> : <Copy className="w-4 h-4" />}
-          </button>
-        </div>
-        <div className="text-xs text-gray-600 bg-blue-50 border border-blue-200 rounded-lg p-3 space-y-1">
-          <p className="font-medium text-gray-900">How to use:</p>
-          <p>
-            HTTP Basic Auth — <code className="px-1 bg-white border rounded">PROJECT</code> in the username field, the token in the password field.
-          </p>
-          <p>
-            <strong>What to put in <code className="px-1 bg-white border rounded">PROJECT</code>:</strong> any label from <code className="px-1 bg-white border rounded">[a-z0-9][a-z0-9_-]{'{0,63}'}</code> (your team, service, or pipeline name). Shieldoo Gate uses it to segment audit events and per-project artifact usage. If you don't need segmentation, use <code className="px-1 bg-white border rounded">default</code>. Full examples are in the <em>Usage</em> section below.
-          </p>
-        </div>
-        <button
-          onClick={onClose}
-          className="w-full px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700"
-        >
-          I have copied this token
-        </button>
-      </div>
-    </div>
-  )
-}
-
 // --- Keys Table ---
 
 function KeysTable({
@@ -276,6 +231,7 @@ function KeysTable({
   // Snapshot of the key being edited; later list refetches must not change it.
   const [editing, setEditing] = useState<APIKey | null>(null)
   const [editError, setEditError] = useState('')
+  const [regenerating, setRegenerating] = useState<APIKey | null>(null)
 
   const refreshKeys = () => queryClient.invalidateQueries({ queryKey: ['api-keys'] })
 
@@ -294,7 +250,8 @@ function KeysTable({
   })
 
   // The page behind an open dialog stays reachable by keyboard, so block its row actions.
-  const rowActionsDisabled = openEditor.isPending || editing !== null || confirmRevoke !== null
+  const rowActionsDisabled =
+    openEditor.isPending || editing !== null || confirmRevoke !== null || regenerating !== null
   const handleEdit = (key: APIKey) => {
     if (!rowActionsDisabled) openEditor.mutate(key)
   }
@@ -323,22 +280,14 @@ function KeysTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
-            {keys.map((key) => {
-              const keyScopes = parseScopes(key.scopes)
-              return (
+            {keys.map((key) => (
               <tr key={key.id} className={key.enabled ? '' : 'opacity-50'}>
                 <td className="py-2.5 font-mono flex items-center gap-2">
                   <Key className="w-3.5 h-3.5 text-gray-400" />
                   {key.name}
                 </td>
                 <td className="py-2.5">
-                  <div className="flex flex-wrap gap-1">
-                    {keyScopes.map((s) => (
-                      <span key={s} className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono bg-gray-100 text-gray-700 border border-gray-200">
-                        {s}
-                      </span>
-                    ))}
-                  </div>
+                  <ScopeChips scopes={parseScopes(key.scopes)} />
                 </td>
                 <td className="py-2.5 text-gray-500">{formatDate(key.created_at)}</td>
                 <td className="py-2.5 text-gray-500">{key.last_used_at ? formatDate(key.last_used_at) : 'Never'}</td>
@@ -361,6 +310,14 @@ function KeysTable({
                         <Pencil className="w-4 h-4" />
                       </button>
                       <button
+                        onClick={() => setRegenerating(key)}
+                        disabled={rowActionsDisabled}
+                        className="text-gray-500 hover:text-amber-600 p-1 disabled:opacity-50"
+                        title="Regenerate token"
+                      >
+                        <RefreshCw className="w-4 h-4" />
+                      </button>
+                      <button
                         onClick={() => setConfirmRevoke(key)}
                         disabled={rowActionsDisabled}
                         className="text-red-500 hover:text-red-700 p-1 disabled:opacity-50"
@@ -372,8 +329,7 @@ function KeysTable({
                   )}
                 </td>
               </tr>
-              )
-            })}
+            ))}
           </tbody>
         </table>
       </div>
@@ -386,6 +342,17 @@ function KeysTable({
             // A slow save may finish after this dialog was closed and another one opened.
             setEditing((current) => (current === editing ? null : current))
             refreshKeys()
+          }}
+          onConflict={refreshKeys}
+        />
+      )}
+
+      {regenerating && (
+        <APIKeyRegenerateDialog
+          apiKey={regenerating}
+          onClose={(regenerated) => {
+            setRegenerating(null)
+            if (regenerated) refreshKeys()
           }}
           onConflict={refreshKeys}
         />

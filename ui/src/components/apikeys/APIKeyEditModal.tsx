@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
-import { X, AlertTriangle } from 'lucide-react'
+import { X } from 'lucide-react'
 import { apiKeysApi } from '../../api/client'
 import { ALL_SCOPES } from '../../api/types'
 import type { APIKey, APIKeyUpdateRequest } from '../../api/types'
+import Notice from './Notice'
 import ScopeCheckboxes from './ScopeCheckboxes'
+import { extractError, isConflict } from './errors'
 import { parseScopes } from './scopes'
 
 type Props = {
@@ -132,7 +134,7 @@ export default function APIKeyEditModal({ initialKey, onClose, onSaved, onConfli
           )}
           {mut.isError && (
             <Notice tone="error">
-              {extractError(mut.error)}
+              {extractError(mut.error, 'Failed to save changes.')}
               {conflict && <span className="block mt-1">Nothing was saved. Closing this dialog is enough to reload the key.</span>}
             </Notice>
           )}
@@ -153,25 +155,4 @@ export default function APIKeyEditModal({ initialKey, onClose, onSaved, onConfli
       </div>
     </div>
   )
-}
-
-function Notice({ tone, children }: { tone: 'warning' | 'error'; children: React.ReactNode }) {
-  const colors =
-    tone === 'warning' ? 'text-amber-800 bg-amber-50 border-amber-200' : 'text-red-700 bg-red-50 border-red-200'
-  return (
-    <div role="alert" className={`flex items-start gap-2 text-sm border rounded-lg p-3 ${colors}`}>
-      <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
-      <span>{children}</span>
-    </div>
-  )
-}
-
-function isConflict(e: unknown): boolean {
-  return (e as { response?: { status?: number } } | null)?.response?.status === 409
-}
-
-function extractError(e: unknown): string {
-  const data = (e as { response?: { data?: { error?: string; message?: string } } })?.response?.data
-  // The scope middleware answers {"error":"forbidden","message":"missing scope …"}.
-  return (data?.error === 'forbidden' && data.message) || data?.error || 'Failed to save changes.'
 }
