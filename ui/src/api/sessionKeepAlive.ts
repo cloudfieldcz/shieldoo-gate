@@ -22,7 +22,8 @@ export function createKeepAlive(
   now: () => number = Date.now,
   minInterval: number = REFRESH_MIN_INTERVAL_MS,
 ) {
-  let lastRefresh = now()
+  // Start one interval back so the first interaction after a page load refreshes at once.
+  let lastRefresh = now() - minInterval
   let inFlight = false
   let disabled = false
 
