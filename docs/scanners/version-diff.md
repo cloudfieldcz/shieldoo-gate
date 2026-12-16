@@ -22,6 +22,17 @@ as `CLEAN`, `SUSPICIOUS`, or `MALICIOUS`. The Go side maps the verdict to a
     apply and the scan is a genuine no-op (not a fail-closed condition).
   - An idempotent cache hit is found in `version_diff_results` for the
     `(new artifact, previous artifact, model, prompt version)` tuple.
+  - **Concurrent scans of the same pair** are coalesced through
+    `singleflight` keyed on `(new artifact, previous artifact)`. The flight
+    owns the whole check → bridge call → persist + downgrade audit sequence:
+    it re-checks the idempotency cache on entry and writes the row *before*
+    the flight key is released. A scan that missed the cache while another
+    flight was running therefore either joins that flight or finds the row
+    on its own re-check — it never pays for a second LLM call, and the
+    downgrade audit entry is written once per flight, not once per caller.
+    (Non-persisted outcomes — `UNKNOWN`, the low-confidence
+    `SUSPICIOUS → CLEAN` downgrade — are deliberately not cached, so a later
+    scan of such a pair does call the bridge again.)
 - "Couldn't scan" (returns CLEAN **with a classified scanner error**) when:
   - The per-package rate limiter has exhausted the hourly quota — `throttled`.
     This is intentional local backpressure on one package, **not** a backend

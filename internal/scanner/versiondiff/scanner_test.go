@@ -761,6 +761,74 @@ func TestScan_ConcurrentSamePair_SingleflightCoalesces(t *testing.T) {
 	assert.Equal(t, 1, n, "exactly 1 row persisted")
 }
 
+// TestScan_LateFollowerAfterFlight_NoSecondBridgeCall pins the interleaving
+// that made the singleflight test flaky: follower B misses the idempotency
+// cache while leader A is still in the bridge call, but only reaches
+// flightGroup.Do after A's flight has already finished. The verdict row must
+// be visible by then so B is served from cache instead of paying for a
+// second LLM call.
+func TestScan_LateFollowerAfterFlight_NoSecondBridgeCall(t *testing.T) {
+	prevContent := []byte("p")
+	prevSHA := sha256Hex(prevContent)
+
+	release := make(chan struct{})
+	entered := make(chan struct{}, 4)
+	mb := &mockBridge{
+		scanFn: func(_ context.Context, _ *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
+			entered <- struct{}{}
+			<-release
+			return &pb.DiffScanResponse{
+				Verdict: "CLEAN", Confidence: 0.6,
+				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+			}, nil
+		},
+	}
+	sock := startMockBridge(t, mb)
+	db := newTestDB(t)
+	cs := newFakeCache(t, map[string][]byte{"pypi:x:0.9": prevContent})
+	seedArtifactPair(t, db, "pypi", "x",
+		"pypi:x:1.0", "1.0", "n",
+		"pypi:x:0.9", "0.9", prevSHA, true)
+
+	s, _ := NewVersionDiffScanner(db, cs, defaultCfg(sock))
+	defer s.Close()
+
+	// The second caller to reach the flight (B) is held until A has fully
+	// returned — i.e. A's flight key is gone.
+	aDone := make(chan struct{})
+	bAtFlight := make(chan struct{})
+	var flightCalls atomic.Int32
+	s.beforeFlight = func() {
+		if flightCalls.Add(1) == 2 {
+			close(bAtFlight)
+			<-aDone
+		}
+	}
+
+	art := scanner.Artifact{
+		ID: "pypi:x:1.0", Ecosystem: scanner.EcosystemPyPI, Name: "x", Version: "1.0", SHA256: "n",
+	}
+
+	go func() {
+		defer close(aDone)
+		_, _ = s.Scan(context.Background(), art)
+	}()
+	<-entered // A is inside the bridge call; nothing persisted yet
+
+	bRes := make(chan scanner.ScanResult, 1)
+	go func() {
+		res, _ := s.Scan(context.Background(), art)
+		bRes <- res
+	}()
+	<-bAtFlight // B missed the cache and is parked before flightGroup.Do
+
+	close(release)
+	res := <-bRes
+
+	assert.Equal(t, int32(1), mb.calls.Load(), "late follower must not trigger a second bridge call")
+	assert.Equal(t, scanner.VerdictClean, res.Verdict)
+}
+
 // --- Shadow mode ----------------------------------------------------------
 
 func TestScan_ShadowMode_VerdictForcedClean(t *testing.T) {
