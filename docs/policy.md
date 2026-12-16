@@ -58,7 +58,7 @@ ORDER BY created_at DESC, id DESC LIMIT 1
 
 If the resolved override is `deny` the artifact is **blocked** for that project. If it is `allow` the artifact is **allowed** for that project regardless of scan results or license verdict — that is how false positives and license waivers are handled.
 
-When an override decides the result, the engine still computes the **base verdict** (Steps 2–6 without the override) and returns it in `PolicyResult.BaseAction` / `BaseReason` next to `OverrideID` / `OverrideKind`. Adapters write the shared `artifact_status` from the base verdict only — see [Shared status and the quarantine gate](#shared-status-and-the-quarantine-gate).
+The engine always computes the **shared verdict** as well (no override, no project, global license policy) and returns it in `PolicyResult.BaseAction` / `BaseReason`; `OverrideID` / `OverrideKind` name the override that decided `Action`. Adapters write the shared `artifact_status` from the shared verdict only — see [Shared status and the quarantine gate](#shared-status-and-the-quarantine-gate).
 
 **Fail-open on errors:** Database query errors do not block artifacts — the engine silently proceeds to the next priority level. (DENY overrides cannot block "by accident": missing the row degrades to allow, not deny.)
 
@@ -199,30 +199,43 @@ Every override belongs to exactly one project. There is no global tier ([ADR-023
 
 ### Shared status and the quarantine gate
 
-`artifact_status` is shared by all projects. Two rules keep one project's override from changing what another project sees ([ADR-023](adr/ADR-023-per-project-override-precedence.md)):
+`artifact_status` is shared by all projects. These rules keep one project's settings from changing what another project sees ([ADR-023](adr/ADR-023-per-project-override-precedence.md)):
 
-1. **Shared status comes from the base verdict.** `adapter.SharedStatus` maps the base verdict to the status: allow / allow_with_warning → `CLEAN`; block / quarantine / retry_later → `QUARANTINED`. An ALLOW override serves and caches the artifact for its project, but the status stays `QUARANTINED`. A DENY override blocks its project, but the status stays `CLEAN`.
-2. **The quarantine gate knows the project.** Every serve path that reads the status (cache hit, post-lock cache hit, Docker manifest HEAD) calls `adapter.QuarantineBlocks`. A `QUARANTINED` status blocks the request unless the quarantine is **soft** and the request's project holds an active ALLOW override (and no DENY) for the artifact. The Docker manifest HEAD handler also applies a project DENY override.
+1. **Shared status comes from the shared verdict.** The engine computes it without overrides, without the project, and with the **global** license policy only; a scanner block wins over a license block. `adapter.SharedStatus` maps it: allow / allow_with_warning → `CLEAN`; retry_later (retryable required-scanner outage) → `PENDING_SCAN` with reason `scan pending: required scanner unavailable` and `rescan_due_at`; block / quarantine → `QUARANTINED`. An ALLOW override serves and caches the artifact for its project, but the status stays `QUARANTINED`. A DENY override or a strict project license policy blocks that project, but the status stays `CLEAN`.
+2. **The quarantine gate knows the project.** Every serve path that reads the status (cache hit, post-lock cache hit, Docker manifest HEAD) calls `adapter.QuarantineBlocks`:
+   - hard quarantine → blocked for every project;
+   - soft license quarantine → the project's ALLOW/DENY override decides, otherwise the project's own license policy;
+   - other soft quarantine, or `PENDING_SCAN` with a reason → served only with the project's ALLOW override (no DENY);
+   - `CLEAN`, or `PENDING_SCAN` without a reason (rescan of a clean artifact) → served (DENY override and project license policy still apply).
+   The Docker manifest HEAD handler also applies a project DENY override.
+3. **Hard quarantines hold on a cache miss too.** After the artifact lock and before the upstream fetch, every adapter calls `adapter.RefuseHardQuarantine`. The status upsert never overwrites a hard quarantine.
+4. **Serving through an override is audited.** Each serve of a soft-quarantined (or unscanned) artifact through an ALLOW override writes a `SERVED_UNDER_OVERRIDE` audit row with `override_id`, `project_id` and the shared reason.
 
-**Hard quarantine.** A hard quarantine blocks every project; no override lifts it. It is detected from the `quarantine_reason` prefix (`model.IsHardQuarantine`):
+**Hard and soft quarantine.** The default is **hard**. Only a `quarantine_reason` that starts with `soft quarantine: ` is soft (`model.IsHardQuarantine`); an empty or unknown reason is hard.
 
-| Prefix | Source |
-|---|---|
-| `INTEGRITY VIOLATION` | cache or upstream SHA-256 mismatch |
-| `tag mutability detected` | upstream content changed under a cached tag |
-| `sandbox behavioral analysis` | async sandbox found malicious behaviour |
-| `manual quarantine` | admin `POST /api/v1/artifacts/{id}/quarantine` |
-| (empty) | unknown source — fail closed |
+| Class | Sources | Reason written |
+|---|---|---|
+| soft | scanner verdicts (incl. AI, version-diff, reputation), terminal required-scanner error | `soft quarantine: <policy reason>` |
+| soft (license) | global license policy, license re-evaluation | `soft quarantine: license policy: <reason>` |
+| soft | typosquat pre-scan | `soft quarantine: typosquat: <finding>` |
+| hard | threat feed / hash verifier MALICIOUS | `threat feed: <reason>` |
+| hard | cache or upstream SHA-256 mismatch | `INTEGRITY VIOLATION: ...` |
+| hard | upstream content changed under a cached tag | `tag mutability detected: ...` |
+| hard | async sandbox found malicious behaviour | `sandbox behavioral analysis: ...` |
+| hard | admin `POST /api/v1/artifacts/{id}/quarantine` | `manual quarantine via API` |
+| hard | anything else, empty, rows written before ADR-023 | unchanged |
 
-Every other quarantine is **soft** (scanner verdicts, license policy, required-scanner outage, typosquat). To lift a hard quarantine, rescan the artifact (`POST /api/v1/artifacts/{id}/rescan`) or delete it.
+A hard quarantine cannot be released (`release` → 409), cannot be rescanned (`rescan` → 409; `admin/rescan-quarantined` skips it) and is never overwritten by a later scan. To lift it, delete the artifact; the next request fetches and scans it again.
+
+**Known limitation.** The project is the Basic-auth user name and is not bound to the API key, so any key holder can claim any project label and use that project's overrides. Follow-up: bind each API key to its allowed projects.
 
 Example — project A holds an ALLOW override for `pypi:evil`, project B does not, the scanners flag it `MALICIOUS`:
 
 | Request | Result | Shared status after |
 |---|---|---|
-| A pulls (fresh scan) | 200, cached | `QUARANTINED` (base verdict) |
+| A pulls (fresh scan) | 200, cached, `SERVED_UNDER_OVERRIDE` | `QUARANTINED` (shared verdict) |
 | B pulls (cache hit) | 403 | `QUARANTINED` |
-| A pulls again (cache hit) | 200 | `QUARANTINED` |
+| A pulls again (cache hit) | 200, `SERVED_UNDER_OVERRIDE` | `QUARANTINED` |
 
 The order does not matter: if B pulls first, B gets 403, then A gets 200. Docker images follow the same rules, including the HEAD probe that the docker client sends before GET.
 
@@ -249,7 +262,7 @@ Every endpoint that creates an override requires a project. No endpoint writes a
 | `POST` | `/api/v1/overrides` | Create a project override. Body: `project_id` (required), `ecosystem`, `name`, `version`, `scope`, `kind` (`allow` default, `deny`), `reason`. 400 without `project_id`, 404 for an unknown project. |
 | `DELETE` | `/api/v1/overrides/{id}` | Revoke an override (soft-delete) |
 | `POST` | `/api/v1/artifacts/{id}/override` | Create a project ALLOW override from an artifact. Body: `project_id` (required), `scope`, `reason`. |
-| `POST` | `/api/v1/artifacts/{id}/release` | Release an artifact for one project. Body: `project_id` (required), `reason` (optional). Creates a version-scoped project ALLOW override (package-scoped if the artifact's `version` is `*`). The shared status stays unchanged. **Returns 409 `hard_quarantine`** for a hard quarantine. |
+| `POST` | `/api/v1/artifacts/{id}/release` | Release an artifact for one project. Body: `project_id` (required), `reason` (optional). Creates a version-scoped project ALLOW override (package-scoped if the artifact's `version` is `*`). The shared status stays unchanged. **Returns 409 `hard_quarantine`** for a hard quarantine, 503 when the status read fails. |
 | `GET`  | `/api/v1/projects/{id}/overrides` | List per-project overrides (active + revoked) — feeds the **Project license overrides** panel on Project Detail |
 | `POST` | `/api/v1/projects/{id}/overrides` | Create per-project override (`kind` = `allow` or `deny`, `scope` = `package` or `version`, `reason` mandatory). |
 | `POST` | `/api/v1/projects/{id}/overrides/{overrideId}/revoke` | Revoke a per-project override (idempotent) |

@@ -318,6 +318,22 @@ paths:
                 $ref: "#/components/schemas/RescanResponse"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The artifact is under a hard quarantine; a later scan must not overwrite it (ADR-023).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                    example: hard_quarantine
+                  reason:
+                    type: string
+                    example: "manual quarantine via API"
+        "503":
+          description: The status read failed
 
   /api/v1/artifacts/{id}/quarantine:
     parameters:
@@ -352,9 +368,9 @@ paths:
         pre-scan across PyPI, npm, NuGet, Maven, RubyGems, gomod, and Docker — the override
         is created with scope `package`, covering all versions of the name.
 
-        A hard quarantine (reason prefix `INTEGRITY VIOLATION`, `tag mutability detected`,
-        `sandbox behavioral analysis`, `manual quarantine`, or an empty reason) cannot be
-        released; the endpoint returns 409.
+        A hard quarantine (any reason without the `soft quarantine: ` marker, for example
+        integrity, tag mutability, sandbox, manual, threat feed, or an empty reason) cannot
+        be released; the endpoint returns 409.
 
         Artifact IDs may need URL encoding when they contain special characters: `%2A` for
         the trailing `*` (typosquat synthetic rows), and `%2F` for slashes inside gomod
@@ -408,6 +424,8 @@ paths:
         "404":
           description: Unknown artifact or project
           $ref: "#/components/responses/NotFound"
+        "503":
+          description: The status read failed; no override is created
         "409":
           description: The artifact is under a hard quarantine. No override lifts it.
           content:
@@ -428,7 +446,7 @@ paths:
                     properties:
                       hint:
                         type: string
-                        example: a hard quarantine blocks every project; rescan the artifact (POST /api/v1/artifacts/{id}/rescan) or delete it
+                        example: a hard quarantine blocks every project and cannot be released or rescanned; delete the artifact to re-fetch it
 
   /api/v1/audit:
     get:
@@ -444,7 +462,7 @@ paths:
           description: Filter by event type
           schema:
             type: string
-            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, api_key_scope_changed, api_key_renamed, api_key_regenerated]
+            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, SERVED_UNDER_OVERRIDE, INTEGRITY_VIOLATION, ARTIFACT_DELETED, api_key_scope_changed, api_key_renamed, api_key_regenerated]
       responses:
         "200":
           description: Paginated list of audit log entries
@@ -1130,8 +1148,8 @@ paths:
       operationId: rescanQuarantined
       tags: [admin]
       description: |
-        Moves all QUARANTINED artifacts to PENDING_SCAN status and triggers
-        rescans. Useful after policy mode changes or scanner updates. An audit
+        Moves all soft-quarantined artifacts to PENDING_SCAN status and triggers
+        rescans. Hard quarantines are skipped (ADR-023). Useful after policy mode changes or scanner updates. An audit
         log entry (RESCAN_QUEUED) is created for each artifact.
       responses:
         "200":
@@ -2469,7 +2487,7 @@ components:
           format: date-time
         event_type:
           type: string
-          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, api_key_scope_changed, api_key_renamed, api_key_regenerated]
+          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, SERVED_UNDER_OVERRIDE, api_key_scope_changed, api_key_renamed, api_key_regenerated]
         artifact_id:
           type: string
         client_ip:

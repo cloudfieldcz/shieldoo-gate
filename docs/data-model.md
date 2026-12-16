@@ -251,7 +251,7 @@ Severity levels: `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`
 
 Denormalized current status for each artifact. Enables fast lookups without joining scan_results. One row per artifact (1:1 with `artifacts`).
 
-The status is shared by all projects. Adapters write it from the **base policy verdict**, without per-project overrides ([ADR-023](adr/ADR-023-per-project-override-precedence.md)). A `QUARANTINED` row is **hard** when `quarantine_reason` starts with `INTEGRITY VIOLATION`, `tag mutability detected`, `sandbox behavioral analysis`, or `manual quarantine`, or is empty (`model.IsHardQuarantine`). A hard quarantine blocks every project. A soft quarantine is served to a project that holds an active ALLOW override for the artifact.
+The status is shared by all projects. Writers use the **shared policy verdict**: no override, no project, global license policy ([ADR-023](adr/ADR-023-per-project-override-precedence.md)). A `QUARANTINED` row is **soft** only when `quarantine_reason` starts with `soft quarantine: ` (`model.IsHardQuarantine`); every other reason, including an empty one, is **hard**. A hard quarantine blocks every project, and the upsert in `adapter.InsertArtifact` never overwrites it (`ON CONFLICT ... DO UPDATE ... WHERE`). A soft quarantine is served to a project that holds an active ALLOW override; a soft license quarantine (`soft quarantine: license policy:`) is also served to a project whose own license policy allows the license. A retryable required-scanner outage writes `PENDING_SCAN` with reason `scan pending: required scanner unavailable` and `rescan_due_at`.
 
 | Column | Type | Description |
 |---|---|---|
@@ -319,6 +319,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `TAG_MUTATED` | Upstream tag/version digest changed (tag mutability detection) |
 | `RESCAN_QUEUED` | Manual rescan triggered via API |
 | `ALLOWED_WITH_WARNING` | Artifact served but a non-blocking warning was attached (e.g. license warn) |
+| `SERVED_UNDER_OVERRIDE` | Soft-quarantined or unscanned artifact served to a project through its ALLOW override; reason holds `override_id` and the shared reason, `project_id` is set ([ADR-023](adr/ADR-023-per-project-override-precedence.md)) |
 | `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy |
 | `LICENSE_WARNED` | Artifact served with a license-policy warning |
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
