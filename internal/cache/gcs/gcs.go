@@ -76,69 +76,45 @@ func NewGCSCacheStore(cfg config.GCSCacheConfig) (*GCSCacheStore, error) {
 	return store, nil
 }
 
-// objectKey builds the GCS object key for an artifact.
-// Format: {prefix}/{ecosystem}/{name}/{version}/{sha256}
-// When filename is non-empty (4-segment ID): {prefix}/{ecosystem}/{name}/{version}/{filename}/{sha256}
-func (s *GCSCacheStore) objectKey(eco, name, version, filename, sha string) string {
-	var parts []string
-	if filename != "" {
-		parts = []string{eco, name, version, filename, sha}
-	} else {
-		parts = []string{eco, name, version, sha}
-	}
-	key := strings.Join(parts, "/")
+// objectKey builds the GCS object key for an artifact:
+// {prefix}/{segment}/.../{segment}/{sha256}, one level per ':'-separated
+// segment of the artifact ID (see cache.ArtifactKeySegments).
+func (s *GCSCacheStore) objectKey(segments []string, sha string) string {
+	key := strings.Join(append(append([]string{}, segments...), sha), "/")
 	if s.prefix != "" {
 		key = s.prefix + "/" + key
 	}
 	return key
 }
 
-// objectKeyPrefixFromID builds a key prefix from an artifact ID (eco:name:version[:filename]).
+// objectKeyPrefixFromID builds the key prefix (ending in "/") under which the
+// artifact's object sits. Used by Get/Delete, which do not know the sha256;
+// only direct children of this prefix belong to the artifact
+// (cache.IsDirectChild), deeper keys belong to longer IDs.
 func (s *GCSCacheStore) objectKeyPrefixFromID(artifactID string) (string, error) {
-	eco, name, version, filename, err := parseArtifactID(artifactID)
+	segments, err := cache.ArtifactKeySegments(artifactID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("gcs cache: %w", err)
 	}
-	var parts []string
-	if filename != "" {
-		parts = []string{eco, name, version, filename}
-	} else {
-		parts = []string{eco, name, version}
-	}
-	prefix := strings.Join(parts, "/")
+	prefix := strings.Join(segments, "/")
 	if s.prefix != "" {
 		prefix = s.prefix + "/" + prefix
 	}
 	return prefix + "/", nil
 }
 
-// parseArtifactID splits "eco:name:version[:filename]" into its components.
-// filename is empty string for 3-segment IDs.
-func parseArtifactID(artifactID string) (eco, name, version, filename string, err error) {
-	parts := strings.SplitN(artifactID, ":", 4)
-	if len(parts) < 3 {
-		return "", "", "", "", fmt.Errorf("gcs cache: invalid artifact ID %q: expected eco:name:version[:filename]", artifactID)
-	}
-	if len(parts) == 4 {
-		return parts[0], parts[1], parts[2], parts[3], nil
-	}
-	return parts[0], parts[1], parts[2], "", nil
-}
-
-// artifactObjectKey returns the object key Put writes for artifact. Every
-// segment comes from artifact.ID, parsed exactly as Get, Delete and List
-// parse it, so the stored object always sits under
+// artifactObjectKey returns the object key Put writes for artifact. It is
+// derived from artifact.ID alone, exactly as Get, Delete and List derive it,
+// so the stored object is always a direct child of
 // objectKeyPrefixFromID(artifact.ID). artifact.Name and artifact.Version are
-// deliberately ignored: a Maven ID is maven[__<index>]:group:artifact:version
-// with Name "group:artifact", and building the key from Name made Put write
-// eco/group:artifact/version/version/ while Get looked under
-// eco/group/artifact/version/, so Maven never hit the cache (#402).
+// deliberately ignored: a Maven name is "group:artifact", and building the
+// key from it made Put and Get disagree so Maven never hit the cache (#402).
 func (s *GCSCacheStore) artifactObjectKey(artifact scanner.Artifact, sha string) (string, error) {
-	eco, name, version, filename, err := parseArtifactID(artifact.ID)
+	segments, err := cache.ArtifactKeySegments(artifact.ID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("gcs cache: %w", err)
 	}
-	return s.objectKey(eco, name, version, filename, sha), nil
+	return s.objectKey(segments, sha), nil
 }
 
 // Put uploads a local file to GCS.
@@ -192,20 +168,27 @@ func (s *GCSCacheStore) Get(ctx context.Context, artifactID string) (string, err
 		return "", err
 	}
 
-	// List objects under the artifact prefix to find the actual key (which includes sha256).
+	// List objects under the artifact prefix to find the actual key (which
+	// includes sha256). Only a direct child is this artifact's object: keys
+	// nested deeper belong to longer IDs that extend this one (a per-file
+	// Maven ID under a legacy GAV ID) and must never be served for it.
 	it := s.client.Bucket(s.bucket).Objects(ctx, &gcsstorage.Query{
 		Prefix: prefix,
 	})
 
-	attrs, err := it.Next()
-	if errors.Is(err, iterator.Done) {
-		return "", cache.ErrNotFound
+	key := ""
+	for key == "" {
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return "", cache.ErrNotFound
+		}
+		if err != nil {
+			return "", fmt.Errorf("gcs cache: listing objects for %s: %w", artifactID, err)
+		}
+		if cache.IsDirectChild(prefix, attrs.Name) {
+			key = attrs.Name
+		}
 	}
-	if err != nil {
-		return "", fmt.Errorf("gcs cache: listing objects for %s: %w", artifactID, err)
-	}
-
-	key := attrs.Name
 
 	// Extract expected SHA256 from the key (last path segment).
 	keyParts := strings.Split(key, "/")
@@ -285,6 +268,10 @@ func (s *GCSCacheStore) Delete(ctx context.Context, artifactID string) error {
 		if err != nil {
 			return fmt.Errorf("gcs cache: listing objects for delete %s: %w", artifactID, err)
 		}
+		// Only this artifact's own object; deeper keys belong to longer IDs.
+		if !cache.IsDirectChild(prefix, attrs.Name) {
+			continue
+		}
 
 		if err := s.client.Bucket(s.bucket).Object(attrs.Name).Delete(ctx); err != nil {
 			return fmt.Errorf("gcs cache: deleting gs://%s/%s: %w", s.bucket, attrs.Name, err)
@@ -329,17 +316,8 @@ func (s *GCSCacheStore) List(ctx context.Context, filter cache.CacheFilter) ([]s
 			rel = strings.TrimPrefix(key, s.prefix+"/")
 		}
 
-		parts := strings.Split(rel, "/")
-		var id string
-		if len(parts) == 5 {
-			// 4-segment layout: eco/name/version/filename/sha256
-			eco, name, version, filename := parts[0], parts[1], parts[2], parts[3]
-			id = eco + ":" + name + ":" + version + ":" + filename
-		} else if len(parts) == 4 {
-			// 3-segment layout: eco/name/version/sha256
-			eco, name, version := parts[0], parts[1], parts[2]
-			id = eco + ":" + name + ":" + version
-		} else {
+		id, ok := cache.ArtifactIDFromKey(rel)
+		if !ok {
 			continue
 		}
 

@@ -1,9 +1,9 @@
 package s3
 
 import (
-	"strings"
 	"testing"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +24,11 @@ func TestArtifactObjectKey_UnderGetPrefix_MatchesForEveryIDShape(t *testing.T) {
 			label:    "maven",
 			artifact: scanner.Artifact{ID: "maven:org.slf4j:slf4j-api:2.0.13", Ecosystem: scanner.EcosystemMaven, Name: "org.slf4j:slf4j-api", Version: "2.0.13"},
 			wantKey:  "cache/maven/org.slf4j/slf4j-api/2.0.13/sha",
+		},
+		{
+			label:    "maven per-file",
+			artifact: scanner.Artifact{ID: "maven:org.slf4j:slf4j-api:2.0.13:slf4j-api-2.0.13-sources.jar", Ecosystem: scanner.EcosystemMaven, Name: "org.slf4j:slf4j-api", Version: "2.0.13"},
+			wantKey:  "cache/maven/org.slf4j/slf4j-api/2.0.13/slf4j-api-2.0.13-sources.jar/sha",
 		},
 		{
 			label:    "maven namespaced index",
@@ -60,7 +65,7 @@ func TestArtifactObjectKey_UnderGetPrefix_MatchesForEveryIDShape(t *testing.T) {
 
 			getPrefix, err := store.objectKeyPrefixFromID(tc.artifact.ID)
 			require.NoError(t, err)
-			assert.True(t, strings.HasPrefix(key, getPrefix), "Put key %q is not under Get prefix %q", key, getPrefix)
+			assert.True(t, cache.IsDirectChild(getPrefix, key), "Put key %q is not a direct child of Get prefix %q", key, getPrefix)
 		})
 	}
 }
@@ -68,5 +73,35 @@ func TestArtifactObjectKey_UnderGetPrefix_MatchesForEveryIDShape(t *testing.T) {
 func TestArtifactObjectKey_InvalidID_ReturnsError(t *testing.T) {
 	store := &S3CacheStore{prefix: "cache"}
 	_, err := store.artifactObjectKey(scanner.Artifact{ID: "maven", Name: "g:a", Version: "1"}, "sha")
+	assert.Error(t, err)
+}
+
+// Two files of one Maven GAV get distinct keys, and neither is visible to Get
+// or Delete of the legacy GAV ID (maven:g:a:v), whose prefix they extend
+// (#411).
+func TestArtifactObjectKey_MavenFilesOfOneGAV_DistinctAndNotUnderLegacyID(t *testing.T) {
+	store := &S3CacheStore{prefix: "cache"}
+	jar := scanner.Artifact{ID: "maven:g:a:1.0:a-1.0.jar", Name: "g:a", Version: "1.0"}
+	sources := scanner.Artifact{ID: "maven:g:a:1.0:a-1.0-sources.jar", Name: "g:a", Version: "1.0"}
+
+	jarKey, err := store.artifactObjectKey(jar, "sha")
+	require.NoError(t, err)
+	sourcesKey, err := store.artifactObjectKey(sources, "sha")
+	require.NoError(t, err)
+	assert.NotEqual(t, jarKey, sourcesKey)
+
+	jarPrefix, err := store.objectKeyPrefixFromID(jar.ID)
+	require.NoError(t, err)
+	assert.False(t, cache.IsDirectChild(jarPrefix, sourcesKey), "sources key must not be found for the jar ID")
+
+	legacyPrefix, err := store.objectKeyPrefixFromID("maven:g:a:1.0")
+	require.NoError(t, err)
+	assert.False(t, cache.IsDirectChild(legacyPrefix, jarKey))
+	assert.False(t, cache.IsDirectChild(legacyPrefix, sourcesKey))
+}
+
+func TestObjectKeyPrefixFromID_TraversalSegment_ReturnsError(t *testing.T) {
+	store := &S3CacheStore{prefix: "cache"}
+	_, err := store.objectKeyPrefixFromID("maven:g:a:1.0:..")
 	assert.Error(t, err)
 }

@@ -118,70 +118,45 @@ func NewS3CacheStore(cfg config.S3CacheConfig) (*S3CacheStore, error) {
 	return store, nil
 }
 
-// objectKey builds the S3 object key for an artifact.
-// Format: {prefix}/{ecosystem}/{name}/{version}/{sha256}
-// When filename is non-empty (4-segment ID): {prefix}/{ecosystem}/{name}/{version}/{filename}/{sha256}
-func (s *S3CacheStore) objectKey(eco, name, version, filename, sha string) string {
-	var parts []string
-	if filename != "" {
-		parts = []string{eco, name, version, filename, sha}
-	} else {
-		parts = []string{eco, name, version, sha}
-	}
-	key := strings.Join(parts, "/")
+// objectKey builds the S3 object key for an artifact:
+// {prefix}/{segment}/.../{segment}/{sha256}, one level per ':'-separated
+// segment of the artifact ID (see cache.ArtifactKeySegments).
+func (s *S3CacheStore) objectKey(segments []string, sha string) string {
+	key := strings.Join(append(append([]string{}, segments...), sha), "/")
 	if s.prefix != "" {
 		key = s.prefix + "/" + key
 	}
 	return key
 }
 
-// objectKeyFromID builds a key prefix from an artifact ID (eco:name:version[:filename]).
-// Used for Get/Delete/List where we don't know the sha256 yet.
+// objectKeyPrefixFromID builds the key prefix (ending in "/") under which the
+// artifact's object sits. Used by Get/Delete, which do not know the sha256;
+// only direct children of this prefix belong to the artifact
+// (cache.IsDirectChild), deeper keys belong to longer IDs.
 func (s *S3CacheStore) objectKeyPrefixFromID(artifactID string) (string, error) {
-	eco, name, version, filename, err := parseArtifactID(artifactID)
+	segments, err := cache.ArtifactKeySegments(artifactID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("s3 cache: %w", err)
 	}
-	var parts []string
-	if filename != "" {
-		parts = []string{eco, name, version, filename}
-	} else {
-		parts = []string{eco, name, version}
-	}
-	prefix := strings.Join(parts, "/")
+	prefix := strings.Join(segments, "/")
 	if s.prefix != "" {
 		prefix = s.prefix + "/" + prefix
 	}
 	return prefix + "/", nil
 }
 
-// parseArtifactID splits "eco:name:version[:filename]" into its components.
-// filename is empty string for 3-segment IDs.
-func parseArtifactID(artifactID string) (eco, name, version, filename string, err error) {
-	parts := strings.SplitN(artifactID, ":", 4)
-	if len(parts) < 3 {
-		return "", "", "", "", fmt.Errorf("s3 cache: invalid artifact ID %q: expected eco:name:version[:filename]", artifactID)
-	}
-	if len(parts) == 4 {
-		return parts[0], parts[1], parts[2], parts[3], nil
-	}
-	return parts[0], parts[1], parts[2], "", nil
-}
-
-// artifactObjectKey returns the object key Put writes for artifact. Every
-// segment comes from artifact.ID, parsed exactly as Get, Delete and List
-// parse it, so the stored object always sits under
+// artifactObjectKey returns the object key Put writes for artifact. It is
+// derived from artifact.ID alone, exactly as Get, Delete and List derive it,
+// so the stored object is always a direct child of
 // objectKeyPrefixFromID(artifact.ID). artifact.Name and artifact.Version are
-// deliberately ignored: a Maven ID is maven[__<index>]:group:artifact:version
-// with Name "group:artifact", and building the key from Name made Put write
-// eco/group:artifact/version/version/ while Get looked under
-// eco/group/artifact/version/, so Maven never hit the cache (#402).
+// deliberately ignored: a Maven name is "group:artifact", and building the
+// key from it made Put and Get disagree so Maven never hit the cache (#402).
 func (s *S3CacheStore) artifactObjectKey(artifact scanner.Artifact, sha string) (string, error) {
-	eco, name, version, filename, err := parseArtifactID(artifact.ID)
+	segments, err := cache.ArtifactKeySegments(artifact.ID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("s3 cache: %w", err)
 	}
-	return s.objectKey(eco, name, version, filename, sha), nil
+	return s.objectKey(segments, sha), nil
 }
 
 // Put uploads a local file to S3 and verifies SHA256 integrity after upload.
@@ -237,20 +212,30 @@ func (s *S3CacheStore) Get(ctx context.Context, artifactID string) (string, erro
 		return "", err
 	}
 
-	// List objects under the artifact prefix to find the actual key (which includes sha256).
-	listOut, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket:  aws.String(s.bucket),
-		Prefix:  aws.String(prefix),
-		MaxKeys: aws.Int32(1),
+	// List objects under the artifact prefix to find the actual key (which
+	// includes sha256). Only a direct child is this artifact's object: keys
+	// nested deeper belong to longer IDs that extend this one (a per-file
+	// Maven ID under a legacy GAV ID) and must never be served for it.
+	key := ""
+	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(s.bucket),
+		Prefix: aws.String(prefix),
 	})
-	if err != nil {
-		return "", fmt.Errorf("s3 cache: listing objects for %s: %w", artifactID, err)
+	for key == "" && paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return "", fmt.Errorf("s3 cache: listing objects for %s: %w", artifactID, err)
+		}
+		for _, obj := range page.Contents {
+			if k := aws.ToString(obj.Key); cache.IsDirectChild(prefix, k) {
+				key = k
+				break
+			}
+		}
 	}
-	if len(listOut.Contents) == 0 {
+	if key == "" {
 		return "", cache.ErrNotFound
 	}
-
-	key := aws.ToString(listOut.Contents[0].Key)
 
 	// Extract expected SHA256 from the key (last path segment).
 	keyParts := strings.Split(key, "/")
@@ -333,6 +318,10 @@ func (s *S3CacheStore) Delete(ctx context.Context, artifactID string) error {
 			return fmt.Errorf("s3 cache: listing objects for delete %s: %w", artifactID, err)
 		}
 		for _, obj := range page.Contents {
+			// Only this artifact's own object; deeper keys belong to longer IDs.
+			if !cache.IsDirectChild(prefix, aws.ToString(obj.Key)) {
+				continue
+			}
 			_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 				Bucket: aws.String(s.bucket),
 				Key:    obj.Key,
@@ -382,17 +371,8 @@ func (s *S3CacheStore) List(ctx context.Context, filter cache.CacheFilter) ([]st
 				rel = strings.TrimPrefix(key, s.prefix+"/")
 			}
 
-			parts := strings.Split(rel, "/")
-			var id string
-			if len(parts) == 5 {
-				// 4-segment layout: eco/name/version/filename/sha256
-				eco, name, version, filename := parts[0], parts[1], parts[2], parts[3]
-				id = eco + ":" + name + ":" + version + ":" + filename
-			} else if len(parts) == 4 {
-				// 3-segment layout: eco/name/version/sha256
-				eco, name, version := parts[0], parts[1], parts[2]
-				id = eco + ":" + name + ":" + version
-			} else {
+			id, ok := cache.ArtifactIDFromKey(rel)
+			if !ok {
 				continue
 			}
 

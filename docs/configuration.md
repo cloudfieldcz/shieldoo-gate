@@ -692,13 +692,20 @@ s3://my-bucket/
 └── nuget/Newtonsoft.Json/13.0.3/jkl012...
 ```
 
-Every key segment comes from the artifact ID (`ecosystem:name:version[:filename]`,
-split on `:`), the same way reads, deletes and listing parse it. A Maven ID
-`maven:group:artifact:version` therefore lands at
+Every key segment comes from the artifact ID, split on `:` with one key level
+per segment (`ecosystem:name:version[:...]`), the same way reads, deletes and
+listing derive it. A longer ID therefore nests under a shorter one
+(`pypi:cffi:2.0.0:<wheel>` lands below `pypi/cffi/2.0.0/`), so a read or delete
+of an ID only touches objects **directly** under its prefix
+(`{prefix}/{segments}/{sha256}`); deeper keys belong to the longer IDs and are
+never returned or deleted for the shorter one. A Maven ID
+`maven:group:artifact:version` lands at
 `maven/{group}/{artifact}/{version}/{sha256}` (for example
 `maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses
-`maven__{index}/…`. The Azure Blob, GCS and local backends derive keys from the
-ID the same way (the local backend uses its own directory layout, see [Local Cache Storage Layout](#local-cache-storage-layout)).
+`maven__{index}/…`. An ID with an empty segment or a `.` / `..` path element is
+rejected. The Azure Blob, GCS and local backends derive keys from the ID the
+same way (the local backend uses its own directory layout, see
+[Local Cache Storage Layout](#local-cache-storage-layout)).
 
 Because the key comes from the ID and not from the package name, a few
 ecosystems whose name differs from the ID's name segment also changed key when
@@ -844,6 +851,12 @@ Artifacts are stored under the configured cache path, organized by ecosystem:
         └── python/
             └── sha256_abc123...
 ```
+
+Each `:`-separated segment of the artifact ID is one directory level and the
+cached file sits directly inside the last one. Every segment must match
+`[A-Za-z0-9._-]+`, so IDs whose name contains `/` (Go module paths) are not
+cached by the local backend. Deleting an artifact removes only the files in its
+own directory; subdirectories of longer IDs nested below it stay.
 
 ## Allowlist Format
 
