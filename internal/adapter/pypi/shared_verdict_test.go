@@ -145,7 +145,7 @@ func TestPyPIAdapter_RequiredScannerOutage_OverridePullStoresPendingScan(t *test
 	assert.Equal(t, string(model.StatusPendingScan), status)
 	assert.Equal(t, model.ScanUnavailableReason, reason)
 	assert.True(t, due, "rescan_due_at must be set")
-	assert.Equal(t, http.StatusForbidden, f.get(t, f.projB), "an unscanned artifact is not served to B")
+	assert.Equal(t, http.StatusServiceUnavailable, f.get(t, f.projB), "an unscanned artifact is not served to B; 503 = retry, not a block (#395)")
 }
 
 // TestPyPIAdapter_HardQuarantine_CacheMissWithAllow_Returns403 pins I1.
@@ -162,4 +162,36 @@ func TestPyPIAdapter_HardQuarantine_CacheMissWithAllow_Returns403(t *testing.T) 
 	status, reason, _ := f.row(t)
 	assert.Equal(t, string(model.StatusQuarantined), status)
 	assert.Equal(t, "manual quarantine via API", reason)
+}
+
+// TestPyPIAdapter_ScanPendingCacheHit_DenyReturns403AndAuditsReason pins the
+// #395 review fixes: a project DENY override on a scan-pending cached row is a
+// block (403, not 503), and the BLOCKED audit reason tells a scan-pending
+// refusal from a quarantine refusal.
+func TestPyPIAdapter_ScanPendingCacheHit_DenyReturns403AndAuditsReason(t *testing.T) {
+	f := setupSharedPyPI(t, sharedPyPIOpts{
+		required: true, allowA: true,
+		scanFn: func(_ context.Context, _ scanner.Artifact) (scanner.ScanResult, error) {
+			return scanner.ScanResult{}, scanner.NewScanError(scanner.ErrKindRetryable, errors.New("bridge down"))
+		},
+	})
+	require.Equal(t, http.StatusOK, f.get(t, f.projA), "A's override caches the unscanned artifact")
+	require.Equal(t, http.StatusServiceUnavailable, f.get(t, f.projB))
+
+	_, err := f.db.Exec(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		VALUES ('pypi', 'flagged', '', 'package', 'deny', ?, 'banned', 'test', ?, FALSE)`, f.projB.ID, time.Now().UTC())
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusForbidden, f.get(t, f.projB), "a DENY override is a block, not a retry")
+
+	reasons := map[string]int{}
+	rows, err := f.db.Query(`SELECT reason FROM audit_log WHERE event_type = ? AND artifact_id = ? AND project_id = ?`,
+		string(model.EventBlocked), flaggedID, f.projB.ID)
+	require.NoError(t, err)
+	defer rows.Close()
+	for rows.Next() {
+		var r string
+		require.NoError(t, rows.Scan(&r))
+		reasons[r]++
+	}
+	assert.Equal(t, map[string]int{"scan pending (cached)": 1, "quarantined (cached)": 1}, reasons)
 }

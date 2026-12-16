@@ -47,12 +47,12 @@ type TriageRequest struct {
 
 // TriageResponse holds the AI triage decision.
 type TriageResponse struct {
-	Decision   string  // "ALLOW" or "QUARANTINE"
-	Confidence float32
+	Decision    string // "ALLOW" or "QUARANTINE"
+	Confidence  float32
 	Explanation string
-	ModelUsed  string
-	TokensUsed int
-	CacheHit   bool
+	ModelUsed   string
+	TokensUsed  int
+	CacheHit    bool
 }
 
 // TriageCacheStore is the interface for triage decision caching (Phase 3).
@@ -308,6 +308,12 @@ func (e *Engine) lookupOverrideByArtifactID(ctx context.Context, artifactID stri
 	if e == nil || e.db == nil || artifactID == "" {
 		return 0, "", false
 	}
+	// Overrides are per project (ADR-023); without one there is nothing to
+	// look up, so skip the artifacts query (license re-evaluation walks every
+	// artifact without a project).
+	if p := project.FromContext(ctx); p == nil || p.ID <= 0 {
+		return 0, "", false
+	}
 
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -360,6 +366,13 @@ func (e *Engine) HasOverride(ctx context.Context, ecosystem scanner.Ecosystem, n
 		return 0, false
 	}
 	return id, true
+}
+
+// OnScanError returns the configured policy.on_scan_error mode. Thread-safe.
+func (e *Engine) OnScanError() ScanErrorMode {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg.OnScanError
 }
 
 // RetryAfter returns the configured Retry-After hint for pull-path 503
@@ -688,8 +701,9 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		log.Error().Err(err).Int64("project_id", projectID).Str("artifact_id", artifactID).
 			Msg("policy: cache-hit license check: resolver error — blocking (fail-closed)")
 		return PolicyResult{
-			Action: ActionBlock,
-			Reason: fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifactID),
+			Action:       ActionBlock,
+			Reason:       fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifactID),
+			LookupFailed: true,
 		}
 	}
 	if license.IsDisabled(pol) {
@@ -710,8 +724,9 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 			log.Error().Err(err).Str("artifact_id", artifactID).
 				Msg("policy: cache-hit license check: metadata read error — blocking (fail-closed)")
 			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifactID),
+				Action:       ActionBlock,
+				Reason:       fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifactID),
+				LookupFailed: true,
 			}
 		}
 		if meta != nil {
@@ -720,21 +735,11 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 	}
 
 	if len(licenses) == 0 {
-		// No license data — apply on_sbom_error.
-		switch e.onSBOMError {
-		case license.ActionBlock:
-			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: SBOM unavailable for %s, on_sbom_error=block", artifactID),
-			}
-		case license.ActionWarn:
-			return PolicyResult{
-				Action:   ActionAllow,
-				Warnings: []string{"license: SBOM unavailable — policy check skipped"},
-			}
-		default:
-			return PolicyResult{Action: ActionAllow}
+		r := e.missingLicenseResult(pol, artifactID)
+		if r.Action == "" {
+			r.Action = ActionAllow
 		}
+		return r
 	}
 
 	decision := e.licenseEval.Evaluate(ctx, pol, licenses)
@@ -745,6 +750,34 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		return PolicyResult{Action: ActionAllow, Warnings: []string{decision.Reason}}
 	}
 	return PolicyResult{Action: ActionAllow}
+}
+
+// missingLicenseResult decides an artifact without any license data (no
+// scanner licenses, no sbom_metadata row). The fresh-scan and the cache-hit
+// paths share it so both decide alike.
+//
+// A strict policy — an allowlist, or unknown_action=block — never serves an
+// artifact whose license was never evaluated: a missing license is treated
+// like an unknown one, which such a policy cannot admit. Every other policy
+// applies on_sbom_error (allow | warn | block). The returned Action is
+// ActionBlock or empty (allow, possibly with a warning).
+func (e *Engine) missingLicenseResult(pol license.Policy, artifactID string) PolicyResult {
+	if len(pol.Allowed) > 0 || pol.UnknownAction == license.UnknownBlock {
+		return PolicyResult{
+			Action: ActionBlock,
+			Reason: fmt.Sprintf("license: no license metadata for %s; %s policy admits only known licenses (allowlist or unknown_action=block)", artifactID, pol.Source),
+		}
+	}
+	switch e.OnSBOMError() {
+	case license.ActionBlock:
+		return PolicyResult{
+			Action: ActionBlock,
+			Reason: fmt.Sprintf("license: SBOM unavailable for %s, on_sbom_error=block", artifactID),
+		}
+	case license.ActionWarn:
+		return PolicyResult{Warnings: []string{"license: SBOM unavailable — policy check skipped"}}
+	}
+	return PolicyResult{}
 }
 
 // evaluateSuspicious handles SUSPICIOUS verdicts based on the configured policy mode.
@@ -837,8 +870,15 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 
 	pol, err := e.licenseResolver.ResolveForProject(ctx, projectID, projectLabel)
 	if err != nil {
-		log.Warn().Err(err).Int64("project_id", projectID).Msg("policy: resolve license policy failed — allowing")
-		return PolicyResult{}, false
+		// FAIL-CLOSED, like the cache-hit gate (EvaluateLicensesOnly): without
+		// the policy the engine cannot tell a strict project from a lax one.
+		log.Error().Err(err).Int64("project_id", projectID).Str("artifact_id", artifact.ID).
+			Msg("policy: resolve license policy failed — blocking (fail-closed)")
+		return PolicyResult{
+			Action:       ActionBlock,
+			Reason:       fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifact.ID),
+			LookupFailed: true,
+		}, true
 	}
 
 	// "disabled" mode for this project → skip.
@@ -858,25 +898,22 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 		if err == nil && meta != nil {
 			licenses = meta.Licenses()
 		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			log.Warn().Err(err).Str("artifact_id", artifact.ID).Msg("policy: sbom metadata read failed")
+			// FAIL-CLOSED, like the cache-hit gate.
+			log.Error().Err(err).Str("artifact_id", artifact.ID).
+				Msg("policy: sbom metadata read failed — blocking (fail-closed)")
+			return PolicyResult{
+				Action:       ActionBlock,
+				Reason:       fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifact.ID),
+				LookupFailed: true,
+			}, true
 		}
 	}
 
 	if len(licenses) == 0 {
-		// No license data available — apply on_sbom_error.
-		switch e.onSBOMError {
-		case license.ActionBlock:
-			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: SBOM unavailable for %s, on_sbom_error=block", artifact.ID),
-			}, true
-		case license.ActionWarn:
-			return PolicyResult{
-				Warnings: []string{"license: SBOM unavailable — policy check skipped"},
-			}, false // allow the rest of pipeline to run; just carry the warning forward
-		default: // allow
-			return PolicyResult{}, false
-		}
+		// A block is terminal; a warning is carried forward and the rest of
+		// the pipeline still runs.
+		r := e.missingLicenseResult(pol, artifact.ID)
+		return r, r.Action == ActionBlock
 	}
 
 	decision := e.licenseEval.Evaluate(ctx, pol, licenses)

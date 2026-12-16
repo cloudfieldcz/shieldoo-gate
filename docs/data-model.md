@@ -338,7 +338,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `RESCAN_QUEUED` | Manual rescan triggered via API |
 | `ALLOWED_WITH_WARNING` | Artifact served but a non-blocking warning was attached (e.g. license warn) |
 | `SERVED_UNDER_OVERRIDE` | Soft-quarantined or unscanned artifact served to a project through its ALLOW override; reason holds `override_id` and the shared reason, `project_id` is set. Cache hits write it at most once per hour per (artifact, project, override); fresh-scan serves always write it ([ADR-023](adr/ADR-023-per-project-override-precedence.md)) |
-| `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy |
+| `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy, including missing license data under a strict (allowlist / `unknown_action: block`) policy. The cache-hit gate writes it at most once per minute per (artifact, project), so a refused docker pull (manifest HEAD + GET) leaves one row |
 | `LICENSE_WARNED` | Artifact served with a license-policy warning |
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
 | `PROJECT_NOT_FOUND` | Strict-mode request referenced an unknown project label |
@@ -766,7 +766,7 @@ Singleton row (CHECK constraint `id = 1`) holding the global license policy used
 | `warned_json` | TEXT | JSON array of SPDX IDs to warn on |
 | `allowed_json` | TEXT | JSON array of SPDX IDs to explicitly allow |
 | `unknown_action` | TEXT | Action for SPDX IDs not in any list: `allow`, `warn`, or `block` |
-| `on_sbom_error` | TEXT | Action when SBOM generation fails: `allow`, `warn`, or `block` |
+| `on_sbom_error` | TEXT | Action when an artifact has no license data: `allow`, `warn`, or `block`. Not consulted for a strict policy (non-empty allowlist or `unknown_action: block`), which always blocks missing license data ([policy.md](policy.md#artifacts-without-license-data)) |
 | `or_semantics` | TEXT | How to evaluate `OR` license expressions: `any_allowed` (permissive — pass if any operand allowed) or `all_allowed` (strict — pass only if all operands allowed) |
 | `updated_at` | TIMESTAMPTZ NOT NULL | Last update timestamp |
 | `updated_by` | TEXT | User who last updated the policy |

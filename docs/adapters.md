@@ -26,6 +26,7 @@ All adapters (except Docker, see below) follow this pattern when a client reques
 4. Check artifact_status in DB:
    │
    ├── QUARANTINED → return 403 with JSON error
+   ├── PENDING_SCAN, scanner unavailable → return 503 + Retry-After
    ├── CLEAN (cached) → serve from local cache
    └── Not found → continue to step 5
    │
@@ -54,6 +55,10 @@ When an artifact is blocked or quarantined, the adapter returns HTTP 403 with:
 ```
 
 The `error` field is `"blocked"` when the policy action is BLOCK, or `"quarantined"` when the action is QUARANTINE.
+
+### Scan-Unavailable Response
+
+A request that cannot get a verdict because a **required** scanner is unavailable is not a block: the adapter answers **`503 Service Unavailable`** with a `Retry-After` header (`policy.retry_after`, default 30s, plus up to 20% jitter) and an `"error": "scanner unavailable"` JSON body. This applies to the fresh pipeline (`policy.on_scan_error: quarantine`, retryable error) and to a **cached** artifact whose shared status is `PENDING_SCAN` with reason `scan pending: required scanner unavailable` (for example, another project pulled it through an ALLOW override during the outage), on every serve path: cache hit, post-lock cache hit, and the Docker manifest `HEAD`. `adapter.WriteQuarantineRefusal` picks the status after `adapter.QuarantineBlocks` refused the request, so the status code never turns a block into a serve. The cached row gets 503 only when all of these hold (`adapter.ScanPendingRefusal`): the row is scan pending, `policy.on_scan_error` is `quarantine` (under `block` the fresh pull answers 403, and so does the cache hit), and the project holds no DENY override (a DENY is a block). Every other refusal, and policy blocks in general, keep `403` (Go modules: `410`). The cache-hit `BLOCKED` audit row says `scan pending (cached)` for a 503 refusal and `quarantined (cached)` otherwise. See [Scanner Failure Policy](policy.md#scanner-failure-policy).
 
 ### Upstream Metadata Proxy Size Limit
 

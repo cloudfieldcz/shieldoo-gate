@@ -62,7 +62,7 @@ func QuarantineBlocks(ctx context.Context, db *config.GateDB, eng *policy.Engine
 	}
 	// Debounced: at most one row per (artifact, project, override) and
 	// ServedUnderOverrideAuditInterval, since cache hits are hot.
-	key := servedOverrideKey{artifactID: artifactID, overrideID: hit.ID}
+	key := auditKey{artifactID: artifactID, overrideID: hit.ID}
 	if p := project.FromContext(ctx); p != nil {
 		key.projectID = p.ID
 	}
@@ -78,6 +78,87 @@ func QuarantineBlocks(ctx context.Context, db *config.GateDB, eng *policy.Engine
 	}); err != nil {
 		servedOverrideAudit.forget(key)
 	}
+	return false
+}
+
+// IsScanPending reports whether status only waits for a required scanner
+// that was unavailable (PENDING_SCAN with model.ScanUnavailableReason). The
+// row still blocks in QuarantineBlocks unless the project holds an ALLOW
+// override.
+func IsScanPending(status *model.ArtifactStatus) bool {
+	return status != nil && status.Status == model.StatusPendingScan && status.QuarantineReason == model.ScanUnavailableReason
+}
+
+// Audit reasons for a cache-hit refusal by QuarantineBlocks.
+const (
+	CachedRefusalQuarantined = "quarantined (cached)"
+	CachedRefusalScanPending = "scan pending (cached)"
+)
+
+// CachedRefusalReason returns the BLOCKED audit reason for a cache-hit
+// refusal; pending is the result of WriteQuarantineRefusal or
+// ScanPendingRefusal.
+func CachedRefusalReason(pending bool) string {
+	if pending {
+		return CachedRefusalScanPending
+	}
+	return CachedRefusalQuarantined
+}
+
+// ScanPendingRefusal reports whether a request that QuarantineBlocks refused
+// is refused only because a required scanner is unavailable, so it is
+// answered with 503 + Retry-After rather than a block status. All of:
+//   - the row is scan pending (IsScanPending);
+//   - policy.on_scan_error is quarantine — the mode whose fresh-pull answer
+//     to an outage is 503; under block the fresh pull answers 403, and the
+//     cache hit agrees;
+//   - the project holds no DENY override: a DENY is a block, whatever the
+//     scan state.
+func ScanPendingRefusal(ctx context.Context, eng *policy.Engine, artifactID string, status *model.ArtifactStatus) bool {
+	if !IsScanPending(status) {
+		return false
+	}
+	if eng == nil {
+		return true
+	}
+	if eng.OnScanError() != policy.ScanErrorModeQuarantine {
+		return false
+	}
+	if hit, ok := eng.LookupOverrideForArtifact(ctx, artifactID); ok && hit.Kind == policy.OverrideKindDeny {
+		return false
+	}
+	return true
+}
+
+// WriteScanPending writes 503 + Retry-After (policy.retry_after, jittered)
+// for a scan-pending refusal.
+func WriteScanPending(w http.ResponseWriter, eng *policy.Engine, artifactID string) {
+	var retryAfter time.Duration
+	if eng != nil {
+		retryAfter = eng.RetryAfter()
+	}
+	WriteRetryLater(w, artifactID, model.ScanUnavailableReason, retryAfter)
+}
+
+// WriteQuarantineRefusal answers a request that QuarantineBlocks refused:
+// 503 + Retry-After when ScanPendingRefusal holds, so clients can tell a
+// transient scanner outage from a block and retry; 403 otherwise. Both
+// refuse: the status code never turns a block into a serve. It returns
+// whether the refusal was scan pending (for CachedRefusalReason).
+func WriteQuarantineRefusal(ctx context.Context, w http.ResponseWriter, eng *policy.Engine, artifactID string, status *model.ArtifactStatus) bool {
+	if ScanPendingRefusal(ctx, eng, artifactID, status) {
+		WriteScanPending(w, eng, artifactID)
+		return true
+	}
+	reason := ""
+	if status != nil {
+		reason = status.QuarantineReason
+	}
+	WriteJSONError(w, http.StatusForbidden, ErrorResponse{
+		Error:    "quarantined",
+		Artifact: artifactID,
+		Reason:   reason,
+	})
 	return false
 }
 
