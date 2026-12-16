@@ -66,6 +66,15 @@ test('typosquat block is overridable from the artifacts pane', async ({ page }) 
 
   await page.getByRole('button', { name: 'Release' }).click()
 
+  // Release is per project (ADR-023): pick the project the proxy request ran
+  // under (the Basic-auth user name is the project label).
+  const dialog = page.getByRole('dialog', { name: 'Release for a project' })
+  const option = dialog.locator('option', { hasText: PROXY_USER }).first()
+  await dialog.getByLabel('Project').selectOption((await option.getAttribute('value')) ?? '')
+  await dialog.getByLabel('Reason (optional)').fill('ui e2e: typosquat false positive')
+  await dialog.getByRole('button', { name: 'Release' }).click()
+  await expect(dialog).toHaveCount(0)
+
   // 4. Active-override block should appear with the package-scope label.
   await expect(page.getByText('Active Override')).toBeVisible({ timeout: 10_000 })
   await expect(page.getByText('All versions')).toBeVisible()
