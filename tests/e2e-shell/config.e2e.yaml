@@ -133,7 +133,10 @@ scanners:
   criticality:                            # per-scanner failure mode, keyed by scanner Name(); unlisted => best_effort
     builtin-threat-feed: "required"
     guarddog: "required"
-    ai-scanner: "required"
+    # ai-scanner is NOT listed (=> best_effort): AI is opt-in in E2E (off
+    # unless tests/e2e-shell/.env enables it). A required scanner that is not
+    # registered stops the gate at startup, so listing it here would make the
+    # whole suite depend on Azure OpenAI credentials.
     version-diff: "required"
     builtin-reputation: "required"
   guarddog:

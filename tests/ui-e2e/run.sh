@@ -76,7 +76,9 @@ trap cleanup EXIT
 
 # Derive the creds-free UI config from the shell-e2e config: downgrade the
 # AI-backed scanners to best_effort so the gate boots without Azure OpenAI
-# credentials. Regenerated every run so it tracks config.e2e.yaml; git-ignored.
+# credentials (config.e2e.yaml already leaves ai-scanner best_effort; the sed
+# keeps both in case it is listed again). Regenerated every run so it tracks
+# config.e2e.yaml; git-ignored.
 echo "=== ui-e2e: deriving creds-free config (config.ui.yaml) ==="
 sed -E 's/(ai-scanner|version-diff): "required"/\1: "best_effort"/' "${SRC_CONFIG}" > "${UI_CONFIG}"
 
