@@ -35,6 +35,10 @@ type twoProjectDocker struct {
 }
 
 func setupTwoProjectDocker(t *testing.T) *twoProjectDocker {
+	return setupTwoProjectDockerWith(t, scanner.VerdictMalicious, policy.OverrideKindAllow)
+}
+
+func setupTwoProjectDockerWith(t *testing.T, verdict scanner.Verdict, kindA string) *twoProjectDocker {
 	t.Helper()
 
 	reg := httptest.NewServer(registry.New())
@@ -54,7 +58,7 @@ func setupTwoProjectDocker(t *testing.T) *twoProjectDocker {
 		name:       "flagger",
 		ecosystems: []scanner.Ecosystem{scanner.EcosystemDocker},
 		scanFn: func(_ context.Context, a scanner.Artifact) (scanner.ScanResult, error) {
-			return scanner.ScanResult{ScannerID: "flagger", Verdict: scanner.VerdictMalicious, Confidence: 1.0}, nil
+			return scanner.ScanResult{ScannerID: "flagger", Verdict: verdict, Confidence: 1.0}, nil
 		},
 	}
 	scanEngine := scanner.NewEngine([]scanner.Scanner{malicious}, 30*time.Second, 0)
@@ -83,8 +87,8 @@ func setupTwoProjectDocker(t *testing.T) *twoProjectDocker {
 	safeName := docker.MakeSafeName("docker.io", "library/flagged")
 	f.artifact = "docker:" + safeName + ":1.0"
 	_, err = db.Exec(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
-		VALUES ('docker', ?, '', 'package', 'allow', ?, 'accepted risk', 'test', ?, FALSE)`,
-		safeName, f.projectA.ID, now)
+		VALUES ('docker', ?, '', 'package', ?, ?, 'test override', 'test', ?, FALSE)`,
+		safeName, kindA, f.projectA.ID, now)
 	require.NoError(t, err)
 	return f
 }
@@ -152,4 +156,17 @@ func TestDockerAdapter_PerProjectOverride_HardQuarantine_BlocksAllProjects(t *te
 
 	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodHead, f.projectA))
 	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodGet, f.projectA))
+}
+
+// TestDockerAdapter_PerProjectDeny_BPullDoesNotUnblockA pins the deny side:
+// B caches a clean image, and A's deny still blocks both HEAD and GET.
+func TestDockerAdapter_PerProjectDeny_BPullDoesNotUnblockA(t *testing.T) {
+	f := setupTwoProjectDockerWith(t, scanner.VerdictClean, policy.OverrideKindDeny)
+
+	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodGet, f.projectA))
+	assert.Equal(t, model.StatusClean, f.status(t), "A's deny must not write QUARANTINED into the shared status")
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectB))
+	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodHead, f.projectA), "HEAD must honor A's deny on a cache hit")
+	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodGet, f.projectA))
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodHead, f.projectB))
 }

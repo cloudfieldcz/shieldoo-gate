@@ -1606,6 +1606,17 @@ func (a *DockerAdapter) handleManifestHead(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
+	// A project DENY override blocks HEAD the same way it blocks GET.
+	if a.policyEng != nil {
+		if hit, ok := a.policyEng.LookupOverrideForArtifact(r.Context(), artifactID); ok && hit.Kind == policy.OverrideKindDeny {
+			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
+				Error:    "blocked",
+				Artifact: artifactID,
+				Reason:   fmt.Sprintf("project policy override (deny) [override_id=%d]", hit.ID),
+			})
+			return
+		}
+	}
 
 	// Cache hit: synthesize headers from the stored manifest body.
 	if cachedPath, cacheErr := a.cache.Get(r.Context(), artifactID); cacheErr == nil {
