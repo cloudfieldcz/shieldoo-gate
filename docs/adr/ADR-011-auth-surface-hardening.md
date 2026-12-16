@@ -94,6 +94,15 @@ wildcard: consistent with this ADR's least-privilege stance (`keys:manage` was s
 of `admin:write` for the same reason), introducing a new scope must be a deliberate
 decision about whether operators should hold it, not a silent auto-grant.
 
+**Addendum — editing keys.** `PATCH /api/v1/api-keys/{id}` lets the owner rename an active
+key or change its scopes without rotating the token. The subset rule applies to the scopes
+being **added** (new minus current). Scopes the key already has are not re-checked:
+keeping them grants nothing new, and checking them would stop a limited PAT from
+renaming a key or reducing its privileges. Removing a scope is therefore always allowed.
+An empty scope list is rejected rather than defaulted to `proxy:fetch`, and revoked keys
+cannot be edited. The change and its audit row (`api_key_scope_changed` or
+`api_key_renamed`) commit in one transaction, so a privilege change cannot go unrecorded.
+
 ### 9. Audit fail-closed for super-token use (MEDIUM)
 
 Both auth paths previously ignored the `super_token_used` audit-write error. They now fail
