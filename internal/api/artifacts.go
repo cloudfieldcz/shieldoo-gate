@@ -800,8 +800,10 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		ProjectID int64  `json:"project_id"`
 		Reason    string `json:"reason"`
 	}
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	// Decode whenever there is a body (a chunked request has ContentLength
+	// -1); an empty body is io.EOF and keeps the defaults.
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
