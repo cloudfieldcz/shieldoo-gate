@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ type dataMigration struct {
 
 var dataMigrations = []dataMigration{
 	{name: "024_pypi_canonical_names", fn: migratePyPICanonicalNames},
+	{name: "025_override_canonical_names", fn: migrateOverrideCanonicalNames},
 }
 
 // runDataMigrations applies any pending Go-level data migrations. Tracked in
@@ -279,5 +281,127 @@ func canonicalizePopularPackagesPyPI(ctx context.Context, db *sqlx.DB) error {
 	if rewrites > 0 {
 		log.Info().Int("rewrites", rewrites).Msg("pypi canonical-name migration: popular_packages done")
 	}
+	return nil
+}
+
+// migrateOverrideCanonicalNames rewrites policy_overrides.name to the
+// ecosystem's canonical form (scanner.CanonicalPackageName) for PyPI and
+// NuGet, including extra-index ecosystems (`pypi__<index>`,
+// `nuget__<index>`). Before every override write path normalised the name,
+// rows such as `PyYAML` or `Corp.Lib` were stored as typed and policy lookups
+// (which compare the canonical name) never matched them.
+//
+// Renaming can make two active rows collide on idx_policy_overrides_unique_active
+// (ecosystem, name, version, scope, project, kind). Per collision group one
+// row is kept — no expiry beats an expiry, a later expiry beats an earlier
+// one, then a row already in canonical form, then the lowest id — and the
+// others are revoked (never deleted) with a reason suffix naming the kept
+// row. ALLOW and DENY never collide (kind is part of the key). Runs in one
+// transaction; idempotent.
+func migrateOverrideCanonicalNames(ctx context.Context, db *sqlx.DB) error {
+	type row struct {
+		ID        int64         `db:"id"`
+		Ecosystem string        `db:"ecosystem"`
+		Name      string        `db:"name"`
+		Version   string        `db:"version"`
+		Scope     string        `db:"scope"`
+		ProjectID sql.NullInt64 `db:"project_id"`
+		Kind      string        `db:"kind"`
+		Revoked   bool          `db:"revoked"`
+		ExpiresAt sql.NullTime  `db:"expires_at"`
+	}
+
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var all []row
+	if err := tx.SelectContext(ctx, &all,
+		`SELECT id, ecosystem, name, version, scope, project_id, kind, revoked, expires_at
+		   FROM policy_overrides ORDER BY id`); err != nil {
+		return fmt.Errorf("listing policy_overrides: %w", err)
+	}
+
+	type groupKey struct {
+		eco, name, version, scope, kind string
+		project                         int64
+	}
+	var renames []row
+	groups := map[groupKey][]row{}
+	for _, r := range all {
+		base := scanner.BaseEcosystem(scanner.Ecosystem(r.Ecosystem))
+		if base != scanner.EcosystemPyPI && base != scanner.EcosystemNuGet {
+			continue
+		}
+		canon := scanner.CanonicalPackageName(scanner.Ecosystem(r.Ecosystem), r.Name)
+		if canon != r.Name {
+			renamed := r
+			renamed.Name = canon
+			renames = append(renames, renamed)
+		}
+		if r.Revoked {
+			continue
+		}
+		k := groupKey{r.Ecosystem, canon, r.Version, r.Scope, r.Kind, r.ProjectID.Int64}
+		// Keep the original name on the grouped copy for the tie-break.
+		groups[k] = append(groups[k], r)
+	}
+
+	// better reports whether a should be kept over b.
+	better := func(a, b row, canon string) bool {
+		switch {
+		case !a.ExpiresAt.Valid && b.ExpiresAt.Valid:
+			return true
+		case a.ExpiresAt.Valid && !b.ExpiresAt.Valid:
+			return false
+		case a.ExpiresAt.Valid && !a.ExpiresAt.Time.Equal(b.ExpiresAt.Time):
+			return a.ExpiresAt.Time.After(b.ExpiresAt.Time)
+		}
+		if (a.Name == canon) != (b.Name == canon) {
+			return a.Name == canon
+		}
+		return a.ID < b.ID
+	}
+
+	revokeSQL := tx.Rebind(`UPDATE policy_overrides
+		SET revoked = TRUE, revoked_at = ?, reason = reason || ?
+		WHERE id = ? AND revoked = FALSE`)
+	now := time.Now().UTC()
+	revoked := 0
+	for k, rows := range groups {
+		if len(rows) < 2 {
+			continue
+		}
+		keep := rows[0]
+		for _, r := range rows[1:] {
+			if better(r, keep, k.name) {
+				keep = r
+			}
+		}
+		for _, r := range rows {
+			if r.ID == keep.ID {
+				continue
+			}
+			suffix := fmt.Sprintf(" (revoked by migration 025: duplicate of override #%d after package-name normalisation)", keep.ID)
+			if _, err := tx.ExecContext(ctx, revokeSQL, now, suffix, r.ID); err != nil {
+				return fmt.Errorf("revoking duplicate override %d: %w", r.ID, err)
+			}
+			revoked++
+		}
+	}
+
+	renameSQL := tx.Rebind(`UPDATE policy_overrides SET name = ? WHERE id = ?`)
+	for _, r := range renames {
+		if _, err := tx.ExecContext(ctx, renameSQL, r.Name, r.ID); err != nil {
+			return fmt.Errorf("renaming override %d: %w", r.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	log.Info().Int("renamed", len(renames)).Int("revoked_duplicates", revoked).
+		Msg("policy override canonical-name migration done")
 	return nil
 }

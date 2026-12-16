@@ -189,7 +189,19 @@ Every override belongs to exactly one project. There is no global tier ([ADR-023
 
 ### Override Names
 
-Override names are stored and matched in the ecosystem's canonical form (`scanner.CanonicalPackageName`): NuGet ids are lowercased (NuGet ids are case-insensitive), PyPI names follow PEP 503 (`Strawberry_GraphQL` → `strawberry-graphql`), every other ecosystem keeps the name as typed (npm, Maven, Go, RubyGems and Docker names are case-sensitive). Every write path normalises the name (`POST /api/v1/overrides`, `POST /api/v1/projects/{id}/overrides`, release, artifact override), and every lookup normalises the request or artifact name the same way — the policy engine (cache hit, fresh scan, typosquat pre-scan), the release DENY check, and the artifact list/detail override views. NuGet lookups compare `LOWER(name)`, so a NuGet row stored with mixed case before this normalisation still matches.
+Override names use the ecosystem's canonical form (`scanner.CanonicalPackageName`):
+
+- **NuGet** — lowercased (NuGet ids are case-insensitive).
+- **PyPI** — PEP 503 (`Strawberry_GraphQL` → `strawberry-graphql`).
+- **Every other ecosystem** — as typed (npm, Maven, Go, RubyGems and Docker names are case-sensitive).
+- **Extra upstream indexes** (`nuget__<index>`, `pypi__<index>`) follow their base ecosystem's rules (`scanner.BaseEcosystem`).
+
+Where it applies:
+
+- **Writes** store the canonical name: `POST /api/v1/overrides`, `POST /api/v1/projects/{id}/overrides`, `POST /api/v1/artifacts/{id}/release`, `POST /api/v1/artifacts/{id}/override`.
+- **Policy lookups** canonicalise the request or stored artifact name before comparing: the policy engine (`lookupOverride` — fresh scan, cache-hit gate via `LookupOverrideForArtifact`, license-only check, typosquat pre-scan `HasOverride`), the release DENY check, the artifact detail `active_overrides` and the artifact list `has_override`. NuGet comparisons use `LOWER(name)`.
+- **Legacy rows** written as typed before this change are rewritten once at startup by the `025_override_canonical_names` data migration. When two active rows collapse onto the same key (ecosystem, name, version, scope, project, kind), one is kept — no expiry first, then the later expiry, then the row already in canonical form, then the lowest id — and the others are revoked (not deleted) with `(revoked by migration 025: duplicate of override #N …)` appended to their reason. ALLOW and DENY rows never collide.
+- **Not normalised:** the version of a version-scoped override (compared exactly), the duplicate check of `POST /api/v1/projects/{id}/overrides`, and the project artifacts pane, which merges pulled artifacts and overrides by the stored name (a mixed-case NuGet artifact and its override can show as two rows).
 
 ### Override Tiers
 
