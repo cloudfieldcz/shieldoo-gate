@@ -172,8 +172,11 @@ func (s *GCSCacheStore) Get(ctx context.Context, artifactID string) (string, err
 	// includes sha256). Only a direct child is this artifact's object: keys
 	// nested deeper belong to longer IDs that extend this one (a per-file
 	// Maven ID under a legacy GAV ID) and must never be served for it.
+	// Delimiter "/" lists one level only (deeper keys come back as synthetic
+	// prefix entries with an empty Name); IsDirectChild re-checks every key.
 	it := s.client.Bucket(s.bucket).Objects(ctx, &gcsstorage.Query{
-		Prefix: prefix,
+		Prefix:    prefix,
+		Delimiter: "/",
 	})
 
 	key := ""
@@ -256,8 +259,11 @@ func (s *GCSCacheStore) Delete(ctx context.Context, artifactID string) error {
 		return err
 	}
 
+	// Delimiter "/" lists one level only (deeper keys come back as synthetic
+	// prefix entries with an empty Name); IsDirectChild re-checks every key.
 	it := s.client.Bucket(s.bucket).Objects(ctx, &gcsstorage.Query{
-		Prefix: prefix,
+		Prefix:    prefix,
+		Delimiter: "/",
 	})
 
 	for {

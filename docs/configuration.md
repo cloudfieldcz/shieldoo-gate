@@ -700,7 +700,9 @@ listing derive it. A longer ID therefore nests under a shorter one
 (`pypi:cffi:2.0.0:<wheel>` lands below `pypi/cffi/2.0.0/`), so a read or delete
 of an ID only touches objects **directly** under its prefix
 (`{prefix}/{segments}/{sha256}`); deeper keys belong to the longer IDs and are
-never returned or deleted for the shorter one. A Maven ID
+never returned or deleted for the shorter one. The S3, Azure Blob and GCS
+backends list with delimiter `/` (one hierarchy level per call) and re-check
+every returned key. A Maven ID
 `maven:group:artifact:version` lands at
 `maven/{group}/{artifact}/{version}/{sha256}` (for example
 `maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses

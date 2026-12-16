@@ -14,6 +14,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/rs/zerolog/log"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
@@ -203,7 +204,9 @@ func (s *AzureBlobStore) Get(ctx context.Context, artifactID string) (string, er
 	// Only a direct child of the prefix is this artifact's blob: deeper names
 	// belong to longer IDs that extend this one (a per-file Maven ID under a
 	// legacy GAV ID) and must never be served for it.
-	pager := s.client.NewListBlobsFlatPager(s.containerName, &azblob.ListBlobsFlatOptions{
+	// Hierarchy listing with delimiter "/" returns one level only (deeper
+	// names come back as blob prefixes); IsDirectChild re-checks every name.
+	pager := s.containerClient().NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
 		Prefix: &prefix,
 	})
 
@@ -290,7 +293,7 @@ func (s *AzureBlobStore) Delete(ctx context.Context, artifactID string) error {
 		return err
 	}
 
-	pager := s.client.NewListBlobsFlatPager(s.containerName, &azblob.ListBlobsFlatOptions{
+	pager := s.containerClient().NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
 		Prefix: &prefix,
 	})
 
@@ -429,6 +432,12 @@ func computeFileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// containerClient returns the client of the cache container (hierarchy
+// listing is only available on the container client).
+func (s *AzureBlobStore) containerClient() *container.Client {
+	return s.client.ServiceClient().NewContainerClient(s.containerName)
 }
 
 // int32Ptr is a helper to create an *int32.

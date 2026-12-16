@@ -216,10 +216,13 @@ func (s *S3CacheStore) Get(ctx context.Context, artifactID string) (string, erro
 	// includes sha256). Only a direct child is this artifact's object: keys
 	// nested deeper belong to longer IDs that extend this one (a per-file
 	// Maven ID under a legacy GAV ID) and must never be served for it.
+	// Delimiter "/" lists one level only, so deeper keys come back as common
+	// prefixes, not contents; IsDirectChild re-checks every key.
 	key := ""
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
-		Bucket: aws.String(s.bucket),
-		Prefix: aws.String(prefix),
+		Bucket:    aws.String(s.bucket),
+		Prefix:    aws.String(prefix),
+		Delimiter: aws.String("/"),
 	})
 	for key == "" && paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
@@ -308,8 +311,9 @@ func (s *S3CacheStore) Delete(ctx context.Context, artifactID string) error {
 	}
 
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
-		Bucket: aws.String(s.bucket),
-		Prefix: aws.String(prefix),
+		Bucket:    aws.String(s.bucket),
+		Prefix:    aws.String(prefix),
+		Delimiter: aws.String("/"),
 	})
 
 	for paginator.HasMorePages() {
