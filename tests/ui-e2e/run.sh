@@ -57,7 +57,10 @@ UPDATE_ARG=""
 KEEP_STACK=false
 for arg in "$@"; do
   case "$arg" in
-    --update) UPDATE_ARG="--update-snapshots" ;;
+    # "all", not the default "changed": a change below maxDiffPixelRatio
+    # (e.g. one new filter control) passes the comparison, so "changed" would
+    # leave the stale baseline in place.
+    --update) UPDATE_ARG="--update-snapshots=all" ;;
     --keep)   KEEP_STACK=true ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
