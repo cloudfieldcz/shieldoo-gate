@@ -31,7 +31,7 @@ info:
       `proxy_auth` is enabled; only the fully unauthenticated dev mode leaves it open.
     - **API-key management** (`/api/v1/api-keys`): additionally requires `keys:manage`,
       and a key cannot be minted with, or later given, scopes the caller does not
-      itself hold.
+      itself hold. Regenerating a key requires holding all of its scopes.
     - **Proxy** (package pulls): require `proxy:fetch`.
     - **Scan-upload**: requires `scan:upload`.
     - **CSRF**: cookie-authenticated mutations must be same-origin (or carry the
@@ -424,7 +424,7 @@ paths:
           description: Filter by event type
           schema:
             type: string
-            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, api_key_scope_changed, api_key_renamed]
+            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, api_key_scope_changed, api_key_renamed, api_key_regenerated]
       responses:
         "200":
           description: Paginated list of audit log entries
@@ -955,6 +955,86 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Key not found
+
+  /api/v1/api-keys/{id}/regenerate:
+    post:
+      summary: Regenerate the token of an API key
+      operationId: regenerateAPIKey
+      tags: [api-keys]
+      description: |
+        Replaces the secret of an active API key owned by the caller and returns the new
+        token once. The id, name, scopes and creation date stay the same. The old token
+        stops working immediately; there is no period in which both work.
+
+        Requires `admin:write` and `keys:manage` (OIDC operator sessions have both).
+        Because the response reveals a working token, the caller must hold **all** scopes
+        of the key. A key may regenerate itself if it has the required scopes.
+
+        If the response is lost, the new token cannot be shown again; regenerate once
+        more. Every regeneration writes one `api_key_regenerated` audit entry, which never
+        contains a token or its hash.
+
+        The request takes no body. Only available when both `auth.enabled` and
+        `proxy_auth.enabled` are true.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Token regenerated
+          headers:
+            Cache-Control:
+              description: Always `no-store`, because the body contains a secret
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKeyCreateResponse"
+        "400":
+          description: Invalid key id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required, or the caller has no email (e.g. the global token)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: |
+            Missing `admin:write` or `keys:manage`, the key belongs to another user, or it
+            has a scope the caller does not hold
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Key not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: |
+            The key is revoked, or it was revoked, regenerated or had its scopes changed
+            while the request was processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Database error. If the old token stopped working, regenerate again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/admin/policy-mode:
     get:
@@ -1989,7 +2069,7 @@ components:
         - `scan:upload` — POST CycloneDX SBOMs to `/api/v1/projects/{label}/components/{name}/scans`.
         - `admin:read` — read-only admin API (artifacts, vulnerabilities, audit log).
         - `admin:write` — write admin API (overrides, ignores, deletes, rescan).
-        - `keys:manage` — create, list, update and revoke API keys (`/api/v1/api-keys`).
+        - `keys:manage` — create, list, update, regenerate and revoke API keys (`/api/v1/api-keys`).
 
     APIKeyUpdateRequest:
       type: object
@@ -2024,6 +2104,7 @@ components:
 
     APIKeyCreateResponse:
       type: object
+      description: Returned when a key is created and when its token is regenerated.
       properties:
         id:
           type: integer
@@ -2350,7 +2431,7 @@ components:
           format: date-time
         event_type:
           type: string
-          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, api_key_scope_changed, api_key_renamed]
+          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, api_key_scope_changed, api_key_renamed, api_key_regenerated]
         artifact_id:
           type: string
         client_ip:

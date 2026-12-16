@@ -854,7 +854,7 @@ GOPROXY=https://user:TOKEN@gate:8087 go mod download
 
 | Type | Description | Management |
 |---|---|---|
-| **Per-user PAT** | Personal Access Token tied to OIDC user | `/api/v1/api-keys` — create, list, edit name/scopes (`PATCH`), revoke; or the **Profile** page (requires OIDC auth) |
+| **Per-user PAT** | Personal Access Token tied to OIDC user | `/api/v1/api-keys` — create, list, edit name/scopes (`PATCH`), regenerate the token, revoke; or the **Profile** page (requires OIDC auth) |
 | **Global token** | Shared token from env var | Set via `proxy_auth.global_token_env` config |
 
 ### TLS Requirement

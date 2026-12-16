@@ -110,6 +110,19 @@ from the key's current effective scopes, the request fails with 409. It is only 
 never granted, and the admin UI always sends it with `scopes`. It is optional so that
 scripts can still set an absolute scope list.
 
+**Addendum — regenerating tokens.** `POST /api/v1/api-keys/{id}/regenerate` replaces the
+secret of an active key and returns the new token once, so tokens can be rotated without
+creating another key. Unlike an edit, it requires the caller to hold **all** scopes of the
+key, not only added ones: the caller of an edit never learns the secret, but here it
+receives a working token. The same rule lets a key with `admin:write` and `keys:manage`
+rotate itself. The update also matches the previous hash and scopes, so of two parallel
+regenerations one fails with 409, and nobody receives a token stronger than the one that
+was authorized.
+
+The old token stops working at once. A grace period would need a second hash per key and
+would keep a possibly leaked token alive. The new hash and the `api_key_regenerated` audit
+row commit in one transaction; neither the tokens nor their hashes are logged or audited.
+
 ### 9. Audit fail-closed for super-token use (MEDIUM)
 
 Both auth paths previously ignored the `super_token_used` audit-write error. They now fail
