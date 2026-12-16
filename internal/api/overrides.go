@@ -259,7 +259,7 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 	// Get override details for audit log
 	var override model.PolicyOverride
 	err = tx.QueryRowxContext(r.Context(),
-		`SELECT id, ecosystem, name, version, scope, reason, created_by, created_at, revoked
+		`SELECT id, project_id, ecosystem, name, version, scope, reason, created_by, created_at, revoked
 		 FROM policy_overrides WHERE id = ?`, id).StructScan(&override)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "override not found")
@@ -281,9 +281,9 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 	artifactID := fmt.Sprintf("%s:%s:%s", override.Ecosystem, override.Name, override.Version)
 	userEmail := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
-		 VALUES (?, ?, ?, ?, ?)`,
-		now, model.EventOverrideRevoked, artifactID, fmt.Sprintf("revoked override #%d", id), userEmail)
+		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		now, model.EventOverrideRevoked, artifactID, override.ProjectID, fmt.Sprintf("revoked override #%d", id), userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -296,6 +296,7 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventOverrideRevoked,
 		ArtifactID: artifactID,
+		ProjectID:  override.ProjectID,
 		Reason:     fmt.Sprintf("revoked override #%d", id),
 		UserEmail:  userEmail,
 	})

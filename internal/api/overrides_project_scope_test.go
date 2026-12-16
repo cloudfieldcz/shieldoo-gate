@@ -1,8 +1,11 @@
 package api_test
 
 import (
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
@@ -246,4 +249,21 @@ func TestHandleGetArtifact_ActiveOverrides_IncludeProjectAndKind(t *testing.T) {
 	require.NotNil(t, body.ActiveOverrides[0].ProjectID)
 	assert.Equal(t, pid, *body.ActiveOverrides[0].ProjectID)
 	assert.Equal(t, "allow", body.ActiveOverrides[0].Kind)
+}
+
+func TestHandleRevokeOverride_ProjectOverride_AuditRowCarriesProjectID(t *testing.T) {
+	srv, db := newTestServer(t)
+	pid := insertProjectRow(t, db, "team-audit")
+	insertOverrideRow(t, db, pid, "requests", "2.32.3", "version", "fp", "alice@example.com", false)
+	var oid int64
+	require.NoError(t, db.QueryRow(`SELECT id FROM policy_overrides WHERE project_id = ?`, pid).Scan(&oid))
+
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/overrides/%d", oid), nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var auditProject sql.NullInt64
+	require.NoError(t, db.QueryRow(`SELECT project_id FROM audit_log WHERE event_type = 'OVERRIDE_REVOKED'`).Scan(&auditProject))
+	require.True(t, auditProject.Valid, "revoke audit row must carry the override's project_id")
+	assert.Equal(t, pid, auditProject.Int64)
 }
