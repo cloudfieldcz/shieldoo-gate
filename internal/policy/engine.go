@@ -198,25 +198,31 @@ func (e *Engine) SetOnSBOMError(a license.Action) {
 }
 
 // Override kinds. An "allow" override lets a package through despite a block;
-// a "deny" override blocks a package despite an allowance. Per-project deny
-// always beats per-project allow which always beats global allow.
+// a "deny" override blocks a package despite an allowance. Overrides are
+// strictly per project (ADR-023): deny beats allow within the project, and a
+// row without a project (project_id IS NULL) never matches.
 const (
 	OverrideKindAllow = "allow"
 	OverrideKindDeny  = "deny"
 )
 
-// lookupOverride resolves the most specific active override for the given
-// (ecosystem, name, version) tuple in the request's project context. Returns
-// the matching row's ID, its kind ("allow" or "deny"), and true on a hit.
+// OverrideHit identifies the active override that matched a request.
+type OverrideHit struct {
+	ID   int64
+	Kind string // OverrideKindAllow | OverrideKindDeny
+}
+
+// lookupOverride resolves the active override for the given (ecosystem, name,
+// version) tuple in the request's project. Returns the matching row's ID, its
+// kind ("allow" or "deny"), and true on a hit.
 //
-// Resolution precedence:
-//  1. Per-project DENY  (project_id = current, kind = 'deny')
-//  2. Per-project ALLOW (project_id = current, kind = 'allow')
-//  3. Global ALLOW       (project_id IS NULL, kind = 'allow')
+// Resolution precedence (ADR-023):
+//  1. Project DENY  (project_id = current, kind = 'deny')
+//  2. Project ALLOW (project_id = current, kind = 'allow')
 //
 // Within a tier the most recently created row wins. The project is read from
-// ctx via project.FromContext — when no project is on context only the global
-// tier is consulted (matches typosquat back-compat semantics).
+// ctx via project.FromContext. When no project is on context, no override
+// matches.
 //
 // Pass version="" for name-only requests; only package-scoped overrides will
 // match in that case.
@@ -225,9 +231,9 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 		return 0, "", false
 	}
 
-	var projectID int64
-	if proj := project.FromContext(ctx); proj != nil {
-		projectID = proj.ID
+	proj := project.FromContext(ctx)
+	if proj == nil || proj.ID <= 0 {
+		return 0, "", false
 	}
 
 	// Detach from request context — the HTTP request context may already be
@@ -238,49 +244,27 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 
 	now := time.Now().UTC()
 
-	if projectID > 0 {
-		if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindDeny, &projectID, now); ok {
-			return id, OverrideKindDeny, true
-		}
-		if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindAllow, &projectID, now); ok {
-			return id, OverrideKindAllow, true
-		}
+	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindDeny, proj.ID, now); ok {
+		return id, OverrideKindDeny, true
 	}
-	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindAllow, nil, now); ok {
+	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindAllow, proj.ID, now); ok {
 		return id, OverrideKindAllow, true
 	}
 	return 0, "", false
 }
 
-// queryOverride runs one tier of the precedence ladder. projectID == nil means
-// "global rows only" (project_id IS NULL); a non-nil pointer means rows scoped
-// to that project.
-func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem, name, version, kind string, projectID *int64, now time.Time) (int64, bool) {
-	var (
-		id  int64
-		err error
-	)
-	if projectID == nil {
-		err = e.db.QueryRowContext(ctx,
-			`SELECT id FROM policy_overrides
-			 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
-			   AND kind = ? AND project_id IS NULL
-			   AND (expires_at IS NULL OR expires_at > ?)
-			   AND (scope = 'package' OR (scope = 'version' AND version = ?))
-			 ORDER BY created_at DESC, id DESC LIMIT 1`,
-			string(ecosystem), name, kind, now, version,
-		).Scan(&id)
-	} else {
-		err = e.db.QueryRowContext(ctx,
-			`SELECT id FROM policy_overrides
-			 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
-			   AND kind = ? AND project_id = ?
-			   AND (expires_at IS NULL OR expires_at > ?)
-			   AND (scope = 'package' OR (scope = 'version' AND version = ?))
-			 ORDER BY created_at DESC, id DESC LIMIT 1`,
-			string(ecosystem), name, kind, *projectID, now, version,
-		).Scan(&id)
-	}
+// queryOverride runs one tier of the precedence ladder for one project.
+func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem, name, version, kind string, projectID int64, now time.Time) (int64, bool) {
+	var id int64
+	err := e.db.QueryRowContext(ctx,
+		`SELECT id FROM policy_overrides
+		 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
+		   AND kind = ? AND project_id = ?
+		   AND (expires_at IS NULL OR expires_at > ?)
+		   AND (scope = 'package' OR (scope = 'version' AND version = ?))
+		 ORDER BY created_at DESC, id DESC LIMIT 1`,
+		string(ecosystem), name, kind, projectID, now, version,
+	).Scan(&id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, false
@@ -298,8 +282,8 @@ func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem,
 
 // lookupOverrideByArtifactID resolves an override using the artifact's
 // (ecosystem, name, version) read from the artifacts table. Used by the
-// cache-hit license path which only has the opaque artifact ID. Same
-// precedence as lookupOverride.
+// cache-hit paths which only have the opaque artifact ID. Same precedence as
+// lookupOverride.
 func (e *Engine) lookupOverrideByArtifactID(ctx context.Context, artifactID string) (int64, string, bool) {
 	if e == nil || e.db == nil || artifactID == "" {
 		return 0, "", false
@@ -326,11 +310,22 @@ func (e *Engine) lookupOverrideByArtifactID(ctx context.Context, artifactID stri
 	return e.lookupOverride(ctx, scanner.Ecosystem(ecosystem), name, version)
 }
 
-// HasOverride returns the matching override's ID and true if there is an
-// active, non-revoked, non-expired ALLOW override that would let the given
-// (ecosystem, name, version) tuple through. Both per-project and global ALLOW
-// overrides match; the project is resolved from ctx. DENY overrides are not
-// returned here — they are surfaced through Evaluate / EvaluateLicensesOnly.
+// LookupOverrideForArtifact returns the override that the request's project
+// holds for a stored artifact. Serve-time gates use it to decide whether a
+// shared QUARANTINED status blocks this project (ADR-023).
+func (e *Engine) LookupOverrideForArtifact(ctx context.Context, artifactID string) (OverrideHit, bool) {
+	id, kind, ok := e.lookupOverrideByArtifactID(ctx, artifactID)
+	if !ok {
+		return OverrideHit{}, false
+	}
+	return OverrideHit{ID: id, Kind: kind}, true
+}
+
+// HasOverride returns the matching override's ID and true if the request's
+// project holds an active, non-revoked, non-expired ALLOW override that would
+// let the given (ecosystem, name, version) tuple through. A project DENY
+// override wins and makes HasOverride return false. DENY overrides are
+// surfaced through Evaluate / EvaluateLicensesOnly.
 //
 // This signature is preserved for the typosquat pre-scan path, where the only
 // meaningful question is "should this be let through despite the typosquat
@@ -370,22 +365,32 @@ func (e *Engine) Evaluate(ctx context.Context, artifact scanner.Artifact, scanRe
 // checked first, then static allowlist, then license policy, then required
 // scanner availability (per on_scan_error), then verdict rules.
 func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, report scanner.ScanReport) PolicyResult {
-	// DB override check: deny and allow both intentionally bypass scanner availability.
+	// DB override check: deny and allow both intentionally bypass scanner
+	// availability. The base verdict is still computed, because adapters
+	// persist the shared artifact_status from it (ADR-023).
 	if id, kind, ok := e.lookupOverride(ctx, artifact.Ecosystem, artifact.Name, artifact.Version); ok {
-		switch kind {
-		case OverrideKindDeny:
-			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("project policy override (deny): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id),
-			}
-		case OverrideKindAllow:
-			return PolicyResult{
-				Action: ActionAllow,
-				Reason: fmt.Sprintf("policy override: %s:%s:%s", artifact.Ecosystem, artifact.Name, artifact.Version),
-			}
+		base := e.evaluateBase(ctx, artifact, report)
+		result := PolicyResult{
+			OverrideID:      id,
+			OverrideKind:    kind,
+			BaseAction:      base.Action,
+			BaseReason:      base.Reason,
+			ScanUnavailable: base.ScanUnavailable,
 		}
+		if kind == OverrideKindDeny {
+			result.Action = ActionBlock
+			result.Reason = fmt.Sprintf("project policy override (deny): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id)
+		} else {
+			result.Action = ActionAllow
+			result.Reason = fmt.Sprintf("project policy override (allow): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id)
+		}
+		return result
 	}
+	return e.evaluateBase(ctx, artifact, report)
+}
 
+// evaluateBase applies every policy step except DB overrides.
+func (e *Engine) evaluateBase(ctx context.Context, artifact scanner.Artifact, report scanner.ScanReport) PolicyResult {
 	// Static allowlist check.
 	if isAllowlisted(artifact, e.allowlist) {
 		return PolicyResult{Action: ActionAllow, Reason: "artifact is in allowlist"}
