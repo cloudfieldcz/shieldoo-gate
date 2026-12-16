@@ -318,8 +318,8 @@ func (s *Server) Routes() chi.Router {
 
 			// API key management (only when auth + proxy_auth are both enabled).
 			// Gated on the dedicated keys:manage scope (in addition to the method
-			// scope) so a general admin:write token cannot mint/revoke keys unless
-			// explicitly granted. OIDC operator sessions are granted keys:manage.
+			// scope) so a general admin:write token cannot mint/edit/revoke keys
+			// unless explicitly granted. OIDC operator sessions are granted keys:manage.
 			if s.proxyAuthEnabled {
 				r.Group(func(r chi.Router) {
 					if s.adminScopeEnforced {
@@ -327,6 +327,7 @@ func (s *Server) Routes() chi.Router {
 					}
 					r.Post("/api-keys", s.handleCreateAPIKey)
 					r.Get("/api-keys", s.handleListAPIKeys)
+					r.Patch("/api-keys/{id}", s.handleUpdateAPIKey)
 					r.Delete("/api-keys/{id}", s.handleRevokeAPIKey)
 				})
 			}

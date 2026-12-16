@@ -3,12 +3,14 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 )
 
 // newScopeTestServer builds a Server whose admin API is gated by the PAT-Bearer
@@ -16,10 +18,24 @@ import (
 // authorization — mirroring a secured deployment (auth/proxy_auth enabled).
 func newScopeTestServer(t *testing.T) (http.Handler, func(scopes string) string) {
 	t.Helper()
+	handler, mintToken, _ := newScopeTestServerWith(t, func(*Server) {})
+	return handler, mintToken
+}
+
+// newAPIKeysScopeTestServer additionally enables auth + proxy_auth, without which
+// the /api-keys routes are not registered.
+func newAPIKeysScopeTestServer(t *testing.T) (http.Handler, func(scopes string) string, *config.GateDB) {
+	t.Helper()
+	return newScopeTestServerWith(t, func(s *Server) { s.SetProxyAuth(true, true) })
+}
+
+func newScopeTestServerWith(t *testing.T, configure func(*Server)) (http.Handler, func(scopes string) string, *config.GateDB) {
+	t.Helper()
 	s, db := setupTestServer(t)
 	pat := auth.NewPATBearerMiddleware(db, "", nil)
 	s.SetAdminAuthChain(auth.NewAdminAuthChain(pat, nil), pat)
 	s.SetAdminScopeEnforcement(true)
+	configure(s)
 	handler := s.Routes()
 
 	// mintToken inserts a PAT with the given comma-separated scopes and returns
@@ -31,11 +47,15 @@ func newScopeTestServer(t *testing.T) (http.Handler, func(scopes string) string)
 		require.NoError(t, err)
 		return plaintext
 	}
-	return handler, mintToken
+	return handler, mintToken, db
 }
 
 func doBearer(handler http.Handler, method, path, token string) int {
-	req := httptest.NewRequest(method, path, nil)
+	return doBearerBody(handler, method, path, token, "")
+}
+
+func doBearerBody(handler http.Handler, method, path, token, body string) int {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -136,4 +156,39 @@ func TestHealth_NoCredentials_Unaffected(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	assert.NotEqual(t, http.StatusForbidden, rec.Code, "health must not require a scope")
 	assert.NotEqual(t, http.StatusUnauthorized, rec.Code, "health must stay unauthenticated")
+}
+
+// patchOwnKeyWith mints a caller PAT with the given scopes plus a target key of the
+// same owner, renames the target through the full router and returns the status and
+// the target's resulting name.
+func patchOwnKeyWith(t *testing.T, scopes string) (int, string) {
+	t.Helper()
+	handler, mint, db := newAPIKeysScopeTestServer(t)
+	tok := mint(scopes)
+	id, err := db.CreateAPIKey("target-hash", "target", "op@example.com")
+	require.NoError(t, err)
+
+	code := doBearerBody(handler, "PATCH", "/api/v1/api-keys/"+itoa(id), tok, `{"name":"renamed"}`)
+
+	key, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+	return code, key.Name
+}
+
+func TestAPIKeysPatch_AdminWriteWithoutKeysManage_Returns403(t *testing.T) {
+	code, name := patchOwnKeyWith(t, "admin:write")
+	assert.Equal(t, http.StatusForbidden, code)
+	assert.Equal(t, "target", name)
+}
+
+func TestAPIKeysPatch_KeysManageWithoutAdminWrite_Returns403(t *testing.T) {
+	code, name := patchOwnKeyWith(t, "keys:manage")
+	assert.Equal(t, http.StatusForbidden, code)
+	assert.Equal(t, "target", name)
+}
+
+func TestAPIKeysPatch_BothScopes_Returns200(t *testing.T) {
+	code, name := patchOwnKeyWith(t, "admin:write,keys:manage")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "renamed", name)
 }
