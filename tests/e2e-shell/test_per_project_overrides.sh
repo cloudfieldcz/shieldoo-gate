@@ -60,7 +60,7 @@ test_per_project_overrides() {
         local pb_code
         pb_code=$(e2e_gate_outcome "$label_b" GET "$pypi_typo_url")
         if [ "$pb_code" != "gate_block" ]; then
-            log_skip "PyPI allow: typosquat pre-scan did not block B (${pb_code}); scanner off?"
+            log_fail "PyPI allow: typosquat pre-scan did not block B (${pb_code})"
         else
             log_pass "PyPI allow: B is blocked by the gate"
             e2e_assert_passed "PyPI allow: A passes the gate" "$(e2e_gate_outcome "$label_a" GET "$pypi_typo_url")"
@@ -104,7 +104,7 @@ test_per_project_overrides() {
         local db_code
         db_code=$(e2e_gate_outcome "$label_b" GET "$nginxx_url")
         if [ "$db_code" != "gate_block" ]; then
-            log_skip "Docker allow: typosquat pre-scan did not block B (${db_code}); scanner off?"
+            log_fail "Docker allow: typosquat pre-scan did not block B (${db_code})"
         else
             log_pass "Docker allow: B is blocked by the gate"
             e2e_assert_passed "Docker allow: A passes the gate" "$(e2e_gate_outcome "$label_a" GET "$nginxx_url")"

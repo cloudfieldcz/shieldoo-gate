@@ -3,15 +3,17 @@
 # epic #382). Every suite uses fresh project labels, so earlier suites and
 # earlier runs cannot leak into the assertions.
 #
-#   test_project_isolation_matrix    typosquat lever, all 7 ecosystems: ALLOW in
-#                                    A passes A only; B stays blocked; rescan,
-#                                    DENY-beats-ALLOW, expiry, revoke.
+#   test_project_isolation_matrix    typosquat lever, all 7 ecosystems (+ a
+#                                    mixed-case NuGet id): ALLOW in A passes A
+#                                    only; B stays blocked; DENY-beats-ALLOW,
+#                                    expiry, revoke; audit rows per project.
 #   test_project_isolation_no_project pass 1 (no proxy auth): a request without
 #                                    a project ignores every project's override.
 #   test_project_isolation_seeded    cached artifact with a soft scanner verdict
 #                                    (seeded in the DB): the real #383 cache-hit
-#                                    path for 6 package ecosystems; hard
-#                                    quarantine blocks A despite its ALLOW.
+#                                    path for 6 package ecosystems; DENY in A
+#                                    blocks A only; a manual rescan keeps A's
+#                                    ALLOW; hard quarantine blocks A despite it.
 #   test_project_isolation_docker    #383 acceptance with real image pulls: A
 #                                    keeps HEAD/GET/blob access after B's block,
 #                                    with curl and crane per label; B-only
@@ -29,14 +31,17 @@
 # Sourced by run_all.sh; do NOT set -e here.
 
 # Typosquat lever: key|url|synthetic artifact id. The pre-scan runs before the
-# upstream fetch and consults the request project's overrides. The NuGet URL
-# is lower-case like a real NuGet client sends it: POST /overrides stores
-# NuGet names lower-cased, while the pre-scan matches the id as requested.
+# upstream fetch and consults the request project's overrides. NuGet ids are
+# case-insensitive: POST /overrides stores the lower-cased name and the
+# override lookup lower-cases the requested id, so the mixed-case
+# 'Newtonsoft.Jsin' request (synthetic row keeps the id as typed) must match
+# an override created from that row.
 _iso_typo_cases() {
     cat <<EOF
 pypi|${E2E_PYPI_URL}/packages/requestes/requestes-1.0.0.tar.gz|pypi:requestes:*
 npm|${E2E_NPM_URL}/lodsah|npm:lodsah:*
 nuget|${E2E_NUGET_URL}/v3/registration/newtonsoft.jsom/index.json|nuget:newtonsoft.jsom:*
+nuget-mixed|${E2E_NUGET_URL}/v3/registration/Newtonsoft.Jsin/index.json|nuget:Newtonsoft.Jsin:*
 maven|${E2E_MAVEN_URL}/com/google/guava/guave/32.0.1-jre/guave-32.0.1-jre.jar|maven:com.google.guava:guave:*
 rubygems|${E2E_RUBYGEMS_URL}/gems/railz-7.1.3.gem|rubygems:railz:*
 gomod|${E2E_GOMOD_URL}/github.com/spf13/vipper/@v/v1.0.0.info|go:github.com/spf13/vipper:*
@@ -75,10 +80,24 @@ _iso_db_artifact_id() {
     db_exec "SELECT id FROM artifacts WHERE ecosystem='$1' AND LOWER(name) LIKE LOWER('$2') AND version='$3' ORDER BY cached_at DESC LIMIT 1" || true
 }
 
-# _iso_seed_soft artifact_id — make the shared verdict a soft scanner quarantine.
+# _iso_seed_soft artifact_id — make the shared verdict a soft scanner
+# quarantine. Returns non-zero when the DB update fails.
 _iso_seed_soft() {
     local esc="${1//\'/\'\'}"
     db_exec "UPDATE artifact_status SET status='QUARANTINED', quarantine_reason='soft quarantine: e2e seeded scanner verdict', quarantined_at=NOW(), released_at=NULL WHERE artifact_id='${esc}'" >/dev/null
+}
+
+# _iso_reset_clean artifact_id — put a seeded shared verdict back to CLEAN so
+# an aborted case does not leave a quarantine behind for later suites.
+_iso_reset_clean() {
+    local esc="${1//\'/\'\'}"
+    db_exec "UPDATE artifact_status SET status='CLEAN', quarantine_reason='', quarantined_at=NULL WHERE artifact_id='${esc}'" >/dev/null \
+        || log_fail "cannot reset the shared status of ${1} to CLEAN"
+}
+
+# _iso_http label url → HTTP status of a GET as that project.
+_iso_http() {
+    curl -s -o /dev/null -w "%{http_code}" --max-time 300 -u "${1}:${SGW_PROXY_TOKEN}" "$2" || true
 }
 
 # _iso_pypi_file_url package filename → absolute gate URL, empty if not listed.
@@ -111,9 +130,11 @@ test_project_isolation_matrix() {
     while IFS='|' read -r key url aid; do
         [ -z "$key" ] && continue
         # Baseline: B has no override → the pre-scan blocks it.
+        # The typosquat scanner is on in config.e2e.yaml and the pre-scan
+        # needs no upstream, so anything but a block is a defect.
         out=$(e2e_gate_outcome "$lb" GET "$url")
         if [ "$out" != "gate_block" ]; then
-            log_skip "Isolation ${key}: typosquat pre-scan did not block B (${out}); scanner off?"
+            log_fail "Isolation ${key}: typosquat pre-scan did not block B (${out})"
             continue
         fi
         log_pass "Isolation ${key}: B (no override) is blocked by the gate"
@@ -139,29 +160,36 @@ test_project_isolation_matrix() {
         esac
         local b_rows
         b_rows=$(api_get "/api/v1/overrides?project_id=${pb}&per_page=200" 2>/dev/null \
-            | jq --arg n "$name" '[.data[] | select(.name == $n)] | length' || true)
+            | jq --arg n "$name" '[.data[] | select((.name | ascii_downcase) == ($n | ascii_downcase))] | length' || true)
         assert_eq "Isolation ${key}: A's override does not appear in B's override list" "0" "$b_rows"
+        if [ "$eco" = "nuget" ]; then
+            assert_eq "Isolation ${key}: NuGet override name is stored lower-cased" \
+                "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" \
+                "$(api_get "/api/v1/overrides?project_id=${pa}&per_page=200" 2>/dev/null \
+                    | jq -r --argjson id "$oid" '[.data[] | select(.id == $id)][0].name // empty' || true)"
+        fi
+
+        # Audit: A's pass is logged for A; B has no pass row and A, holding an
+        # ALLOW since its first request, has no block row.
+        assert_gte "Isolation ${key}: override-served audit row carries A's project_id" 1 "$(e2e_audit_count SERVED "$aid" "$pa")"
+        assert_eq "Isolation ${key}: no SERVED audit row for B" "0" "$(e2e_audit_count_now SERVED "$aid" "$pb")"
+        assert_eq "Isolation ${key}: no BLOCKED audit row for A while its ALLOW is active" "0" "$(e2e_audit_count_now BLOCKED "$aid" "$pa")"
         keys+=("$key"); urls+=("$url"); aids+=("$aid"); allow_ids+=("$oid")
     done < <(_iso_typo_cases)
 
     if [ "${#keys[@]}" -eq 0 ]; then
-        log_skip "Isolation matrix: no ecosystem blocked the typosquat names"
+        log_fail "Isolation matrix: no ecosystem blocked the typosquat names"
         return
     fi
 
-    # The rescan scheduler runs every 5s without a project. Two cycles must not
-    # change what A or B see.
-    log_info "Isolation matrix: waiting for two rescan cycles"
-    sleep 12
-
+    # A manual rescan of a synthetic typosquat row is meaningless (nothing is
+    # cached); the rescan case runs on a real cached artifact in
+    # test_project_isolation_seeded.
     local i deny_id code
     for i in "${!keys[@]}"; do
         key="${keys[$i]}"; url="${urls[$i]}"; aid="${aids[$i]}"; oid="${allow_ids[$i]}"
         name=$(e2e_artifact_field "$aid" '.name // empty')
         eco=$(e2e_artifact_field "$aid" '.ecosystem // empty')
-
-        e2e_assert_passed "Isolation ${key}: A still passes after two rescan cycles" "$(e2e_gate_outcome "$la" GET "$url")"
-        e2e_assert_blocked "Isolation ${key}: B still blocked after two rescan cycles" "$(e2e_gate_outcome "$lb" GET "$url")"
 
         # DENY in A beats ALLOW in A.
         deny_id=$(e2e_create_override "$pa" "$eco" "$name" deny)
@@ -176,9 +204,11 @@ test_project_isolation_matrix() {
 
         # An expired override does not apply (no expiry field in the API → DB).
         if db_available; then
-            db_exec "UPDATE policy_overrides SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = ${oid}" >/dev/null
+            db_exec "UPDATE policy_overrides SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = ${oid}" >/dev/null \
+                || log_fail "Isolation ${key}: cannot expire the ALLOW in the DB"
             e2e_assert_blocked "Isolation ${key}: expired ALLOW in A does not apply" "$(e2e_gate_outcome "$la" GET "$url")"
-            db_exec "UPDATE policy_overrides SET expires_at = NULL WHERE id = ${oid}" >/dev/null
+            db_exec "UPDATE policy_overrides SET expires_at = NULL WHERE id = ${oid}" >/dev/null \
+                || log_fail "Isolation ${key}: cannot clear the ALLOW expiry in the DB"
             e2e_assert_passed "Isolation ${key}: A passes again once the ALLOW is not expired" "$(e2e_gate_outcome "$la" GET "$url")"
         else
             log_skip "Isolation ${key}: expiry case needs PostgreSQL (no expiry field in the API)"
@@ -192,7 +222,6 @@ test_project_isolation_matrix() {
 
         # Audit trail carries the requesting project.
         assert_gte "Isolation ${key}: BLOCKED audit row carries B's project_id" 1 "$(e2e_audit_count BLOCKED "$aid" "$pb")"
-        assert_gte "Isolation ${key}: override-served audit row carries A's project_id" 1 "$(e2e_audit_count SERVED "$aid" "$pa")"
     done
 }
 
@@ -219,7 +248,7 @@ test_project_isolation_no_project() {
         [ -z "$key" ] && continue
         out=$(e2e_gate_outcome "" GET "$url")
         if [ "$out" != "gate_block" ]; then
-            log_skip "No-project ${key}: typosquat pre-scan did not block (${out})"
+            log_fail "No-project ${key}: typosquat pre-scan did not block (${out})"
             continue
         fi
         name=$(e2e_artifact_field "$aid" '.name // empty')
@@ -228,10 +257,15 @@ test_project_isolation_no_project() {
             log_fail "No-project ${key}: synthetic row ${aid} not found"
             continue
         fi
-        for id in "$(e2e_create_override "$pid_default" "$eco" "$name" allow)" \
-                  "$(e2e_create_override "$pid_other" "$eco" "$name" allow)"; do
-            if [ -n "$id" ]; then ids+=("$id"); fi
-        done
+        local id_def id_oth
+        id_def=$(e2e_create_override "$pid_default" "$eco" "$name" allow)
+        id_oth=$(e2e_create_override "$pid_other" "$eco" "$name" allow)
+        if [ -n "$id_def" ]; then ids+=("$id_def"); fi
+        if [ -n "$id_oth" ]; then ids+=("$id_oth"); fi
+        if [ -z "$id_def" ] || [ -z "$id_oth" ]; then
+            log_fail "No-project ${key}: ALLOW override create failed (default='${id_def}' other='${id_oth}')"
+            continue
+        fi
         e2e_assert_blocked "No-project ${key}: ALLOW in 'default' and another project does not unblock a request without a project" \
             "$(e2e_gate_outcome "" GET "$url")"
     done < <(_iso_typo_cases)
@@ -275,7 +309,7 @@ test_project_isolation_seeded() {
     local key url eco like ver aid name oid st body code
     while IFS='|' read -r key url eco like ver; do
         [ -z "$key" ] && continue
-        if [ -z "$url" ] || [ "$url" = "|" ]; then
+        if [ -z "$url" ]; then
             log_skip "Seeded ${key}: artifact URL not resolvable upstream"
             continue
         fi
@@ -305,17 +339,35 @@ test_project_isolation_seeded() {
             continue
         fi
         log_pass "Seeded ${key}: ${aid} cached with shared status CLEAN"
+        name=$(e2e_artifact_field "$aid" '.name // empty')
+
+        # 1b. DENY in A on the clean cached artifact blocks A only.
+        local deny_id
+        deny_id=$(e2e_create_override "$pa" "$eco" "$name" deny)
+        if [ -n "$deny_id" ]; then
+            e2e_assert_blocked "Seeded ${key}: DENY in A blocks A on the cache hit" "$(e2e_gate_outcome "$la" GET "$url")"
+            assert_eq "Seeded ${key}: B is served while A holds a DENY" "200" "$(_iso_http "$lb" "$url")"
+            e2e_assert_blocked "Seeded ${key}: A is still blocked after B was served" "$(e2e_gate_outcome "$la" GET "$url")"
+            assert_eq "Seeded ${key}: shared status stays CLEAN under A's DENY" "CLEAN" "$(_iso_status "$aid" | cut -d'|' -f1)"
+            assert_eq "Seeded ${key}: revoke DENY returns 200" "200" "$(e2e_revoke_override "$deny_id")"
+            assert_eq "Seeded ${key}: A is served again after the DENY is revoked" "200" "$(_iso_http "$la" "$url")"
+        else
+            log_fail "Seeded ${key}: DENY override create failed"
+        fi
 
         # 2. The shared verdict becomes a soft scanner quarantine.
-        _iso_seed_soft "$aid"
+        if ! _iso_seed_soft "$aid"; then
+            log_fail "Seeded ${key}: cannot seed the soft verdict"
+            continue
+        fi
         e2e_assert_blocked "Seeded ${key}: B (no override) is blocked on the cache hit" "$(e2e_gate_outcome "$lb" GET "$url")"
         e2e_assert_blocked "Seeded ${key}: A without an override is blocked too" "$(e2e_gate_outcome "$la" GET "$url")"
 
         # 3. ALLOW in A: A is served from the cache, B stays blocked.
-        name=$(e2e_artifact_field "$aid" '.name // empty')
         oid=$(e2e_create_override "$pa" "$eco" "$name" allow)
         if [ -z "$oid" ]; then
             log_fail "Seeded ${key}: ALLOW override create failed"
+            _iso_reset_clean "$aid"
             continue
         fi
         assert_eq "Seeded ${key}: A with ALLOW is served (HTTP 200)" "200" \
@@ -329,7 +381,30 @@ test_project_isolation_seeded() {
         assert_gte "Seeded ${key}: SERVED_UNDER_OVERRIDE audit row with A's project_id" 1 \
             "$(e2e_audit_count SERVED_UNDER_OVERRIDE "$aid" "$pa")"
         assert_eq "Seeded ${key}: no SERVED_UNDER_OVERRIDE row for B" "0" \
-            "$(db_exec "SELECT COUNT(*) FROM audit_log WHERE event_type='SERVED_UNDER_OVERRIDE' AND artifact_id='${aid}' AND project_id=${pb}")"
+            "$(e2e_audit_count_now SERVED_UNDER_OVERRIDE "$aid" "$pb")"
+
+        # 3b. A manual rescan runs without a project: it recomputes only the
+        #     shared verdict (the scanners find the artifact clean, so the
+        #     seeded soft verdict goes back to CLEAN) and leaves A's ALLOW
+        #     alone. Re-seeding the soft verdict then must again serve A and
+        #     block B without any new override.
+        code=$(admin_curl -s -o /dev/null -w "%{http_code}" -X POST \
+            "${E2E_ADMIN_URL}/api/v1/artifacts/$(e2e_urlencode "$aid")/rescan")
+        assert_eq "Seeded ${key}: rescan of the soft quarantine returns 202" "202" "$code"
+        st=$(_iso_wait_not_status "$aid" PENDING_SCAN 180)
+        assert_eq "Seeded ${key}: the rescan writes the base verdict CLEAN" "CLEAN" "${st%%|*}"
+        assert_eq "Seeded ${key}: A's ALLOW is still active after the rescan" "false" \
+            "$(api_get "/api/v1/overrides?project_id=${pa}&per_page=200" 2>/dev/null \
+                | jq -r --argjson id "$oid" '[.data[] | select(.id == $id)][0] | if . == null then "missing" else (.revoked | tostring) end' || true)"
+        assert_eq "Seeded ${key}: the rescan created no override for B" "0" \
+            "$(api_get "/api/v1/overrides?project_id=${pb}&per_page=200" 2>/dev/null \
+                | jq --arg n "$name" '[.data[] | select(.name == $n)] | length' || true)"
+        if _iso_seed_soft "$aid"; then
+            assert_eq "Seeded ${key}: after the rescan A is served under its ALLOW" "200" "$(_iso_http "$la" "$url")"
+            e2e_assert_blocked "Seeded ${key}: after the rescan B is still blocked" "$(e2e_gate_outcome "$lb" GET "$url")"
+        else
+            log_fail "Seeded ${key}: cannot re-seed the soft verdict after the rescan"
+        fi
 
         # 4. Hard quarantine blocks A despite its ALLOW and cannot be released.
         code=$(admin_curl -s -o /dev/null -w "%{http_code}" -X POST \
@@ -405,7 +480,7 @@ test_project_isolation_docker() {
         return
     fi
     local aid
-    aid=$(db_exec "SELECT id FROM artifacts WHERE ecosystem='docker' AND id LIKE 'docker:%distroless_static:${tag}' ORDER BY cached_at DESC LIMIT 1")
+    aid=$(db_exec "SELECT id FROM artifacts WHERE ecosystem='docker' AND id LIKE 'docker:%distroless_static:${tag}' ORDER BY cached_at DESC LIMIT 1" || true)
     if [ -z "$aid" ]; then
         log_fail "Docker A/B: no artifacts row for ${image}:${tag}"
         rm -f "$mf"
@@ -439,7 +514,10 @@ test_project_isolation_docker() {
     }
 
     # 2. Soft scanner verdict on the shared status.
-    _iso_seed_soft "$aid"
+    if ! _iso_seed_soft "$aid"; then
+        log_fail "Docker A/B: cannot seed the soft verdict"
+        return
+    fi
     e2e_assert_blocked "Docker A/B: soft verdict: A without override is blocked on HEAD" \
         "$(e2e_gate_outcome "$la" HEAD "$murl" "${hdr[@]}")"
 
@@ -448,6 +526,7 @@ test_project_isolation_docker() {
     oid=$(e2e_create_override "$pa" docker "$name" allow)
     if [ -z "$oid" ]; then
         log_fail "Docker A/B: ALLOW override create failed (name='${name}')"
+        _iso_reset_clean "$aid"
         return
     fi
     _iso_docker_a_ok "soft verdict, before B"
@@ -462,7 +541,7 @@ test_project_isolation_docker() {
 
     # 3. B-only project license policy (strict projects): the #383 regression
     #    path for project license policies. Shared status is CLEAN again.
-    db_exec "UPDATE artifact_status SET status='CLEAN', quarantine_reason='', quarantined_at=NULL WHERE artifact_id='${aid}'" >/dev/null
+    _iso_reset_clean "$aid"
     e2e_revoke_override "$oid" >/dev/null
     local lic
     lic=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/artifacts/$(e2e_urlencode "$aid")/licenses" 2>/dev/null | jq -r '.licenses[0] // empty' || true)
@@ -478,6 +557,9 @@ test_project_isolation_docker() {
         assert_eq "Docker A/B: B-only license policy blocking '${lic}' saved" "200" "$put"
         sleep 1
         e2e_assert_blocked "Docker A/B: B's own license policy blocks B's GET" "$(e2e_gate_outcome "$lb" GET "$murl" "${hdr[@]}")"
+        e2e_assert_blocked "Docker A/B: B's own license policy blocks B's HEAD (cache hit)" "$(e2e_gate_outcome "$lb" HEAD "$murl" "${hdr[@]}")"
+        if _iso_crane "$lb" digest "$ref"; then log_fail "Docker A/B: crane digest (HEAD) as B succeeded under B's license policy"; else log_pass "Docker A/B: crane digest (HEAD) as B fails under B's license policy"; fi
+        if _iso_crane "$lb" manifest "$ref"; then log_fail "Docker A/B: crane manifest (GET) as B succeeded under B's license policy"; else log_pass "Docker A/B: crane manifest (GET) as B fails under B's license policy"; fi
         _iso_docker_a_ok "after B's license block"
         assert_eq "Docker A/B: shared status stays CLEAN under B's license policy" "CLEAN" "$(_iso_status "$aid" | cut -d'|' -f1)"
         admin_curl -s -o /dev/null -X DELETE "${E2E_ADMIN_URL}/api/v1/projects/${pb}/license-policy"
@@ -515,6 +597,18 @@ _iso_wait_status() {
     for ((i = 0; i < max; i += 2)); do
         st=$(_iso_status "$aid")
         [ "${st%%|*}" = "$want" ] && break
+        sleep 2
+    done
+    echo "$st"
+}
+
+# _iso_wait_not_status artifact_id status [seconds] → "STATUS|reason" once the
+# status is no longer the given one (or the last read on timeout).
+_iso_wait_not_status() {
+    local aid="$1" old="$2" max="${3:-30}" st="" i
+    for ((i = 0; i < max; i += 2)); do
+        st=$(_iso_status "$aid")
+        [ -n "$st" ] && [ "${st%%|*}" != "$old" ] && break
         sleep 2
     done
     echo "$st"
@@ -761,11 +855,16 @@ _iso_upload_sbom() {
     printf '%s' "$resp" | jq -r '"\(.component_id // "") \(.scan_run_id // "")"' 2>/dev/null || true
 }
 
-# _iso_list_components artifact_id jq_filter — components come from the list
-# endpoint only (GET /artifacts does the batch lookup; the detail does not).
-_iso_list_components() {
+# _iso_has_component artifact_id component_id [project_id] → true|false
+# (exact id match; with project_id also the component's project must match).
+# Components come from the list endpoint only (GET /artifacts does the batch
+# lookup; the detail does not).
+_iso_has_component() {
     api_get "/api/v1/artifacts?ecosystem=npm&name=ms&per_page=200" 2>/dev/null \
-        | jq -r --arg id "$1" "[.data[]? | select(.id == \$id)][0] | $2" || true
+        | jq -r --arg id "$1" --arg c "$2" --arg p "${3:-}" \
+            '[.data[]? | select(.id == $id)][0] | [.components[]?
+                | select((.id | tostring) == $c and ($p == "" or (.project_id | tostring) == $p))]
+              | length > 0' || true
 }
 
 _iso_wait_scan_done() {
@@ -814,27 +913,28 @@ test_project_isolation_components() {
     assert_eq "Components: A's SBOM scan finishes" "done" "$(_iso_wait_scan_done "$run_a")"
     assert_eq "Components: B's SBOM scan finishes" "done" "$(_iso_wait_scan_done "$run_b")"
 
-    local c1 c2
-    c1=$(_iso_list_components "npm:ms:${v1}" '[.components[]? | "\(.id):\(.project_id)"] | join(",")')
-    c2=$(_iso_list_components "npm:ms:${v2}" '[.components[]? | "\(.id):\(.project_id)"] | join(",")')
-    assert_contains "Components: ms ${v1} lists A's component with A's project" "${comp_a}:${pa}" "$c1"
-    if [[ "$c1" == *"${comp_b}:"* ]]; then log_fail "Components: ms ${v1} lists B's component"; else log_pass "Components: ms ${v1} does not list B's component"; fi
-    assert_contains "Components: ms ${v2} lists B's component with B's project" "${comp_b}:${pb}" "$c2"
-    if [[ "$c2" == *"${comp_a}:"* ]]; then log_fail "Components: ms ${v2} lists A's component"; else log_pass "Components: ms ${v2} does not list A's component"; fi
+    assert_eq "Components: ms ${v1} lists A's component with A's project" "true" \
+        "$(_iso_has_component "npm:ms:${v1}" "$comp_a" "$pa")"
+    assert_eq "Components: ms ${v1} does not list B's component" "false" \
+        "$(_iso_has_component "npm:ms:${v1}" "$comp_b")"
+    assert_eq "Components: ms ${v2} lists B's component with B's project" "true" \
+        "$(_iso_has_component "npm:ms:${v2}" "$comp_b" "$pb")"
+    assert_eq "Components: ms ${v2} does not list A's component" "false" \
+        "$(_iso_has_component "npm:ms:${v2}" "$comp_a")"
 
     local ids
-    ids=$(api_get "/api/v1/artifacts?component_id=${comp_a}&per_page=200" 2>/dev/null | jq -r '[.data[]?.id] | join(",")' || true)
-    assert_contains "Components: ?component_id=A returns ms ${v1}" "npm:ms:${v1}" "$ids"
-    if [[ "$ids" == *"npm:ms:${v2}"* ]]; then log_fail "Components: ?component_id=A returns B's package"; else log_pass "Components: ?component_id=A does not return ms ${v2}"; fi
+    ids=$(api_get "/api/v1/artifacts?component_id=${comp_a}&per_page=200" 2>/dev/null | jq -c '[.data[]?.id]' || true)
+    assert_eq "Components: ?component_id=A returns ms ${v1}" "true" \
+        "$(printf '%s' "$ids" | jq --arg i "npm:ms:${v1}" 'any(.[]; . == $i)' 2>/dev/null || true)"
+    assert_eq "Components: ?component_id=A does not return ms ${v2}" "false" \
+        "$(printf '%s' "$ids" | jq --arg i "npm:ms:${v2}" 'any(.[]; . == $i)' 2>/dev/null || true)"
     assert_eq "Components: ?component_id=abc → 400" "400" \
         "$(admin_curl -s -o /dev/null -w "%{http_code}" "${E2E_ADMIN_URL}/api/v1/artifacts?component_id=abc" || true)"
 
     # Re-upload replaces A's inventory; B's stays.
     read -r comp_a run_a <<<"$(_iso_upload_sbom "$la" "iso-comp-a" "pkg:npm/ms@${v2}")" || true
     assert_eq "Components: A's second SBOM scan finishes" "done" "$(_iso_wait_scan_done "$run_a")"
-    c1=$(_iso_list_components "npm:ms:${v1}" '[.components[]?.id | tostring] | join(",")')
-    c2=$(_iso_list_components "npm:ms:${v2}" '[.components[]?.id | tostring] | join(",")')
-    if [[ ",$c1," == *",${comp_a},"* ]]; then log_fail "Components: re-upload left A on ms ${v1}"; else log_pass "Components: re-upload removed A from ms ${v1}"; fi
-    assert_contains "Components: re-upload maps A to ms ${v2}" "${comp_a}" "$c2"
-    assert_contains "Components: B still mapped to ms ${v2}" "${comp_b}" "$c2"
+    assert_eq "Components: re-upload removed A from ms ${v1}" "false" "$(_iso_has_component "npm:ms:${v1}" "$comp_a")"
+    assert_eq "Components: re-upload maps A to ms ${v2}" "true" "$(_iso_has_component "npm:ms:${v2}" "$comp_a")"
+    assert_eq "Components: B still mapped to ms ${v2}" "true" "$(_iso_has_component "npm:ms:${v2}" "$comp_b")"
 }
