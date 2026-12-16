@@ -158,8 +158,12 @@ func moveNPMArtifactID(ctx context.Context, db *sqlx.DB, oldID, newID, legacySeg
 		}
 		// The stub now stands for whatever requests the legacy ID — the
 		// unscoped look-alike — so it carries the legacy segment as its name
-		// instead of showing up as a second "@scope/name" artifact.
-		if _, err := tx.ExecContext(ctx, tx.Rebind(`UPDATE artifacts SET name = ? WHERE id = ?`), legacySegment, oldID); err != nil {
+		// instead of showing up as a second "@scope/name" artifact, and an
+		// empty sha256: the scoped package's hash must not pin the look-alike
+		// (false integrity quarantine on its first fetch) and must not
+		// validate the scoped blob still cached under the legacy key (the npm
+		// adapter treats a cached blob with an empty sha256 as an orphan).
+		if _, err := tx.ExecContext(ctx, tx.Rebind(`UPDATE artifacts SET name = ?, sha256 = '' WHERE id = ?`), legacySegment, oldID); err != nil {
 			return false, fmt.Errorf("renaming legacy stub: %w", err)
 		}
 	} else if _, err := tx.ExecContext(ctx, tx.Rebind(`DELETE FROM artifacts WHERE id = ?`), oldID); err != nil {
@@ -211,7 +215,7 @@ func copyRowWithNewKey(ctx context.Context, tx *sqlx.Tx, table, keyCol, fromKey,
 // the unscoped package foo_bar — an attacker could publish foo_bar@<v> and
 // ride the admin's ALLOW past a soft quarantine.
 //
-// For every active override whose (ecosystem, name) equals the legacy segment
+// For every active ALLOW override whose (ecosystem, name) equals the legacy segment
 // of a scoped artifact in the same ecosystem:
 //   - rename it to the scoped name (keeps the admin's intent) and write an
 //     OVERRIDE_RENAMED audit row, unless
