@@ -26,7 +26,10 @@ as `CLEAN`, `SUSPICIOUS`, or `MALICIOUS`. The Go side maps the verdict to a
     version, chosen among the 50 most recently cached CLEAN/SUSPICIOUS files of
     the package: the newest same-kind file whose blob is still in the cache
     (candidates without a cache object are skipped, not treated as "nothing to
-    diff"). A `-sources.jar` is never diffed against a main jar, and a
+    diff"). A same-kind predecessor counts as "a previous version exists" even
+    when none of its blobs is cached, so an oversized update still hits the
+    terminal size guard below. The baseline blob is downloaded only on the
+    real diff path, after the idempotency cache and the size guard. A `-sources.jar` is never diffed against a main jar, and a
     legacy GAV row (written before per-file IDs) is never a baseline.
   - An idempotent cache hit is found in `version_diff_results` for the
     `(new artifact, previous artifact, model, prompt version)` tuple.

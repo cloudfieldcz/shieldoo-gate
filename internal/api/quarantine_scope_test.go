@@ -2,6 +2,8 @@ package api_test
 
 import (
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -82,4 +84,42 @@ func TestHandleQuarantineArtifact_NoBody_QuarantinesTheFileOnly(t *testing.T) {
 	var n int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM artifacts WHERE id = ?`, mavenGAVID).Scan(&n))
 	assert.Equal(t, 0, n)
+}
+
+// A chunked request (unknown Content-Length) still carries its body: the
+// scope must not silently fall back to "file".
+func TestHandleQuarantineArtifact_ChunkedBody_ScopeVersionHonoured(t *testing.T) {
+	srv, db := newTestServer(t)
+	insertTestArtifact(t, db, mavenFileID, "maven", "org.slf4j:slf4j-api", "2.0.13")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/"+mavenFileID+"/quarantine", strings.NewReader(`{"scope":"version"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.ContentLength = -1 // as for Transfer-Encoding: chunked
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"scope":"version"`)
+	assert.Equal(t, "QUARANTINED", artifactStatus(t, db, mavenGAVID))
+}
+
+// An empty body (chunked or not) is the default scope "file"; malformed JSON
+// is a 400.
+func TestHandleQuarantineArtifact_EmptyOrMalformedBody(t *testing.T) {
+	srv, db := newTestServer(t)
+	insertTestArtifact(t, db, mavenFileID, "maven", "org.slf4j:slf4j-api", "2.0.13")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/"+mavenFileID+"/quarantine", strings.NewReader(`{"scope":`))
+	req.ContentLength = -1
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/"+mavenFileID+"/quarantine", strings.NewReader(""))
+	req.ContentLength = -1
+	rec = httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"scope":"file"`)
+	assert.Equal(t, "QUARANTINED", artifactStatus(t, db, mavenFileID))
 }
