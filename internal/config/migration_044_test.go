@@ -128,3 +128,59 @@ func TestMigration044_PostgresBodyMatchesSQLite(t *testing.T) {
 	require.NotEmpty(t, pgBody)
 	assert.Equal(t, migration044Body(t), pgBody)
 }
+
+// TestMigration044_StaleReasonAfterManualQuarantine_StaysHard covers a
+// manual quarantine whose artifact_status row still carries a stale scanner
+// reason (main left the previous reason on ON CONFLICT and wrote the manual
+// reason only to audit_log). When the latest QUARANTINED audit event is the
+// manual one, the row stays hard. When a later quarantine event follows the
+// manual one, the current reason belongs to that later event and is marked
+// as usual.
+func TestMigration044_StaleReasonAfterManualQuarantine_StaysHard(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC()
+
+	cases := []struct {
+		id, reason string
+		events     []string // QUARANTINED audit reasons, oldest first
+		want       string
+	}{
+		{"manual-stale-scan", "verdict MALICIOUS meets block threshold",
+			[]string{"verdict MALICIOUS meets block threshold", "manual quarantine via API"},
+			"verdict MALICIOUS meets block threshold"},
+		{"manual-stale-license", "license policy: license \"GPL-3.0-only\" blocked by global policy",
+			[]string{"license policy: x", "manual quarantine via API"},
+			"license policy: license \"GPL-3.0-only\" blocked by global policy"},
+		{"manual-stale-license-scan", "license \"GPL-3.0-only\" blocked by global policy",
+			[]string{"manual quarantine via API"},
+			"license \"GPL-3.0-only\" blocked by global policy"},
+		{"manual-then-scan", "verdict MALICIOUS meets block threshold",
+			[]string{"manual quarantine via API", "verdict MALICIOUS meets block threshold"},
+			"soft quarantine: verdict MALICIOUS meets block threshold"},
+	}
+	for _, c := range cases {
+		_, err := db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+			VALUES (?, 'pypi', ?, '1.0', '', '', 0, ?, ?, '')`, c.id, c.id, now, now)
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at) VALUES (?, 'QUARANTINED', ?, ?)`, c.id, c.reason, now)
+		require.NoError(t, err)
+		for _, e := range c.events {
+			_, err = db.Exec(`INSERT INTO audit_log (ts, event_type, artifact_id, reason) VALUES (?, 'QUARANTINED', ?, ?)`, now, c.id, e)
+			require.NoError(t, err)
+		}
+		// Unrelated later events must not mask the manual quarantine.
+		_, err = db.Exec(`INSERT INTO audit_log (ts, event_type, artifact_id, reason) VALUES (?, 'RESCAN_QUEUED', ?, 'manual rescan via API')`, now, c.id)
+		require.NoError(t, err)
+	}
+
+	_, err = db.Exec(migration044Body(t))
+	require.NoError(t, err)
+
+	for _, c := range cases {
+		var got string
+		require.NoError(t, db.QueryRow(`SELECT quarantine_reason FROM artifact_status WHERE artifact_id = ?`, c.id).Scan(&got))
+		assert.Equal(t, c.want, got, c.id)
+	}
+}
