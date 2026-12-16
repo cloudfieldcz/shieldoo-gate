@@ -650,9 +650,40 @@ func queueManualRescan(ctx context.Context, tx *config.GateTx, id string, now ti
 }
 
 // handleQuarantineArtifact handles POST /api/v1/artifacts/{id}/quarantine.
+//
+// The optional body {"scope": "file" | "version"} selects what is
+// quarantined. "file" (default) quarantines the artifact itself. "version"
+// is accepted for a per-file Maven artifact only
+// (<eco>:<group>:<artifact>:<version>:<filename>): the hard manual quarantine
+// goes on the GAV row <eco>:<group>:<artifact>:<version> (created when
+// missing), which the Maven adapter enforces for every file of the version
+// (#411). Every quarantine written here is hard (ADR-023).
 func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request) {
 	id := artifactID(r)
 	now := time.Now().UTC()
+
+	var body struct {
+		Scope string `json:"scope"`
+	}
+	if r.ContentLength > 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if body.Scope != "" && body.Scope != "file" && body.Scope != "version" {
+		writeError(w, http.StatusBadRequest, `scope must be "file" or "version"`)
+		return
+	}
+	var gav *model.MavenID
+	if body.Scope == "version" {
+		m, ok := model.ParseMavenArtifactID(id)
+		if !ok {
+			writeError(w, http.StatusBadRequest, `scope "version" is supported only for a per-file Maven artifact (<eco>:<groupId>:<artifactId>:<version>:<filename>)`)
+			return
+		}
+		gav = &m
+	}
 
 	var count int
 	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM artifacts WHERE id = ?`, id).Scan(&count); err != nil {
@@ -662,6 +693,11 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	if count == 0 {
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
+	}
+	reasonText := manualQuarantineReason
+	if gav != nil {
+		id = gav.GAVID()
+		reasonText = manualQuarantineReason + " (all files of the version)"
 	}
 	// A later scan must not overwrite a hard quarantine (ADR-023).
 	var curStatus, curReason sql.NullString
@@ -687,11 +723,25 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	if gav != nil {
+		// The GAV row carries no file: empty sha256 and upstream URL, like the
+		// typosquat placeholder rows. An existing (legacy) GAV row is kept.
+		_, err = tx.ExecContext(r.Context(),
+			`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+			 VALUES (?, ?, ?, ?, '', '', 0, ?, ?, '')
+			 ON CONFLICT (id) DO NOTHING`,
+			id, gav.Ecosystem, gav.Name(), gav.Version, now, now)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to create version row")
+			return
+		}
+	}
+
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at)
 		 VALUES (?, 'QUARANTINED', ?, ?)
 		 ON CONFLICT(artifact_id) DO UPDATE SET status='QUARANTINED', quarantine_reason=excluded.quarantine_reason, quarantined_at=excluded.quarantined_at`,
-		id, manualQuarantineReason, now)
+		id, reasonText, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to quarantine artifact")
 		return
@@ -701,7 +751,7 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
 		 VALUES (?, 'QUARANTINED', ?, ?, ?)`,
-		now, id, manualQuarantineReason, userEmail)
+		now, id, reasonText, userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -714,13 +764,18 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventQuarantined,
 		ArtifactID: id,
-		Reason:     manualQuarantineReason,
+		Reason:     reasonText,
 		UserEmail:  userEmail,
 	})
 
+	scope := "file"
+	if gav != nil {
+		scope = "version"
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":      "QUARANTINED",
 		"artifact_id": id,
+		"scope":       scope,
 	})
 }
 

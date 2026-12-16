@@ -370,8 +370,34 @@ paths:
       - $ref: "#/components/parameters/artifactId"
     post:
       summary: Manually quarantine an artifact
+      description: |
+        Writes a hard manual quarantine (blocks every project, cannot be released,
+        see [ADR-023](../adr/ADR-023-per-project-override-precedence.md)). Returns
+        409 `hard_quarantine` when the target already holds a hard quarantine.
+
+        `scope` selects the target. `file` (default, also when the body is
+        omitted) quarantines the artifact itself; a Maven artifact is one
+        repository file, so this blocks only that file. `version` is accepted
+        only for a per-file Maven artifact
+        (`maven[__<index>]:{groupId}:{artifactId}:{version}:{filename}`): the
+        quarantine goes on the version row `maven[__<index>]:{groupId}:{artifactId}:{version}`
+        (created when missing, with an empty `sha256`), which the Maven proxy
+        enforces for every file of the version (jar, sources, javadoc, natives)
+        on cache hits and misses. `artifact_id` in the response names the row
+        that was quarantined; delete that row to lift the block.
       operationId: quarantineArtifact
       tags: [artifacts]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scope:
+                  type: string
+                  enum: [file, version]
+                  default: file
       responses:
         "200":
           description: Artifact quarantined
@@ -379,8 +405,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StatusUpdate"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The target already holds a hard quarantine (`error` = `hard_quarantine`).
 
   /api/v1/artifacts/{id}/release:
     parameters:
@@ -644,6 +674,10 @@ paths:
       summary: Create a project ALLOW override from an artifact
       description: |
         Requires `project_id`. The shared artifact status does not change.
+        The override's ecosystem, name and version come from the artifact row,
+        not from splitting the ID: for a Maven file
+        (`maven:{groupId}:{artifactId}:{version}:{filename}`) the override is
+        on `{groupId}:{artifactId}` and covers every file of the version.
       operationId: createArtifactOverride
       tags: [overrides]
       requestBody:
@@ -2201,7 +2235,11 @@ components:
       name: id
       in: path
       required: true
-      description: Artifact identifier in the form `ecosystem:name:version`
+      description: |
+        Artifact identifier in the form `ecosystem:name:version[:...]`. Some
+        ecosystems append segments: a PyPI file ID adds the filename, a Maven
+        ID is `maven:{groupId}:{artifactId}:{version}:{filename}` (one ID per
+        repository file).
       schema:
         type: string
         example: "pypi:requests:2.31.0"
@@ -2696,6 +2734,10 @@ components:
           enum: [CLEAN, QUARANTINED]
         artifact_id:
           type: string
+        scope:
+          type: string
+          enum: [file, version]
+          description: Quarantine only — what was quarantined (see POST /artifacts/{id}/quarantine).
 
     AuditEntry:
       type: object

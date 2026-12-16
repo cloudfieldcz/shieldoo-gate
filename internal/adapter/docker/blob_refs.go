@@ -9,7 +9,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
-	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
 )
 
 // RecordBlobRefs records, idempotently, that manifestArtifactID references each of
@@ -44,10 +44,15 @@ func (a *DockerAdapter) recordManifestBlobRefs(repoID int64, manifestArtifactID,
 	}
 }
 
-// BlobServable reports whether blobDigest is referenced by at least one
-// NON-quarantined manifest in repoID. One indexed lookup + a bounded status check
-// per referencing manifest (usually one). No object-store I/O, no manifest parsing.
-func BlobServable(ctx context.Context, db *config.GateDB, repoID int64, blobDigest string) (bool, error) {
+// BlobServable reports whether blobDigest is referenced by at least one manifest
+// in repoID that the requesting project (from ctx) may pull: its status passes
+// adapter.QuarantineBlocks (hard/soft quarantine, PENDING_SCAN, project
+// overrides) and eng.EvaluateLicensesOnly does not block it (project DENY
+// override, project license policy). These are the manifest serve gates, so a
+// layer is never served for an image the project is refused (#397). One
+// indexed lookup + bounded per-manifest checks (usually one). No object-store
+// I/O, no manifest parsing. eng may be nil (status gate only).
+func BlobServable(ctx context.Context, db *config.GateDB, eng *policy.Engine, repoID int64, blobDigest string) (bool, error) {
 	var artifactIDs []string
 	if err := db.SelectContext(ctx, &artifactIDs,
 		db.Rebind(`SELECT manifest_artifact_id FROM docker_blob_refs WHERE repo_id = ? AND blob_digest = ?`),
@@ -60,9 +65,13 @@ func BlobServable(ctx context.Context, db *config.GateDB, repoID int64, blobDige
 		if err != nil {
 			return false, err
 		}
-		if status == nil || status.Status != model.StatusQuarantined {
-			return true, nil // referenced by a non-quarantined manifest
+		if adapter.QuarantineBlocks(ctx, db, eng, aid, status) {
+			continue
 		}
+		if eng != nil && eng.EvaluateLicensesOnly(ctx, aid).Action == policy.ActionBlock {
+			continue
+		}
+		return true, nil
 	}
 	return false, nil
 }

@@ -85,7 +85,7 @@ var _ cache.CacheStore = (*fakeCache)(nil)
 func (c *fakeCache) Get(_ context.Context, artifactID string) (string, error) {
 	p := filepath.Join(c.dir, artifactID)
 	if _, err := os.Stat(p); err != nil {
-		return "", fmt.Errorf("not cached: %w", err)
+		return "", fmt.Errorf("not cached: %w", cache.ErrNotFound) // like the real backends
 	}
 	return p, nil
 }

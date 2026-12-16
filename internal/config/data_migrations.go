@@ -29,7 +29,8 @@ var dataMigrations = []dataMigration{
 	// Must stay after 025: it relies on 025 having merged legacy duplicates.
 	{name: "045_override_unique_index_canonical_name", fn: migrateOverrideUniqueIndexCanonicalName},
 	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
-	// 047/048 are reserved by concurrent work. 049 must stay after 045: it
+	{name: "047_maven_artifact_file_ids", fn: migrateMavenArtifactFileIDs},
+	// 048 is reserved by concurrent work. 049 must stay after 045: it
 	// rebuilds the same index (with the NuGet version expression).
 	{name: "049_nuget_canonical_artifact_ids", fn: migrateNuGetCanonicalArtifactIDs},
 }

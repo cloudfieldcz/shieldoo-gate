@@ -201,8 +201,9 @@ bind each API key to its allowed projects and reject other labels at the auth mi
   aggregation (and, in balanced mode, possibly one cached AI-triage call) per fresh scan
   with an override.
 - Docker push (`handleManifestPut`) stores the shared verdict like the pull path. The
-  internal-manifest serve path keeps the status-only gate: pushed images are owned by the
-  pushing team.
+  internal-manifest and pushed-layer serve paths run the same per-project gates as a
+  pull-through cache hit (`QuarantineBlocks`, scan-pending refusal, DENY override, project
+  license policy), on `HEAD` and `GET` (#397).
 - Quarantines written before ADR-023 carry no soft marker, so they count as hard: they
   cannot be released and need a delete and a fresh fetch. The override-replication
   migration (041) is the place to re-mark old scanner and license quarantines as soft if

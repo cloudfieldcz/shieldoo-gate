@@ -63,6 +63,7 @@ In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
 - `045_override_unique_index_canonical_name` — drops `idx_policy_overrides_unique_active`, re-runs the `025` canonicalisation (idempotent; catches rows written since), revokes any remaining group of active rows that collides on the index key — found with `GROUP BY` on the index's own SQL expressions, because PostgreSQL `LOWER` also folds non-ASCII letters while the Go canonical form folds ASCII only, so `Ÿ.lib` and `ÿ.lib` would otherwise fail `CREATE UNIQUE INDEX` and crash-loop startup — and recreates the index with case-insensitive NuGet name and version expressions. A Go data migration rather than an SQL file because SQL migrations run before data migrations, and the new index would fail on a legacy NuGet `Foo` + `foo` pair that `025` has not yet merged. Runs inside `runDataMigrations` (db-only).
 - `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
+- `047_maven_artifact_file_ids` — copies every legacy Maven GAV artifact row (`maven[__<index>]:{groupId}:{artifactId}:{version}`) and its `artifact_status` to the per-file ID of the file named in its `upstream_url` (main jar when unusable), so quarantines and the SHA-256 pin keep applying. Inserts only: legacy rows, their scan results and audit rows are kept, an existing per-file row is never overwritten, typosquat placeholders are skipped. Each copy that inherits a `QUARANTINED` status gets a `QUARANTINED` audit row in the same transaction (`user_email` `migration:047`, no alert). Idempotent. See [Maven artifact ID](adapters.md#artifact-id-format).
 - `049_nuget_canonical_artifact_ids` — moves every NuGet artifact (also `nuget__<index>`) to its canonical ID, name and version (`scanner.CanonicalArtifactID`: lowercase ASCII id and version, see [NuGet Adapter](adapters.md#nuget-adapter)). Before, the adapter keyed artifacts on the request spelling, so a manual or threat-feed quarantine on `nuget:Foo:1.0.0` did not block `nuget:foo:1.0.0`. One transaction, idempotent. Per canonical ID:
   - **`artifacts`** — the row already stored under the canonical ID survives; otherwise a copy of the most recently cached legacy row is inserted under the canonical ID. Its `sha256` is what later cache hits are verified against.
   - **`artifact_status`** — the most restrictive row of the merged spellings survives and moves to the canonical ID: hard quarantine > soft quarantine > blocking `PENDING_SCAN` > `SUSPICIOUS` > non-blocking `PENDING_SCAN` > `CLEAN` (an unknown status ranks above `CLEAN`). A hard quarantine is never downgraded.
@@ -735,7 +736,7 @@ Sidecar table that holds parsed Docker/OCI manifest metadata 1:1 with `artifacts
 
 ### `docker_blob_refs`
 
-Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's quarantine status with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
+Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
 
 | Column | Type | Description |
 |---|---|---|
@@ -1003,7 +1004,7 @@ Throughout the system, artifacts are identified by the composite string `"{ecosy
 - `npm:chalk:5.3.0`
 - `nuget:newtonsoft.json:13.0.3` (NuGet id and version are lowercased — `scanner.CanonicalArtifactID`)
 - `docker:docker_io_library_postgres:18.2-alpine` — see Docker note below
-- `maven:org.apache.commons:commons-lang3:3.14.0` (4-part: `ecosystem:groupId:artifactId:version`)
+- `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar` (5-part: `ecosystem:groupId:artifactId:version:filename`, one ID per repository file; legacy rows written before #411 use the 4-part GAV form, see [Maven artifact ID](adapters.md#artifact-id-format))
 - `rubygems:rake:13.2.1`
 - `go:golang.org/x/text:v0.14.0`
 
