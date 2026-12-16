@@ -209,7 +209,7 @@ Every override belongs to exactly one project. There is no global tier ([ADR-023
    - `CLEAN`, or `PENDING_SCAN` without a reason (rescan of a clean artifact) → served (DENY override and project license policy still apply).
    The Docker manifest HEAD handler also applies a project DENY override.
 3. **Hard quarantines hold on a cache miss too.** After the artifact lock and before the upstream fetch, every adapter calls `adapter.RefuseHardQuarantine`. The status upsert never overwrites a hard quarantine.
-4. **Serving through an override is audited.** Each serve of a soft-quarantined (or unscanned) artifact through an ALLOW override writes a `SERVED_UNDER_OVERRIDE` audit row with `override_id`, `project_id` and the shared reason.
+4. **Serving through an override is audited.** A serve of a soft-quarantined (or unscanned) artifact through an ALLOW override writes a `SERVED_UNDER_OVERRIDE` audit row with `override_id`, `project_id` and the shared reason. A fresh-scan serve always writes the row. Cache hits write it at most once per hour for each (artifact, project, override), so hot packages and manifests do not add a row per build; the debounce is in memory, per gate replica, and resets on restart.
 
 **Hard and soft quarantine.** The default is **hard**. Only a `quarantine_reason` that starts with `soft quarantine: ` is soft (`model.IsHardQuarantine`); an empty or unknown reason is hard.
 
@@ -235,7 +235,7 @@ Example — project A holds an ALLOW override for `pypi:evil`, project B does no
 |---|---|---|
 | A pulls (fresh scan) | 200, cached, `SERVED_UNDER_OVERRIDE` | `QUARANTINED` (shared verdict) |
 | B pulls (cache hit) | 403 | `QUARANTINED` |
-| A pulls again (cache hit) | 200, `SERVED_UNDER_OVERRIDE` | `QUARANTINED` |
+| A pulls again (cache hit) | 200, `SERVED_UNDER_OVERRIDE` (at most once per hour) | `QUARANTINED` |
 
 The order does not matter: if B pulls first, B gets 403, then A gets 200. Docker images follow the same rules, including the HEAD probe that the docker client sends before GET.
 

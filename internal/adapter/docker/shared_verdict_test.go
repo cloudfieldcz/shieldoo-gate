@@ -165,11 +165,14 @@ func TestDockerAdapter_HardQuarantine_CacheMissWithAllow_Returns403(t *testing.T
 }
 
 // TestDockerAdapter_SoftServedUnderOverride_WritesAudit pins I4 on the fresh
-// pipeline and on the cache hit.
+// pipeline and on the cache hit. Further cache hits within the debounce
+// interval write no more rows.
 func TestDockerAdapter_SoftServedUnderOverride_WritesAudit(t *testing.T) {
 	f := setupTwoProjectDocker(t)
 	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA))
 	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA))
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA))
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodHead, f.projectA))
 	var n int
 	require.NoError(t, f.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND project_id = ?`,
 		string(model.EventServedUnderOverride), f.projectA.ID).Scan(&n))

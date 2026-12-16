@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter/docker"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache/local"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
@@ -40,6 +41,7 @@ func setupTwoProjectDocker(t *testing.T) *twoProjectDocker {
 
 func setupTwoProjectDockerWith(t *testing.T, verdict scanner.Verdict, kindA string) *twoProjectDocker {
 	t.Helper()
+	adapter.ResetServedUnderOverrideDebounce()
 
 	reg := httptest.NewServer(registry.New())
 	t.Cleanup(reg.Close)

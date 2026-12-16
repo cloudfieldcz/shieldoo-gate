@@ -11,6 +11,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 )
 
 // QuarantineBlocks reports whether status blocks the current request
@@ -22,7 +23,9 @@ import (
 //     required scanner was unavailable, blocks unless the project holds an
 //     active ALLOW override (a DENY override wins).
 //
-// Serving through an override writes a SERVED_UNDER_OVERRIDE audit row.
+// Serving through an override writes a SERVED_UNDER_OVERRIDE audit row, at
+// most once per (artifact, project, override) and
+// ServedUnderOverrideAuditInterval.
 func QuarantineBlocks(ctx context.Context, db *config.GateDB, eng *policy.Engine, artifactID string, status *model.ArtifactStatus) bool {
 	if status == nil {
 		return false
@@ -54,14 +57,26 @@ func QuarantineBlocks(ctx context.Context, db *config.GateDB, eng *policy.Engine
 		}
 		return true
 	}
+	if db == nil {
+		return false
+	}
+	// Debounced: at most one row per (artifact, project, override) and
+	// ServedUnderOverrideAuditInterval, since cache hits are hot.
+	key := servedOverrideKey{artifactID: artifactID, overrideID: hit.ID}
+	if p := project.FromContext(ctx); p != nil {
+		key.projectID = p.ID
+	}
+	if !servedOverrideAudit.allow(key) {
+		return false
+	}
 	log.Info().Str("artifact", artifactID).Int64("override_id", hit.ID).
 		Msg("quarantine accepted by project override")
-	if db != nil {
-		_ = WriteAuditLogCtx(ctx, db, model.AuditEntry{
-			EventType:  model.EventServedUnderOverride,
-			ArtifactID: artifactID,
-			Reason:     fmt.Sprintf("override_id=%d; base %s: %s", hit.ID, status.Status, status.QuarantineReason),
-		})
+	if err := WriteAuditLogCtx(ctx, db, model.AuditEntry{
+		EventType:  model.EventServedUnderOverride,
+		ArtifactID: artifactID,
+		Reason:     fmt.Sprintf("override_id=%d; base %s: %s", hit.ID, status.Status, status.QuarantineReason),
+	}); err != nil {
+		servedOverrideAudit.forget(key)
 	}
 	return false
 }

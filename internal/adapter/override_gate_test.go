@@ -25,6 +25,7 @@ type gateFixture struct {
 
 func setupGateFixture(t *testing.T, kindA string) gateFixture {
 	t.Helper()
+	adapter.ResetServedUnderOverrideDebounce()
 	db, err := config.InitDB(config.SQLiteMemoryConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
@@ -103,6 +104,25 @@ func TestQuarantineBlocks_SoftServedUnderOverride_WritesAudit(t *testing.T) {
 	assert.Contains(t, reason, "override_id=")
 	assert.Contains(t, reason, softMalicious)
 	assert.Equal(t, project.FromContext(f.ctxA).ID, pid)
+}
+
+// Cache hits are hot: a SERVED_UNDER_OVERRIDE row is written at most once
+// per (artifact, project, override) and interval, not on every hit.
+func TestQuarantineBlocks_RepeatedCacheHits_AuditsOncePerInterval(t *testing.T) {
+	f := setupGateFixture(t, policy.OverrideKindAllow)
+	for i := 0; i < 5; i++ {
+		require.False(t, adapter.QuarantineBlocks(f.ctxA, f.db, f.eng, f.artifact, quarantined(softMalicious)))
+	}
+	assert.Equal(t, 1, countAudit(t, f.db, model.EventServedUnderOverride))
+
+	// A new override for the same project audits again.
+	_, err := f.db.Exec(`UPDATE policy_overrides SET revoked = TRUE`)
+	require.NoError(t, err)
+	_, err = f.db.Exec(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		VALUES ('npm', 'evil', '1.0.0', 'version', 'allow', ?, 'again', 'test', ?, FALSE)`, project.FromContext(f.ctxA).ID, time.Now().UTC())
+	require.NoError(t, err)
+	require.False(t, adapter.QuarantineBlocks(f.ctxA, f.db, f.eng, f.artifact, quarantined(softMalicious)))
+	assert.Equal(t, 2, countAudit(t, f.db, model.EventServedUnderOverride))
 }
 
 func TestQuarantineBlocks_ScanPending_BlocksWithoutAllow(t *testing.T) {

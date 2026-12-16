@@ -102,7 +102,8 @@ post-lock cache hit and Docker manifest HEAD. Cache-miss paths call
 
 A fresh pipeline that serves an artifact through an ALLOW override while the shared verdict
 is not allow also writes `SERVED_UNDER_OVERRIDE` (with `override_id`, `project_id` and the
-shared reason). The Docker manifest HEAD handler also applies a project DENY override, so
+shared reason). Cache hits write that row at most once per hour per (artifact, project,
+override), in memory per replica, so hot packages do not add an audit row per build. The Docker manifest HEAD handler also applies a project DENY override, so
 HEAD and GET agree.
 
 ### 4. Hard and soft quarantine
