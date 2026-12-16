@@ -256,6 +256,17 @@ Override decision wins over CLEAN/BLOCKED_LICENSE when both contribute. The UI r
 
 Below the artifacts table, the **Project license overrides** panel lists every active per-project allow/deny row (sourced from `GET /api/v1/projects/{id}/overrides`) with a per-row Revoke. This is the audit-trail view for everything the operator has explicitly approved or banned for this project, including rows mirrored from globals by migration 036.
 
+### Upgrade notes: overrides become per project (migration 041)
+
+The release that makes override resolution strictly per project (epic #382) ships data migration 041. On upgrade it:
+
+- copies every active global ALLOW override and every active ALLOW override of another project into each existing project that lacks an equal active row; the copy keeps the original author, creation time and expiry, and its reason ends with `(auto-added to this project by migration 041)`;
+- does **not** copy DENY overrides (a global DENY never applied, another project's DENY never applied to yours);
+- restores the original author on rows that migration 036 copied (`created_by='migration:036'`) when the global source row still exists;
+- revokes (does not delete) all remaining global overrides; their reason ends with `(revoked by migration 041: overrides are per project now)`.
+
+Every project keeps the exceptions it had. It may also gain ALLOW rows that another project created. Review them with `GET /api/v1/projects/{id}/overrides?auto_added=true` and revoke what the project does not need. Full details: [data model, migration 041](data-model.md#overrides-become-per-project-migration-041).
+
 ## Example Scenarios
 
 ### Known malicious package (threat feed hit)

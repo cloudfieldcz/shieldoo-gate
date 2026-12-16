@@ -48,6 +48,8 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 - `037_docker_blob_refs.sql` — Maps a pushed blob digest → referencing manifest artifact so blob serving is gated against manifest quarantine status (not an enforced FK on `artifact_id`)
 - `038_sessions.sql` — Server-side admin UI `sessions` table (opaque session ID, not raw ID token; ADR-011)
 - `039_sessions_id_token.sql` — Adds `id_token` to `sessions` for RP-initiated logout `id_token_hint` (ADR-016); table-recreation pattern for idempotency
+- `040_cve_ignores_preserve_per_package_scope.sql` — Nulls `cve_ignores.package_version` so pre-ADR-021 ignores keep their per-package scope
+- `041_replicate_overrides_to_projects.sql` — Data migration: copies active ALLOW overrides into every project, restores migration-036 authors, revokes global rows (see [Overrides become per project (migration 041)](#overrides-become-per-project-migration-041))
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
 
@@ -389,6 +391,23 @@ License-policy decisions are project-scoped: project A may block GPL-3.0 while p
 - **UI.** The Project Detail page renders a "Project license overrides" panel listing active per-project allow/deny rows with a per-row Revoke. The global Artifact Detail panel swaps its Release button for an info banner when the artifact is license-quarantined.
 
 Other quarantine reasons (typosquat, scanner verdicts, integrity violations) keep the global Release flow unchanged.
+
+#### Overrides become per project (migration 041)
+
+Epic #382 makes override resolution strictly per project: a project only consults rows whose `project_id` is its own, and global rows (`project_id IS NULL`) no longer match anything. Before that change a project resolved `own DENY > own ALLOW > global ALLOW`; global DENY rows and rows of other projects never applied. Migration **041_replicate_overrides_to_projects.sql** (SQLite and PostgreSQL twins, identical semantics, ANSI SQL) carries the existing exceptions over so no build breaks on the first run after the upgrade. It runs four steps:
+
+1. **Restore migration-036 authors.** Migration 036 copied global `manual release` rows into every project with `created_by='migration:036'` and the source's `created_at`, and never revoked the source. For each such copy whose global source still exists (same `ecosystem, name, version, scope`, `reason='manual release'`, same `created_at`), the migration sets `created_by` to the source's author and `reason` to `manual release (auto-added to this project by migration 041)`. Copies with no matching source (the global row was purged) keep `created_by='migration:036'` and their old reason.
+2. **Free blocked slots.** An expired but never revoked own ALLOW row occupies the `idx_policy_overrides_unique_active` slot (the index filters on `revoked` only). Where a copy is about to land on the same tuple, that row is revoked (`revoked=TRUE`, `revoked_at=CURRENT_TIMESTAMP`); otherwise the copy would hit `ON CONFLICT DO NOTHING` and the project would lose the exception.
+3. **Copy ALLOW rows into every project.** Source: every active (`revoked=FALSE`, `expires_at` NULL or in the future) **ALLOW** row, global or from another project. Target: every existing project that does not already hold an active ALLOW row on the same `(ecosystem, name, version, scope)`. Copies keep the source's `created_by`, `created_at` and `expires_at`; `reason` gets the suffix ` (auto-added to this project by migration 041)` (not appended twice). When several sources share a tuple, the global row wins, then the newest `created_at`, then the highest `id`, so the copy is deterministic.
+4. **Revoke globals.** Every remaining active global row (ALLOW and DENY) is revoked, never deleted: `revoked=TRUE`, `revoked_at=CURRENT_TIMESTAMP`, and `reason` gets the suffix ` (revoked by migration 041: overrides are per project now)`. The table has no `revoked_by` column, so that suffix is the migration's signature.
+
+**DENY rows are not copied.** A global DENY was never consulted, and another project's DENY never applied to this project, so copying either would newly block packages. A project's own DENY stays and still beats the copied ALLOW, exactly as it beat the global ALLOW before.
+
+**Effect per project.** For every project and every package, the per-project-only resolution after the migration equals the global-aware resolution before it, with one deliberate exception (Variant A, decided 2026-12-16): a package that a project did not resolve at all but that another project allowed is now allowed in this project too. Owners review and revoke those extra rows. `TestMigration041_EveryProject_ResolvesSameAsBefore` (`internal/config/migration_041_test.go`) pins this.
+
+**Finding the copies.** Every copied row has a `reason` ending in `(auto-added to this project by migration 041)`. `GET /api/v1/projects/{id}/overrides?auto_added=true` returns only those rows (constant `api.AutoAddedOverrideReasonMarker`). In SQL: `WHERE reason LIKE '%(auto-added to this project by migration 041)'`.
+
+**Idempotency.** Each step only touches rows its predicates still select (`created_by='migration:036'`, `revoked=FALSE`, `NOT EXISTS` an equal active row), and the insert ends with `ON CONFLICT DO NOTHING` against the unique partial index. Re-running the body changes nothing. Projects created after the upgrade start empty.
 
 ### `docker_repositories`
 
