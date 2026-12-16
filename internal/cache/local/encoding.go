@@ -1,9 +1,22 @@
 package local
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
+
+// maxEncodedSegmentLen caps an encoded directory name well below the common
+// 255-byte file-name limit. Every escaped byte costs three bytes, so a long
+// Go module path with uppercase letters would otherwise fail with
+// ENAMETOOLONG and never cache. Longer encodings are replaced by
+// "~" + hex(sha256(raw segment)); '~' is always escaped in the regular form,
+// so the two forms cannot collide.
+const maxEncodedSegmentLen = 200
+
+// hashedSegmentPrefix marks a hashed (non-reversible) directory name.
+const hashedSegmentPrefix = "~"
 
 // The local backend stores every artifact ID segment (cache.ArtifactKeySegments)
 // as exactly one directory name. Segments may legitimately contain characters
@@ -27,6 +40,9 @@ import (
 //   - Traversal-proof: the output never contains a path separator, and the
 //     segments "." / ".." (and empty) are rejected, so a name is always a
 //     single path element under the cache root.
+//   - Bounded: an encoding longer than maxEncodedSegmentLen becomes
+//     "~" + 64 hex digits of sha256(segment). Such names are not decodable,
+//     so List skips them (List has no production caller).
 //   - Backward compatible for lowercase IDs: segments made only of
 //     [a-z0-9._-] (the only ones the old layout accepted, minus uppercase)
 //     keep their old directory name.
@@ -51,6 +67,10 @@ func encodeSegment(s string) (string, error) {
 		default:
 			fmt.Fprintf(&b, "%%%02x", c)
 		}
+	}
+	if b.Len() > maxEncodedSegmentLen {
+		sum := sha256.Sum256([]byte(s))
+		return hashedSegmentPrefix + hex.EncodeToString(sum[:]), nil
 	}
 	return b.String(), nil
 }

@@ -871,6 +871,11 @@ Each segment is encoded into a single directory name
   (`github.com/rs/zerolog` → `github.com%2frs%2fzerolog`), Go
   `+incompatible` and PyPI `+local` versions therefore cache like any other ID.
 
+An encoded name longer than 200 bytes (each escaped byte costs three, so a
+long module path with uppercase letters can exceed the 255-byte file-name
+limit) is replaced by `~` followed by the hex SHA-256 of the raw segment. `~`
+is always escaped in the regular form, so the two forms cannot collide.
+
 The encoding is injective (`%` is always escaped, so `+` and a literal `%2b`
 never share a directory), produces no uppercase letters (IDs that differ only
 by case stay apart on case-insensitive filesystems such as macOS or Windows
@@ -878,7 +883,8 @@ volumes) and never produces a path separator. Empty, `.` and `..` segments,
 backslashes and control characters are rejected, so a crafted ID cannot leave
 the cache root. `List` decodes directory names back to the exact ID, Go module
 paths included; directories that are not canonical encodings (blob store
-paths, old-layout directories with uppercase letters) are skipped.
+paths, old-layout directories with uppercase letters) and hashed `~` names are
+skipped.
 
 The object-store backends (S3, Azure Blob, GCS) keep `/` inside a segment as a
 key level, so their diagnostic `List` cannot reconstruct Go module IDs exactly.

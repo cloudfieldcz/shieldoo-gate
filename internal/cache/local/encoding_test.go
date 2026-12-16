@@ -1,6 +1,7 @@
 package local
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,4 +86,30 @@ func TestDecodeSegment_NonCanonical_Rejected(t *testing.T) {
 		_, ok := decodeSegment(s)
 		assert.False(t, ok, s)
 	}
+}
+
+// A long segment (every '/' or uppercase letter costs 3 bytes) is stored
+// under a fixed-length hashed name instead of failing with ENAMETOOLONG.
+func TestEncodeSegment_LongSegment_HashedName(t *testing.T) {
+	long := "github.com/" + strings.Repeat("A", 120)
+	got, err := encodeSegment(long)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(got, "~"), got)
+	assert.Len(t, got, 1+64)
+	again, _ := encodeSegment(long)
+	assert.Equal(t, got, again)
+	other, _ := encodeSegment(long + "B")
+	assert.NotEqual(t, got, other)
+	// '~' is escaped in normal output, so a short segment cannot produce it.
+	short, _ := encodeSegment("~" + got[1:5])
+	assert.False(t, strings.HasPrefix(short, "~"))
+	_, ok := decodeSegment(got)
+	assert.False(t, ok, "hashed names are not decodable; List skips them")
+}
+
+func TestEncodeSegment_AtLimit_NotHashed(t *testing.T) {
+	s := strings.Repeat("a", maxEncodedSegmentLen)
+	got, err := encodeSegment(s)
+	require.NoError(t, err)
+	assert.Equal(t, s, got)
 }

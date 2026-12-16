@@ -493,3 +493,14 @@ func TestLocalCacheStore_GoTraversalAttempts_Rejected(t *testing.T) {
 		assert.Error(t, store.Put(ctx, scanner.Artifact{ID: id}, writeTempFile(t, "x")), id)
 	}
 }
+
+func TestLocalCacheStore_PutGet_LongUppercaseModulePath_RoundTrip(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	id := "go:github.com/" + strings.Repeat("A", 90) + ":v1.0.0"
+	require.NoError(t, store.Put(ctx, scanner.Artifact{ID: id}, writeTempFile(t, "long")))
+	p, err := store.Get(ctx, id)
+	require.NoError(t, err)
+	data, _ := os.ReadFile(p)
+	assert.Equal(t, "long", string(data))
+}
