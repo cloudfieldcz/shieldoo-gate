@@ -162,7 +162,7 @@ The bridge runs as a separate process (separate container in Docker Compose). Th
 - **Rescan scheduler** runs in a background goroutine, processing only manually triggered rescans (`PENDING_SCAN`) with configurable concurrency. AI scanner is excluded from rescans.
 - **Manifest rescan scheduler** (vuln-scan, when `vuln_scan.enabled`) walks active components on a configurable cadence (default 6 h) and re-runs OSV + Trivy against the cached SBOM so newly-published CVEs against unchanged code are caught. Concurrency-bounded by a semaphore.
 - **Scan-run retention reaper** prunes the oldest successful scan runs per component beyond `retention.keep_n` (default 100), removing both DB rows and SBOM blobs.
-- **Ignore-expiry watcher** revokes `cve_ignores` rows whose `expires_at` has passed and emits an `ignore.expired` audit event.
+- **Ignore-expiry watcher** revokes `cve_ignores` rows whose `expires_at` has passed and emits an `ignore_expired` audit event. Suppression does not wait for it: every active-ignore query already excludes expired rows.
 - **Orphan-blob sweeper** garbage-collects SBOM blobs no longer referenced by any `scan_runs` row.
 - **Baseline-recompute job** rolls the 3σ baseline cache used by the AI anomaly detector.
 - **Docker sync service** runs in a background goroutine, periodically re-scanning pushed images.

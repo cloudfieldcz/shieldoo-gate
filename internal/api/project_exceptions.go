@@ -83,7 +83,7 @@ type projectCVEIgnore struct {
 	ExpiresAt            *time.Time `db:"expires_at" json:"expires_at,omitempty"`
 }
 
-// listProjectCVEIgnores returns the active (not revoked) CVE ignores of every
+// listProjectCVEIgnores returns the active (not revoked, not expired) CVE ignores of every
 // component of the project in a single query.
 func (s *Server) listProjectCVEIgnores(ctx context.Context, projectID int64) ([]projectCVEIgnore, error) {
 	out := []projectCVEIgnore{}
@@ -95,8 +95,8 @@ func (s *Server) listProjectCVEIgnores(ctx context.Context, projectID int64) ([]
 		        ci.reason, ci.created_by_email, ci.created_at, ci.expires_at
 		   FROM cve_ignores ci
 		   JOIN components c ON c.id = ci.component_id
-		  WHERE c.project_id = ? AND ci.revoked_at IS NULL
-		  ORDER BY c.name, ci.cve_id, ci.id`, projectID)
+		  WHERE c.project_id = ? AND `+component.ActiveIgnorePredicate("ci.")+`
+		  ORDER BY c.name, ci.cve_id, ci.id`, projectID, time.Now().UTC())
 	return out, err
 }
 

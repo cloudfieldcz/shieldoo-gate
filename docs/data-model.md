@@ -844,11 +844,11 @@ matching scope is per-package or per-version depending on `package_version` — 
 | `package_version` | TEXT (nullable) | **Selects the matching scope.** NULL or `''` → per-package (every version of the package, the historical behaviour). Non-empty → per-version: only findings at exactly that version are suppressed |
 | `reason` | TEXT NOT NULL | Operator-supplied explanation |
 | `ai_draft_accepted` | BOOLEAN NOT NULL DEFAULT FALSE | True when reason came verbatim from the AI drafter |
-| `expires_at` | TIMESTAMPTZ | Optional expiry; the ignore-expiry watcher revokes after this time |
+| `expires_at` | TIMESTAMPTZ | Optional expiry. Active means `revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now)`, so an expired ignore stops suppressing at once; the ignore-expiry watcher revokes it within the hour |
 | `created_against_run_id` | INTEGER | The scan run that surfaced the CVE |
 | `created_by_email` | TEXT NOT NULL | Operator email (from OIDC or PAT owner) |
 | `created_at` | TIMESTAMPTZ NOT NULL | Creation timestamp |
-| `revoked_at` / `revoked_by_email` | TIMESTAMPTZ / TEXT | Set on manual revoke or expiry |
+| `revoked_at` / `revoked_by_email` | TIMESTAMPTZ / TEXT | Set on manual revoke or expiry (`revoked_by_email = system:ignore-expiry`) |
 
 **Indexes:** UNIQUE `(component_id, cve_id, package_name) WHERE revoked_at IS NULL` (partial — many revoked rows are allowed).
 

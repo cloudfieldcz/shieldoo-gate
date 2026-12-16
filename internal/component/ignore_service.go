@@ -57,6 +57,13 @@ func (s *ignoreServiceImpl) Create(ctx context.Context, componentID int64, cveID
 		return nil, fmt.Errorf("%w: expires_at must be in future", ErrInvalidName)
 	}
 
+	// Revoke ignores already past expires_at first. Until the hourly sweep reaches
+	// them they still hold the unique active slot (component, cve, package), and
+	// re-creating an expired ignore would fail with a 409 for no visible reason.
+	if _, err := s.ExpireDue(ctx, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+
 	// Per-component active-ignore cap enforced application-side (no SQL constraint).
 	active, err := s.store.ListActiveIgnores(ctx, componentID)
 	if err != nil {
@@ -155,7 +162,7 @@ func (s *ignoreServiceImpl) Get(ctx context.Context, id int64) (*Ignore, error) 
 	return ig, err
 }
 
-// ListActive returns all non-revoked ignores for a component.
+// ListActive returns all active (not revoked, not expired) ignores for a component.
 func (s *ignoreServiceImpl) ListActive(ctx context.Context, componentID int64) ([]*Ignore, error) {
 	return s.store.ListActiveIgnores(ctx, componentID)
 }
@@ -163,6 +170,39 @@ func (s *ignoreServiceImpl) ListActive(ctx context.Context, componentID int64) (
 // ListExpired returns ignores past expires_at.
 func (s *ignoreServiceImpl) ListExpired(ctx context.Context, now time.Time) ([]*Ignore, error) {
 	return s.store.ListExpiredIgnores(ctx, now)
+}
+
+// ExpireDue revokes every ignore past expires_at. Each revoke is conditional, so a
+// concurrent sweep (another replica, or Create) neither revokes nor audits twice.
+func (s *ignoreServiceImpl) ExpireDue(ctx context.Context, now time.Time) (int, error) {
+	due, err := s.store.ListExpiredIgnores(ctx, now)
+	if err != nil {
+		return 0, fmt.Errorf("ignore expiry: listing due ignores: %w", err)
+	}
+	expired := 0
+	for _, ig := range due {
+		ok, err := s.store.ExpireIgnore(ctx, ig.ID, now)
+		if err != nil {
+			return expired, err
+		}
+		if !ok {
+			continue
+		}
+		expired++
+		if latestID, err := s.store.LatestDoneRunID(ctx, ig.ComponentID); err == nil {
+			_ = s.store.ClearSuppression(ctx, ig.ID, latestID)
+		}
+		if s.audit != nil {
+			_ = s.audit.WriteVulnEvent(ctx, model.AuditEntry{
+				EventType:   model.EventIgnoreExpired,
+				ComponentID: ptrInt64(ig.ComponentID),
+				IgnoreID:    ptrInt64(ig.ID),
+				UserEmail:   IgnoreExpirySystemActor,
+				Reason:      fmt.Sprintf("ignore expired: %s on %s", ig.CVEID, ig.PackageName),
+			})
+		}
+	}
+	return expired, nil
 }
 
 // ListRecentRevoked returns ignores revoked within the given duration. Defaults
