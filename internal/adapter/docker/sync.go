@@ -273,8 +273,9 @@ func (s *SyncService) syncTag(ctx context.Context, repo DockerRepository, tag Do
 		return
 	case policy.ActionQuarantine:
 		now := time.Now().UTC()
+		_, sharedReason := policyResult.SharedAction()
 		_ = s.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes,
-			model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+			model.StatusQuarantined, sharedReason, &now, scanResults)
 		_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,

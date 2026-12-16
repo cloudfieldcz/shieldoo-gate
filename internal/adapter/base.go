@@ -609,20 +609,30 @@ func InsertArtifact(db *config.GateDB, artifactID string, artifact model.Artifac
 		return fmt.Errorf("adapter: inserting artifact %s: %w", artifactID, err)
 	}
 
+	// A hard quarantine is never overwritten (ADR-023): the upsert skips it.
+	// A PENDING_SCAN row gets a rescan time, so the scheduler retries it.
+	rescanDueAt := status.RescanDueAt
+	if status.Status == model.StatusPendingScan && rescanDueAt == nil {
+		due := time.Now().UTC()
+		rescanDueAt = &due
+	}
 	_, err = tx.Exec(
 		`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at, released_at, rescan_due_at, last_scan_id)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (artifact_id) DO UPDATE SET
 		     status = EXCLUDED.status, quarantine_reason = EXCLUDED.quarantine_reason,
 		     quarantined_at = EXCLUDED.quarantined_at, released_at = EXCLUDED.released_at,
-		     rescan_due_at = EXCLUDED.rescan_due_at, last_scan_id = EXCLUDED.last_scan_id`,
+		     rescan_due_at = EXCLUDED.rescan_due_at, last_scan_id = EXCLUDED.last_scan_id
+		 WHERE NOT (artifact_status.status = 'QUARANTINED'
+		            AND (artifact_status.quarantine_reason IS NULL OR artifact_status.quarantine_reason NOT LIKE ?))`,
 		artifactID,
 		status.Status,
 		status.QuarantineReason,
 		status.QuarantinedAt,
 		status.ReleasedAt,
-		status.RescanDueAt,
+		rescanDueAt,
 		status.LastScanID,
+		model.SQLSoftQuarantineLike,
 	)
 	if err != nil {
 		return fmt.Errorf("adapter: inserting artifact status for %s: %w", artifactID, err)
@@ -761,6 +771,7 @@ func PersistTyposquatBlock(db *config.GateDB, artifactID string, ecosystem scann
 	if len(result.Findings) > 0 {
 		reason = "typosquat: " + result.Findings[0].Description
 	}
+	reason = model.SoftReason(reason)
 
 	quarantinedAt := now
 	status := model.ArtifactStatus{

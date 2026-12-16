@@ -18,6 +18,9 @@ const (
 	EventAllowedWithWarning EventType = "ALLOWED_WITH_WARNING"
 	EventIntegrityViolation EventType = "INTEGRITY_VIOLATION"
 	EventArtifactDeleted    EventType = "ARTIFACT_DELETED"
+	// EventServedUnderOverride records a soft-quarantined artifact served to a
+	// project through its ALLOW override (ADR-023).
+	EventServedUnderOverride EventType = "SERVED_UNDER_OVERRIDE"
 )
 
 type AuditEntry struct {

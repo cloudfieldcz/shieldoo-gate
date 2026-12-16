@@ -569,7 +569,7 @@ func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if adapter.QuarantineBlocks(r.Context(), a.policyEngine, artifactID, status) {
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -627,7 +627,7 @@ func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if adapter.QuarantineBlocks(r.Context(), a.policyEngine, artifactID, status) {
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -649,6 +649,11 @@ func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		http.ServeFile(w, r, cachedPath)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, a.db, artifactID) {
 		return
 	}
 
@@ -695,6 +700,7 @@ func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	policyResult := a.policyEngine.EvaluateReport(pctx, scanArtifact, scanReport)
 	// Shared status comes from the base verdict, never from an override (ADR-023).
 	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
