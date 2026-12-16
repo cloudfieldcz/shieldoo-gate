@@ -77,6 +77,13 @@ const (
 	// "added":[],"removed":[]}. The token and its hash are never included.
 	EventAPIKeyRenamed EventType = "api_key_renamed"
 
+	// EventAPIKeyRegenerated records that an API key got a new secret and the old one
+	// stopped working. MetadataJSON shape: {"api_key_id":12,"owner_email":"a@b",
+	// "name":"ci","scopes":["proxy:fetch"],"self":false}; self is true when the caller
+	// authenticated with the regenerated key itself. Neither the tokens nor their hashes
+	// are ever included.
+	EventAPIKeyRegenerated EventType = "api_key_regenerated"
+
 	// EventScanRunReaped records the stale-run reaper ageing out a scan_runs row left
 	// 'pending' or 'running' past the configured threshold — in practice a process that
 	// died mid-scan. Deliberately NOT scan_run_failed: reaping is janitorial cleanup,

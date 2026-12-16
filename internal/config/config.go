@@ -222,6 +222,7 @@ var knownEventTypes = map[string]bool{
 	"SBOM_GENERATED":        true,
 	"api_key_scope_changed": true,
 	"api_key_renamed":       true,
+	"api_key_regenerated":   true,
 }
 
 type ServerConfig struct {

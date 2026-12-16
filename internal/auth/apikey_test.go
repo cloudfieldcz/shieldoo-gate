@@ -2,12 +2,14 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -297,4 +299,32 @@ func TestAPIKeyMiddleware_GlobalToken_ConstantTime(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, req2)
 	assert.Equal(t, http.StatusUnauthorized, rec2.Code)
+}
+
+func TestAPIKeyMiddleware_RegeneratedKey_OldSecret401NewSecret200(t *testing.T) {
+	db := setupTestDBForAuth(t)
+	const oldSecret, newSecret = "sgw_test_old", "sgw_test_new"
+	id, err := db.CreateAPIKey(sha256Hex(oldSecret), "ci", "dev@example.com")
+	require.NoError(t, err)
+
+	mw := NewAPIKeyMiddleware(db, "")
+	defer mw.Stop()
+	handler := mw.Authenticate(okHandler)
+	status := func(secret string) int {
+		req := httptest.NewRequest("GET", "/simple/six/", nil)
+		req.Header.Set("Authorization", basicAuthHeader("default", secret))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// Authenticate first, so a cached lookup of the old secret would be noticed.
+	require.Equal(t, http.StatusOK, status(oldSecret))
+
+	require.NoError(t, db.RegenerateAPIKeyWithAudit(context.Background(), config.APIKeyRegeneration{
+		ID: id, OwnerEmail: "dev@example.com",
+		OldKeyHash: sha256Hex(oldSecret), OldScopes: "proxy:fetch", NewKeyHash: sha256Hex(newSecret),
+	}, model.AuditEntry{EventType: model.EventAPIKeyRegenerated}))
+
+	assert.Equal(t, http.StatusUnauthorized, status(oldSecret))
+	assert.Equal(t, http.StatusOK, status(newSecret))
 }
