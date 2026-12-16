@@ -18,6 +18,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
@@ -196,6 +197,8 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Name = scanner.CanonicalPackageName(scanner.Ecosystem(req.Ecosystem), req.Name)
+	// NuGet versions are case-insensitive: store the canonical form (#406).
+	req.Version = scanner.CanonicalVersion(scanner.Ecosystem(req.Ecosystem), req.Version)
 
 	// If scope is package, clear version
 	version := req.Version
@@ -472,6 +475,7 @@ func upsertProjectOverride(ctx context.Context, tx *config.GateTx, o projectOver
 	// Store the canonical name so policy lookups (which normalise the request
 	// name the same way) match regardless of the source spelling.
 	o.Name = scanner.CanonicalPackageName(scanner.Ecosystem(o.Ecosystem), o.Name)
+	o.Version = scanner.CanonicalVersion(scanner.Ecosystem(o.Ecosystem), o.Version)
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
@@ -482,7 +486,8 @@ func upsertProjectOverride(ctx context.Context, tx *config.GateTx, o projectOver
 	var id int64
 	if err := tx.QueryRowxContext(ctx,
 		`SELECT id FROM policy_overrides
-		 WHERE project_id = ? AND ecosystem = ? AND name = ? AND version = ? AND scope = ? AND kind = ? AND revoked = FALSE`,
+		 WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(o.Ecosystem))+` = ?
+		   AND `+policy.OverrideVersionColumn(scanner.Ecosystem(o.Ecosystem))+` = ? AND scope = ? AND kind = ? AND revoked = FALSE`,
 		o.ProjectID, o.Ecosystem, o.Name, o.Version, o.Scope, o.Kind).Scan(&id); err != nil {
 		return 0, fmt.Errorf("resolving project override: %w", err)
 	}

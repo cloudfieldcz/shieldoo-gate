@@ -585,11 +585,12 @@ func TestNuGetAdapter_TyposquatBlock_PersistsArtifactRow(t *testing.T) {
 
 	require.Equal(t, http.StatusForbidden, w.Code)
 
-	artifactID := "nuget:Newtonsoft.Jsom:*"
+	// The id is canonicalised (lowercase) at the adapter boundary (#406).
+	artifactID := "nuget:newtonsoft.jsom:*"
 
 	var name, version string
 	require.NoError(t, db.QueryRow(`SELECT name, version FROM artifacts WHERE id = ?`, artifactID).Scan(&name, &version))
-	assert.Equal(t, "Newtonsoft.Jsom", name)
+	assert.Equal(t, "newtonsoft.jsom", name)
 	assert.Equal(t, "*", version, "typosquat synthetic rows always carry version=*")
 
 	var status, reason string
@@ -641,7 +642,7 @@ func TestNuGetAdapter_TyposquatOverride_LetsThroughWithAuditLogContainingOverrid
 		`SELECT COALESCE(metadata_json,'') FROM audit_log
 		  WHERE artifact_id = ? AND event_type = 'SERVED'
 		  ORDER BY id DESC LIMIT 1`,
-		"nuget:Newtonsoft.Jsom:*",
+		"nuget:newtonsoft.jsom:*",
 	).Scan(&metadataJSON)
 	require.NoError(t, err)
 	assert.Contains(t, metadataJSON, `"override_id":`)
@@ -826,4 +827,141 @@ func TestNuGetAdapter_ExtraIndexNupkgDownload_ScansAndNamespaces(t *testing.T) {
 	status, err := adapter.GetArtifactStatus(a.DB(), "nuget__corp:mycompany.lib:1.0.0")
 	require.NoError(t, err)
 	require.NotNil(t, status)
+}
+
+// Refs #406: NuGet ids and versions are case-insensitive. Two spellings of one
+// package must share one artifact ID (and so one verdict, one cache entry).
+func TestNuGetAdapter_NupkgDownload_MixedCase_SharesCanonicalArtifactID(t *testing.T) {
+	var upstreamPaths []string
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamPaths = append(upstreamPaths, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("nupkg-bytes"))
+	})
+
+	for _, path := range []string{
+		"/v3-flatcontainer/Foo.Bar/2.0.0-RC1/Foo.Bar.2.0.0-RC1.nupkg",
+		"/v3-flatcontainer/foo.bar/2.0.0-rc1/foo.bar.2.0.0-rc1.nupkg",
+	} {
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, rec.Code, path)
+	}
+
+	require.Len(t, upstreamPaths, 1, "second spelling must be a cache hit, not a second download")
+	assert.Equal(t, "/v3-flatcontainer/foo.bar/2.0.0-rc1/foo.bar.2.0.0-rc1.nupkg", upstreamPaths[0])
+
+	type art struct {
+		ID      string `db:"id"`
+		Name    string `db:"name"`
+		Version string `db:"version"`
+	}
+	var arts []art
+	require.NoError(t, a.DB().Select(&arts, `SELECT id, name, version FROM artifacts WHERE ecosystem = 'nuget'`))
+	require.Len(t, arts, 1)
+	assert.Equal(t, art{ID: "nuget:foo.bar:2.0.0-rc1", Name: "foo.bar", Version: "2.0.0-rc1"}, arts[0])
+}
+
+func TestNuGetAdapter_ManualQuarantine_OtherCasing_Returns403(t *testing.T) {
+	hits := 0
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("nupkg-bytes"))
+	})
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v3-flatcontainer/foo.bar/1.0.0/foo.bar.1.0.0.nupkg", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	_, err := a.DB().Exec(`UPDATE artifact_status SET status = 'QUARANTINED', quarantine_reason = 'manual quarantine: test', quarantined_at = ?
+		WHERE artifact_id = 'nuget:foo.bar:1.0.0'`, time.Now().UTC())
+	require.NoError(t, err)
+
+	rec = httptest.NewRecorder()
+	a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v3-flatcontainer/Foo.Bar/1.0.0/Foo.Bar.1.0.0.nupkg", nil))
+	assert.Equal(t, http.StatusForbidden, rec.Code, "manual quarantine must block every spelling of the id")
+	assert.Equal(t, 1, hits, "a quarantined artifact must not be re-downloaded under another spelling")
+}
+
+func TestNuGetAdapter_ExtraIndexNupkgDownload_MixedCase_CanonicalNamespacedID(t *testing.T) {
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v3-flatcontainer/mycompany.lib/1.0.0-beta/mycompany.lib.1.0.0-beta.nupkg" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("dummy-nupkg-bytes"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(feed.Close)
+	a := newMultiIndexNuGet(t, "https://api.invalid", []config.UpstreamIndex{{
+		Name: "corp", URL: feed.URL, Packages: []string{"mycompany.*"},
+	}})
+	req := httptest.NewRequest(http.MethodGet, "/v3-flatcontainer/MyCompany.Lib/1.0.0-Beta/MyCompany.Lib.1.0.0-Beta.nupkg", nil)
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	status, err := adapter.GetArtifactStatus(a.DB(), "nuget__corp:mycompany.lib:1.0.0-beta")
+	require.NoError(t, err)
+	require.NotNil(t, status)
+}
+
+// Security review of #406: the scanned route serves exactly
+// `{id}.{version}.nupkg`; any other filename (.nuspec, .snupkg, another id)
+// is refused instead of silently getting the .nupkg bytes.
+func TestNuGetAdapter_NupkgDownload_FilenameMismatch_Returns404(t *testing.T) {
+	hits := 0
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("bytes"))
+	})
+	for _, path := range []string{
+		"/v3-flatcontainer/foo.bar/1.0.0/foo.bar.nuspec",
+		"/v3-flatcontainer/foo.bar/1.0.0/foo.bar.1.0.0.snupkg",
+		"/v3-flatcontainer/foo.bar/1.0.0/other.lib.1.0.0.nupkg",
+		"/v3-flatcontainer/foo.bar/1.0.0/foo.bar.1.0.1.nupkg",
+	} {
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, path)
+	}
+	assert.Equal(t, 0, hits, "nothing may reach upstream")
+
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v3-flatcontainer/Foo.Bar/1.0.0/FOO.BAR.1.0.0.NUPKG", nil))
+	assert.Equal(t, http.StatusOK, rec.Code, "filename casing is folded like id and version")
+}
+
+// Security review of #406: `1.0`, `1.0.0.0` and `01.0.0` name the same NuGet
+// package as `1.0.0` but would get separate artifact IDs (and miss a manual
+// quarantine or version DENY on `1.0.0`). Clients request the normalised
+// form; anything else is refused.
+func TestNuGetAdapter_NupkgDownload_NonNormalisedVersion_Returns404(t *testing.T) {
+	hits := 0
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("bytes"))
+	})
+	for _, v := range []string{"1.0", "1", "1.0.0.0", "01.0.0", "1.00.0", "1.0.0.0-beta", "1.0.0-", "1.0.0.1.1", "1..0"} {
+		path := "/v3-flatcontainer/foo.bar/" + v + "/foo.bar." + v + ".nupkg"
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, v)
+	}
+	assert.Equal(t, 0, hits)
+
+	// Build metadata is never part of a normalised version; ValidateVersion
+	// already rejects '+' with 400.
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v3-flatcontainer/foo.bar/1.0.0+build.5/foo.bar.1.0.0+build.5.nupkg", nil))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, 0, hits)
+
+	for _, v := range []string{"1.0.0", "0.0.0", "10.20.30", "1.0.0.1", "2.0.0-RC1", "1.0.0-beta.01", "1.0.0.1-alpha"} {
+		path := "/v3-flatcontainer/foo.bar/" + v + "/foo.bar." + v + ".nupkg"
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, http.StatusOK, rec.Code, v)
+	}
 }

@@ -422,9 +422,10 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		 FROM policy_overrides
 		 WHERE ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(row.Ecosystem))+` = ? AND revoked = FALSE AND project_id IS NOT NULL
 		   AND (expires_at IS NULL OR expires_at > ?)
-		   AND (scope = 'package' OR version = ?)
+		   AND (scope = 'package' OR `+policy.OverrideVersionColumn(scanner.Ecosystem(row.Ecosystem))+` = ?)
 		 ORDER BY created_at DESC
-		 LIMIT 100`, row.Ecosystem, scanner.CanonicalPackageName(scanner.Ecosystem(row.Ecosystem), row.Name), time.Now().UTC(), row.Version)
+		 LIMIT 100`, row.Ecosystem, scanner.CanonicalPackageName(scanner.Ecosystem(row.Ecosystem), row.Name), time.Now().UTC(),
+		scanner.CanonicalVersion(scanner.Ecosystem(row.Ecosystem), row.Version))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to query overrides")
 		return
@@ -878,9 +879,10 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		`SELECT id FROM policy_overrides
 		  WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(artEcosystem))+` = ? AND kind = 'deny' AND revoked = FALSE
 		    AND (expires_at IS NULL OR expires_at > ?)
-		    AND (scope = 'package' OR (scope = 'version' AND version = ?))
+		    AND (scope = 'package' OR (scope = 'version' AND `+policy.OverrideVersionColumn(scanner.Ecosystem(artEcosystem))+` = ?))
 		  ORDER BY created_at DESC, id DESC LIMIT 1`,
-		body.ProjectID, artEcosystem, scanner.CanonicalPackageName(scanner.Ecosystem(artEcosystem), artName), now, artVersion,
+		body.ProjectID, artEcosystem, scanner.CanonicalPackageName(scanner.Ecosystem(artEcosystem), artName), now,
+		scanner.CanonicalVersion(scanner.Ecosystem(artEcosystem), artVersion),
 	).Scan(&denyID)
 	switch {
 	case err == nil:

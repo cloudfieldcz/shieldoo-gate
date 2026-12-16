@@ -220,6 +220,8 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	req.Name = scanner.CanonicalPackageName(scanner.Ecosystem(req.Ecosystem), req.Name)
+	// NuGet versions are case-insensitive: store the canonical form (#406).
+	req.Version = scanner.CanonicalVersion(scanner.Ecosystem(req.Ecosystem), req.Version)
 	switch req.Scope {
 	case "package":
 		req.Version = "" // package-scope ignores version
@@ -370,7 +372,7 @@ func isDuplicateOverride(s *Server, r *http.Request, projectID int64, req projec
 	var n int
 	err := s.db.QueryRowContext(r.Context(),
 		`SELECT COUNT(*) FROM policy_overrides
-		  WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(req.Ecosystem))+` = ? AND version = ?
+		  WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(req.Ecosystem))+` = ? AND `+policy.OverrideVersionColumn(scanner.Ecosystem(req.Ecosystem))+` = ?
 		    AND scope = ? AND kind = ? AND revoked = FALSE`,
 		projectID, req.Ecosystem, req.Name, req.Version, req.Scope, req.Kind).Scan(&n)
 	return err == nil && n > 0

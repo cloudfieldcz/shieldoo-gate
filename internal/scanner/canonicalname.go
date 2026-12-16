@@ -37,6 +37,27 @@ func CanonicalPackageName(eco Ecosystem, name string) string {
 	}
 }
 
+// CanonicalVersion returns the canonical form of a package version for the
+// given ecosystem. NuGet versions (also `nuget__<index>`) are case-insensitive
+// — `2.0.0-RC1` and `2.0.0-rc1` are the same package — and NuGet clients
+// request the lowercase form from the flat container, so they are folded to
+// lowercase ASCII (asciiLower, same reasoning as CanonicalPackageName). Every
+// other ecosystem is returned unchanged.
+func CanonicalVersion(eco Ecosystem, version string) string {
+	if BaseEcosystem(eco) == EcosystemNuGet {
+		return asciiLower(version)
+	}
+	return version
+}
+
+// CanonicalArtifactID builds the `<eco>:<name>:<version>` artifact ID from the
+// canonical name and version. Adapters whose ecosystem folds case (NuGet) must
+// key artifacts, artifact_status and the cache on this form so that two
+// spellings of one package share one verdict and one quarantine.
+func CanonicalArtifactID(eco Ecosystem, name, version string) string {
+	return string(eco) + ":" + CanonicalPackageName(eco, name) + ":" + CanonicalVersion(eco, version)
+}
+
 // BaseEcosystem strips the `__<index>` suffix of a namespaced ecosystem
 // (adapter.NamespacedEcosystem): `nuget__corp` → `nuget`. A bare ecosystem is
 // returned unchanged. Index names never contain "__", so the first

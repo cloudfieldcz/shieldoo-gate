@@ -109,3 +109,33 @@ func TestEngine_LookupOverrideForArtifact_NuGetMixedCaseDeny_Matches(t *testing.
 	assert.Equal(t, policy.OverrideKindDeny, hit.Kind)
 	assert.Equal(t, denyID, hit.ID)
 }
+
+// Refs #406: NuGet versions are case-insensitive. The adapter requests the
+// lowercase flat-container form; a version-scoped override typed as
+// `2.0.0-RC1` (or a legacy row stored that way) must still match.
+func TestEngine_HasOverride_NuGetVersionRCCasing_Matches(t *testing.T) {
+	db := setupTestDB(t)
+	projectID := insertTestProject(t, db, "acme")
+	canonical := insertTestOverride(t, db, "nuget", "foo.lib", "2.0.0-rc1", "version", "allow", &projectID)
+	legacy := insertTestOverride(t, db, "nuget__corp", "corp.lib", "3.0.0-RC2", "version", "allow", &projectID)
+	engine := policy.NewEngine(policy.EngineConfig{}, db)
+	ctx := withProject(context.Background(), projectID, "acme")
+
+	got, ok := engine.HasOverride(ctx, scanner.EcosystemNuGet, "Foo.Lib", "2.0.0-RC1")
+	assert.True(t, ok, "mixed-case request version must match the canonical override")
+	assert.Equal(t, canonical, got)
+
+	got, ok = engine.HasOverride(ctx, scanner.Ecosystem("nuget__corp"), "corp.lib", "3.0.0-rc2")
+	assert.True(t, ok, "a legacy mixed-case override version must match the lowercase request")
+	assert.Equal(t, legacy, got)
+}
+
+func TestEngine_HasOverride_NPMVersionDifferentCase_DoesNotMatch(t *testing.T) {
+	db := setupTestDB(t)
+	projectID := insertTestProject(t, db, "acme")
+	insertTestOverride(t, db, "npm", "lodash", "1.0.0-RC1", "version", "allow", &projectID)
+	engine := policy.NewEngine(policy.EngineConfig{}, db)
+
+	_, ok := engine.HasOverride(withProject(context.Background(), projectID, "acme"), scanner.EcosystemNPM, "lodash", "1.0.0-rc1")
+	assert.False(t, ok, "npm versions stay case-sensitive")
+}

@@ -252,6 +252,8 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 	// through scanner.CanonicalPackageName); compare in the same form so a
 	// NuGet `Newtonsoft.Json` or PyPI `Foo_Bar` request matches.
 	name = scanner.CanonicalPackageName(ecosystem, name)
+	// Same for the version: NuGet versions are case-insensitive (#406).
+	version = scanner.CanonicalVersion(ecosystem, version)
 
 	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindDeny, proj.ID, now); ok {
 		return id, OverrideKindDeny, true
@@ -275,16 +277,29 @@ func OverrideNameColumn(ecosystem scanner.Ecosystem) string {
 	return "name"
 }
 
+// OverrideVersionColumn is OverrideNameColumn for policy_overrides.version,
+// compared against a scanner.CanonicalVersion-normalised version: NuGet
+// versions are case-insensitive (`2.0.0-RC1` = `2.0.0-rc1`), so a row written
+// before versions were normalised (data migration 049 rewrites them) keeps
+// matching. Other ecosystems compare the column as is.
+func OverrideVersionColumn(ecosystem scanner.Ecosystem) string {
+	if scanner.BaseEcosystem(ecosystem) == scanner.EcosystemNuGet {
+		return "LOWER(version)"
+	}
+	return "version"
+}
+
 // queryOverride runs one tier of the precedence ladder for one project.
 func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem, name, version, kind string, projectID int64, now time.Time) (int64, bool) {
 	nameExpr := OverrideNameColumn(ecosystem)
+	versionExpr := OverrideVersionColumn(ecosystem)
 	var id int64
 	err := e.db.QueryRowContext(ctx,
 		`SELECT id FROM policy_overrides
 		 WHERE ecosystem = ? AND `+nameExpr+` = ? AND revoked = FALSE
 		   AND kind = ? AND project_id = ?
 		   AND (expires_at IS NULL OR expires_at > ?)
-		   AND (scope = 'package' OR (scope = 'version' AND version = ?))
+		   AND (scope = 'package' OR (scope = 'version' AND `+versionExpr+` = ?))
 		 ORDER BY created_at DESC, id DESC LIMIT 1`,
 		string(ecosystem), name, kind, projectID, now, version,
 	).Scan(&id)

@@ -238,3 +238,14 @@ func replaceInventory(t *testing.T, db *config.GateDB, store *component.Store, c
 	}
 	return err
 }
+
+// Security review of #406: NuGet artifacts.version is lowercase now, so the
+// PURL key must fold the NuGet version the same way (other ecosystems keep it).
+func TestNormalizePackageRef_NuGetPrereleaseVersion_FoldsToArtifactVersion(t *testing.T) {
+	ref, ok := component.PackageRefFromPURL("pkg:nuget/Foo.Lib@1.0.0-RC1")
+	require.True(t, ok)
+	assert.Equal(t, component.PackageRef{Ecosystem: "nuget", Name: "foo.lib", Version: "1.0.0-rc1"}, ref)
+	assert.Equal(t, ref, component.NormalizePackageRef("nuget", "foo.lib", "1.0.0-rc1"))
+	assert.Equal(t, "1.0.0-rc1", component.NormalizePackageRef("nuget__corp", "Corp.Lib", "1.0.0-RC1").Version)
+	assert.Equal(t, "1.0.0-RC1", component.NormalizePackageRef("npm", "foo", "1.0.0-RC1").Version)
+}

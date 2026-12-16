@@ -480,3 +480,32 @@ func TestListProjectOverrides_InvalidAutoAdded_Returns400(t *testing.T) {
 	resp = doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides?auto_added=1", a), nil)
 	assert.Equal(t, http.StatusOK, resp.Code, "ParseBool forms are accepted")
 }
+
+// Refs #406: NuGet versions are case-insensitive; a version-scoped override
+// typed as `2.0.0-RC1` is stored in the canonical lowercase form the NuGet
+// adapter uses for artifact IDs. npm keeps the version as typed.
+func TestCreateProjectOverride_NuGetRCVersion_StoredCanonical(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	projectID := seedProject(t, svc, "acme")
+
+	for _, eco := range []string{"nuget", "npm"} {
+		body := map[string]string{
+			"ecosystem": eco, "name": "Foo.Lib", "version": "2.0.0-RC1",
+			"scope": "version", "kind": "allow", "reason": "rc approved",
+		}
+		resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", projectID), body)
+		require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+	}
+	var nugetVersion, npmVersion string
+	require.NoError(t, db.Get(&nugetVersion, `SELECT version FROM policy_overrides WHERE ecosystem = 'nuget' AND project_id = ?`, projectID))
+	require.NoError(t, db.Get(&npmVersion, `SELECT version FROM policy_overrides WHERE ecosystem = 'npm' AND project_id = ?`, projectID))
+	assert.Equal(t, "2.0.0-rc1", nugetVersion)
+	assert.Equal(t, "2.0.0-RC1", npmVersion)
+
+	// The other casing is a duplicate of the same override.
+	resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", projectID), map[string]string{
+		"ecosystem": "nuget", "name": "foo.lib", "version": "2.0.0-rc1",
+		"scope": "version", "kind": "allow", "reason": "again",
+	})
+	assert.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
+}

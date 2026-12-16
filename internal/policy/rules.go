@@ -106,6 +106,8 @@ func ParseAllowlistEntry(entry string) (AllowlistEntry, error) {
 			// Accept bare version as exact match for convenience.
 			e.Version = versionSpec
 		}
+		// NuGet versions are case-insensitive (#406).
+		e.Version = scanner.CanonicalVersion(scanner.Ecosystem(e.Ecosystem), e.Version)
 	}
 
 	return e, nil
@@ -125,7 +127,7 @@ func isAllowlisted(artifact scanner.Artifact, allowlist []AllowlistEntry) bool {
 			continue
 		}
 		// Empty version means all versions are allowed.
-		if entry.Version == "" || entry.Version == artifact.Version {
+		if entry.Version == "" || scanner.CanonicalVersion(scanner.Ecosystem(entry.Ecosystem), entry.Version) == scanner.CanonicalVersion(artifact.Ecosystem, artifact.Version) {
 			return true
 		}
 	}

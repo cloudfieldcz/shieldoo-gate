@@ -31,6 +31,8 @@ var dataMigrations = []dataMigration{
 	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
 	{name: "047_maven_artifact_file_ids", fn: migrateMavenArtifactFileIDs},
 	{name: "048_npm_scoped_artifact_ids", fn: migrateNPMScopedArtifactIDs},
+	// 049 must stay after 045: it rebuilds the same index (with the NuGet version expression).
+	{name: "049_nuget_canonical_artifact_ids", fn: migrateNuGetCanonicalArtifactIDs},
 }
 
 // runDataMigrations applies any pending Go-level data migrations in slice
@@ -294,7 +296,8 @@ func canonicalizePopularPackagesPyPI(ctx context.Context, db *sqlx.DB) error {
 
 // migrateOverrideCanonicalNames rewrites policy_overrides.name to the
 // ecosystem's canonical form (scanner.CanonicalPackageName) for PyPI and
-// NuGet, including extra-index ecosystems (`pypi__<index>`,
+// NuGet — and, since 049 reuses it, the NuGet version to
+// scanner.CanonicalVersion — including extra-index ecosystems (`pypi__<index>`,
 // `nuget__<index>`). Before every override write path normalised the name,
 // rows such as `PyYAML` or `Corp.Lib` were stored as typed and policy lookups
 // (which compare the canonical name) never matched them.
@@ -356,21 +359,24 @@ func canonicalizeOverrideNames(ctx context.Context, tx *sqlx.Tx, migration strin
 			continue
 		}
 		canon := scanner.CanonicalPackageName(scanner.Ecosystem(r.Ecosystem), r.Name)
-		if canon != r.Name {
+		canonVersion := scanner.CanonicalVersion(scanner.Ecosystem(r.Ecosystem), r.Version)
+		if canon != r.Name || canonVersion != r.Version {
 			renamed := r
 			renamed.Name = canon
+			renamed.Version = canonVersion
 			renames = append(renames, renamed)
 		}
 		if r.Revoked {
 			continue
 		}
-		k := groupKey{r.Ecosystem, canon, r.Version, r.Scope, r.Kind, r.ProjectID.Int64}
+		k := groupKey{r.Ecosystem, canon, canonVersion, r.Scope, r.Kind, r.ProjectID.Int64}
 		// Keep the original name on the grouped copy for the tie-break.
 		groups[k] = append(groups[k], r)
 	}
 
-	// better reports whether a should be kept over b.
-	better := func(a, b row, canon string) bool {
+	// better reports whether a should be kept over b. canon and canonVersion
+	// are the group's canonical name and version.
+	better := func(a, b row, canon, canonVersion string) bool {
 		switch {
 		case !a.ExpiresAt.Valid && b.ExpiresAt.Valid:
 			return true
@@ -379,8 +385,10 @@ func canonicalizeOverrideNames(ctx context.Context, tx *sqlx.Tx, migration strin
 		case a.ExpiresAt.Valid && !a.ExpiresAt.Time.Equal(b.ExpiresAt.Time):
 			return a.ExpiresAt.Time.After(b.ExpiresAt.Time)
 		}
-		if (a.Name == canon) != (b.Name == canon) {
-			return a.Name == canon
+		aCanon := a.Name == canon && a.Version == canonVersion
+		bCanon := b.Name == canon && b.Version == canonVersion
+		if aCanon != bCanon {
+			return aCanon
 		}
 		return a.ID < b.ID
 	}
@@ -402,7 +410,7 @@ func canonicalizeOverrideNames(ctx context.Context, tx *sqlx.Tx, migration strin
 		}
 		keep := rows[0]
 		for _, r := range rows[1:] {
-			if better(r, keep, k.name) {
+			if better(r, keep, k.name, k.version) {
 				keep = r
 			}
 		}
@@ -429,9 +437,9 @@ func canonicalizeOverrideNames(ctx context.Context, tx *sqlx.Tx, migration strin
 		}
 	}
 
-	renameSQL := tx.Rebind(`UPDATE policy_overrides SET name = ? WHERE id = ?`)
+	renameSQL := tx.Rebind(`UPDATE policy_overrides SET name = ?, version = ? WHERE id = ?`)
 	for _, r := range renames {
-		if _, err := tx.ExecContext(ctx, renameSQL, r.Name, r.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, renameSQL, r.Name, r.Version, r.ID); err != nil {
 			return fmt.Errorf("renaming override %d: %w", r.ID, err)
 		}
 	}
@@ -446,19 +454,32 @@ func canonicalizeOverrideNames(ctx context.Context, tx *sqlx.Tx, migration strin
 	return nil
 }
 
+// overrideIndexNameExpr / overrideIndexVersionExpr are the name and version
+// key expressions of idx_policy_overrides_unique_active. NuGet (`nuget` and
+// `nuget__<index>`) ids and versions are case-insensitive, so they compare
+// LOWER(...), matching policy.OverrideNameColumn / OverrideVersionColumn: a
+// legacy `Contoso.Lib` / `2.0.0-RC1` and a new `contoso.lib` / `2.0.0-rc1`
+// cannot both be active. PyPI names are canonicalised on every write path
+// (PEP 503 is not expressible in portable SQL), all other ecosystems are
+// case-sensitive. revokeOverrideIndexCollisions groups by the very same
+// expressions, so the index build cannot fail on a pair the Go canonical form
+// keeps apart (PostgreSQL LOWER also folds non-ASCII letters, Go asciiLower
+// does not).
+const (
+	overrideIndexNameExpr    = `(CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END)`
+	overrideIndexVersionExpr = `(CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(version) ELSE version END)`
+)
+
 // overrideUniqueActiveIndexSQL is the canonical definition of the partial
 // unique index on active overrides (migration 026 created an older, case-exact
-// form; docs/data-model.md quotes this one). The name column is compared
-// case-insensitively for NuGet (`nuget` and `nuget__<index>`), matching
-// policy.OverrideNameColumn, so a legacy `Contoso.Lib` and a new
-// `contoso.lib` cannot both be active. PyPI names are canonicalised on every
-// write path (PEP 503 is not expressible in portable SQL), all other
-// ecosystems are case-sensitive. Valid in SQLite (3.23+) and PostgreSQL alike.
+// form; docs/data-model.md quotes this one). Valid in SQLite (3.23+) and
+// PostgreSQL alike.
 const overrideUniqueActiveIndexSQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_overrides_unique_active
 	ON policy_overrides (
 		ecosystem,
-		(CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END),
-		version, scope, COALESCE(project_id, 0), kind)
+		` + overrideIndexNameExpr + `,
+		` + overrideIndexVersionExpr + `,
+		scope, COALESCE(project_id, 0), kind)
 	WHERE revoked = FALSE`
 
 // migrateOverrideUniqueIndexCanonicalName replaces the case-exact
@@ -466,27 +487,126 @@ const overrideUniqueActiveIndexSQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_poli
 // a Go data migration, not an SQL file, because it must run after 025 has
 // renamed and de-duplicated legacy names (SQL migrations run before data
 // migrations; building the index first would fail on a legacy `Foo` + `foo`
-// pair). It re-runs the idempotent name canonicalisation first so rows
-// written between 025 and this migration cannot block the index either.
-// Canonicalisation and the index rebuild share one transaction: a replica
-// that dies in between leaves nothing half-done for the next rollout step.
+// pair). See rebuildOverrideUniqueIndex. Canonicalisation and the index
+// rebuild share one transaction: a replica that dies in between leaves
+// nothing half-done for the next rollout step.
 func migrateOverrideUniqueIndexCanonicalName(ctx context.Context, db *sqlx.DB) error {
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if err := canonicalizeOverrideNames(ctx, tx, "045"); err != nil {
+	if err := rebuildOverrideUniqueIndex(ctx, tx, "045"); err != nil {
 		return err
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// rebuildOverrideUniqueIndex drops idx_policy_overrides_unique_active,
+// re-runs the idempotent name / version canonicalisation (catches rows
+// written since the last run), revokes every remaining group of active rows
+// that collides on the index key expressions, and creates the index. Runs in
+// the caller's transaction; migration labels revocations and audit rows.
+func rebuildOverrideUniqueIndex(ctx context.Context, tx *sqlx.Tx, migration string) error {
 	if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS idx_policy_overrides_unique_active`); err != nil {
 		return fmt.Errorf("dropping unique index: %w", err)
+	}
+	if err := canonicalizeOverrideNames(ctx, tx, migration); err != nil {
+		return err
+	}
+	if err := revokeOverrideIndexCollisions(ctx, tx, migration); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, overrideUniqueActiveIndexSQL); err != nil {
 		return fmt.Errorf("creating unique index: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
+	return nil
+}
+
+// revokeOverrideIndexCollisions finds groups of active overrides that share
+// the unique index key — computed with the index's own SQL expressions, so
+// the database's LOWER decides, not Go — and revokes all but one per group
+// (same keep rule as canonicalizeOverrideNames: no expiry, later expiry,
+// lowest id), writing one OVERRIDE_REVOKED audit row per revocation. After
+// canonicalizeOverrideNames this only finds pairs that the database folds
+// but Go does not: non-ASCII NuGet names / versions on PostgreSQL.
+func revokeOverrideIndexCollisions(ctx context.Context, tx *sqlx.Tx, migration string) error {
+	type key struct {
+		Ecosystem string `db:"ecosystem"`
+		Name      string `db:"k_name"`
+		Version   string `db:"k_version"`
+		Scope     string `db:"scope"`
+		Project   int64  `db:"k_project"`
+		Kind      string `db:"kind"`
+	}
+	var keys []key
+	if err := tx.SelectContext(ctx, &keys, `SELECT ecosystem, `+overrideIndexNameExpr+` AS k_name, `+overrideIndexVersionExpr+` AS k_version,
+			scope, COALESCE(project_id, 0) AS k_project, kind
+		  FROM policy_overrides WHERE revoked = FALSE
+		 GROUP BY ecosystem, `+overrideIndexNameExpr+`, `+overrideIndexVersionExpr+`, scope, COALESCE(project_id, 0), kind
+		HAVING COUNT(*) > 1`); err != nil {
+		return fmt.Errorf("finding unique index collisions: %w", err)
+	}
+	type row struct {
+		ID        int64         `db:"id"`
+		ProjectID sql.NullInt64 `db:"project_id"`
+		ExpiresAt sql.NullTime  `db:"expires_at"`
+	}
+	revokeSQL := tx.Rebind(`UPDATE policy_overrides
+		SET revoked = TRUE, revoked_at = ?, reason = reason || ?
+		WHERE id = ? AND revoked = FALSE`)
+	auditSQL := tx.Rebind(`INSERT INTO audit_log (ts, event_type, artifact_id, reason, metadata_json, user_email, project_id)
+		VALUES (?, 'OVERRIDE_REVOKED', '', ?, ?, ?, ?)`)
+	now := time.Now().UTC()
+	var revokedIDs []int64
+	for _, k := range keys {
+		var rows []row
+		if err := tx.SelectContext(ctx, &rows, tx.Rebind(`SELECT id, project_id, expires_at FROM policy_overrides
+			WHERE revoked = FALSE AND ecosystem = ? AND `+overrideIndexNameExpr+` = ? AND `+overrideIndexVersionExpr+` = ?
+			  AND scope = ? AND COALESCE(project_id, 0) = ? AND kind = ?
+			ORDER BY id`), k.Ecosystem, k.Name, k.Version, k.Scope, k.Project, k.Kind); err != nil {
+			return fmt.Errorf("listing colliding overrides: %w", err)
+		}
+		if len(rows) < 2 {
+			continue
+		}
+		keep := rows[0]
+		for _, r := range rows[1:] {
+			switch {
+			case !r.ExpiresAt.Valid && keep.ExpiresAt.Valid:
+				keep = r
+			case r.ExpiresAt.Valid && keep.ExpiresAt.Valid && r.ExpiresAt.Time.After(keep.ExpiresAt.Time):
+				keep = r
+			}
+		}
+		for _, r := range rows {
+			if r.ID == keep.ID {
+				continue
+			}
+			suffix := fmt.Sprintf(" (revoked by migration %s: duplicate of override #%d on the unique index key)", migration, keep.ID)
+			res, err := tx.ExecContext(ctx, revokeSQL, now, suffix, r.ID)
+			if err != nil {
+				return fmt.Errorf("revoking colliding override %d: %w", r.ID, err)
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, auditSQL, now,
+				fmt.Sprintf("override #%d revoked by migration %s: duplicate of override #%d on the unique index key", r.ID, migration, keep.ID),
+				fmt.Sprintf(`{"override_id":%d,"kept_override_id":%d,"migration":%q}`, r.ID, keep.ID, migration),
+				"migration:"+migration, r.ProjectID,
+			); err != nil {
+				return fmt.Errorf("auditing revoked override %d: %w", r.ID, err)
+			}
+			revokedIDs = append(revokedIDs, r.ID)
+		}
+	}
+	if len(revokedIDs) > 0 {
+		log.Warn().Str("migration", migration).Ints64("revoked_ids", revokedIDs).
+			Msg("policy overrides revoked: duplicates on the unique index key (database case folding)")
 	}
 	return nil
 }
