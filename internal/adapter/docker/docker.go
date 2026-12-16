@@ -428,6 +428,11 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 	// Compute digest.
 	h := sha256.Sum256(body)
 	manifestDigest := "sha256:" + hex.EncodeToString(h[:])
+	// A PUT by digest must carry exactly that content.
+	if looksLikeManifestDigest(ref) && ref != manifestDigest {
+		writeRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "provided digest did not match uploaded content", manifestDigest)
+		return
+	}
 
 	// Ensure repository exists.
 	repo, err := EnsureRepository(a.db, "", name, true)
@@ -441,13 +446,17 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 	// uploaded to this repository. The blob store is global, so without this a
 	// manifest could mount another repository's layer by digest (#414).
 	missing, err := MissingRepoBlobs(r.Context(), a.db, repo.ID, parseManifestBlobDigests(body))
+	if errors.Is(err, ErrTooManyBlobRefs) {
+		writeRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "manifest invalid", err.Error())
+		return
+	}
 	if err != nil {
 		log.Error().Err(err).Str("name", name).Msg("docker push: failed to check referenced blobs")
 		http.Error(w, "internal error", http.StatusServiceUnavailable)
 		return
 	}
 	if len(missing) > 0 {
-		writeManifestBlobUnknown(w, missing[0])
+		writeRegistryError(w, http.StatusBadRequest, "MANIFEST_BLOB_UNKNOWN", "blob unknown to registry", missing[0])
 		return
 	}
 
@@ -621,17 +630,19 @@ func (a *DockerAdapter) commitPushedManifest(repoID int64, ref, artifactID, mani
 	return nil
 }
 
-// writeManifestBlobUnknown answers a manifest PUT that references a blob not
-// uploaded to the repository: 400 with the distribution-spec error code
-// MANIFEST_BLOB_UNKNOWN and the digest as detail.
-func writeManifestBlobUnknown(w http.ResponseWriter, digest string) {
+// writeRegistryError writes a distribution-spec error body
+// {"errors":[{"code","message","detail"}]} with the given status. Used for
+// push errors such as MANIFEST_BLOB_UNKNOWN (a manifest references a blob not
+// uploaded to the repository), DIGEST_INVALID, MANIFEST_INVALID and
+// MANIFEST_UNKNOWN.
+func writeRegistryError(w http.ResponseWriter, status int, code, message, detail string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusBadRequest)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"errors": []map[string]string{{
-			"code":    "MANIFEST_BLOB_UNKNOWN",
-			"message": "blob unknown to registry",
-			"detail":  digest,
+			"code":    code,
+			"message": message,
+			"detail":  detail,
 		}},
 	})
 }
@@ -730,12 +741,21 @@ func (a *DockerAdapter) refuseInternalManifest(w http.ResponseWriter, r *http.Re
 }
 
 // serveInternalManifest tries to serve a manifest for an internally-pushed image.
-// Returns true if the manifest was served (or an error response was written), false to fall through to upstream.
+// Returns true if it wrote a response, false only for a repository that is not
+// a known internal one (the caller falls through to upstream). A known
+// internal repository answers 404 MANIFEST_UNKNOWN for an unknown tag/digest
+// and never falls through, like serveInternalBlob.
 func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Request, name, ref string) bool {
-	// Look up the internal repository.
-	repo, err := EnsureRepository(a.db, "", name, true)
+	// Read-only lookup: an unknown internal repository falls through to
+	// upstream; a known one never does (like serveInternalBlob).
+	repo, err := GetRepository(a.db, "", name)
 	if err != nil {
-		return false
+		if errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+		log.Error().Err(err).Str("name", name).Msg("docker: repo lookup failed, failing closed")
+		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
+		return true
 	}
 
 	manifestDigest, artifactIDs, found, err := a.resolveInternalManifest(repo, name, ref)
@@ -745,7 +765,8 @@ func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Req
 		return true
 	}
 	if !found {
-		return false // not an internal image → fall through to upstream
+		writeRegistryError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown", ref)
+		return true
 	}
 	if a.refuseInternalManifest(w, r, artifactIDs, true) {
 		return true
@@ -762,8 +783,9 @@ func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Req
 	manifestBytes, err := a.pushHandler.blobStore.Get(mctx, manifestDigest)
 	if err != nil {
 		if classifyServeError(err) {
-			log.Debug().Err(err).Str("digest", manifestDigest).Msg("docker: internal manifest absent, falling through")
-			return false
+			log.Warn().Err(err).Str("digest", manifestDigest).Msg("docker: internal manifest bytes absent")
+			writeRegistryError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown", ref)
+			return true
 		}
 		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker: backend error serving internal manifest, failing closed")
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
@@ -797,7 +819,12 @@ func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Req
 func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http.Request, name, ref string) bool {
 	repo, err := GetRepository(a.db, "", name)
 	if err != nil {
-		return false // not a known internal repo (incl. sql.ErrNoRows) → fall through
+		if errors.Is(err, sql.ErrNoRows) {
+			return false // not a known internal repo → fall through
+		}
+		log.Error().Err(err).Str("name", name).Msg("docker HEAD: repo lookup failed, failing closed")
+		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
+		return true
 	}
 
 	manifestDigest, artifactIDs, found, err := a.resolveInternalManifest(repo, name, ref)
@@ -807,7 +834,10 @@ func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http
 		return true
 	}
 	if !found {
-		return false // tag/digest not pushed here → fall through
+		// A known internal repository never falls through to upstream; the
+		// push client then PUTs the new tag.
+		w.WriteHeader(http.StatusNotFound)
+		return true
 	}
 	// Same gates as GET: HEAD and GET must agree (security invariant 1).
 	if a.refuseInternalManifest(w, r, artifactIDs, false) {
@@ -822,8 +852,9 @@ func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http
 	manifestBytes, err := a.pushHandler.blobStore.Get(mctx, manifestDigest)
 	if err != nil {
 		if classifyServeError(err) {
-			log.Debug().Err(err).Str("digest", manifestDigest).Msg("docker HEAD: internal manifest absent, falling through")
-			return false
+			log.Warn().Err(err).Str("digest", manifestDigest).Msg("docker HEAD: internal manifest bytes absent")
+			w.WriteHeader(http.StatusNotFound)
+			return true
 		}
 		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker HEAD: backend error, failing closed")
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)

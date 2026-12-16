@@ -3,8 +3,8 @@ package docker
 import (
 	"crypto/sha256"
 	"database/sql"
-	"errors"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,8 +20,8 @@ import (
 // uploadSession tracks an in-progress blob upload.
 type uploadSession struct {
 	uuid string
-	name string   // image name
-	data []byte   // accumulated data from PATCH chunks
+	name string // image name
+	data []byte // accumulated data from PATCH chunks
 }
 
 // pushHandler manages OCI push operations.
@@ -33,6 +33,21 @@ type pushHandler struct {
 
 func newPushHandler(blobStore *BlobStore, db *config.GateDB) *pushHandler {
 	return &pushHandler{blobStore: blobStore, db: db}
+}
+
+// loadSession returns the upload session uploadUUID if it was opened for
+// repository name. A session is bound to its repository: completing it under
+// another repository's URL would record the blob as uploaded there (#414).
+func (ph *pushHandler) loadSession(uploadUUID, name string) (*uploadSession, bool) {
+	val, ok := ph.sessions.Load(uploadUUID)
+	if !ok {
+		return nil, false
+	}
+	session := val.(*uploadSession)
+	if session.name != name {
+		return nil, false
+	}
+	return session, true
 }
 
 // handleBlobUploadInit handles POST /v2/{name}/blobs/uploads/
@@ -52,12 +67,11 @@ func (ph *pushHandler) handleBlobUploadInit(w http.ResponseWriter, r *http.Reque
 // handleBlobUploadChunk handles PATCH /v2/{name}/blobs/uploads/{uuid}
 // Accumulates chunked upload data into the session.
 func (ph *pushHandler) handleBlobUploadChunk(w http.ResponseWriter, r *http.Request, name, uploadUUID string) {
-	val, ok := ph.sessions.Load(uploadUUID)
+	session, ok := ph.loadSession(uploadUUID, name)
 	if !ok {
 		http.Error(w, "upload session not found", http.StatusNotFound)
 		return
 	}
-	session := val.(*uploadSession)
 
 	const maxBlobSize = 2 << 30 // 2 GB
 	chunk, err := io.ReadAll(io.LimitReader(r.Body, maxBlobSize))
@@ -89,12 +103,17 @@ func (ph *pushHandler) handleBlobUploadComplete(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	val, ok := ph.sessions.LoadAndDelete(uploadUUID)
+	session, ok := ph.loadSession(uploadUUID, name)
 	if !ok {
 		http.Error(w, "upload session not found", http.StatusNotFound)
 		return
 	}
-	session := val.(*uploadSession)
+	// Claim the session atomically: two concurrent completions of the same
+	// upload must not both store it.
+	if _, claimed := ph.sessions.LoadAndDelete(uploadUUID); !claimed {
+		http.Error(w, "upload session not found", http.StatusNotFound)
+		return
+	}
 
 	// Read any remaining body from the PUT request (monolithic or final chunk).
 	const maxBlobSize = 2 << 30 // 2 GB

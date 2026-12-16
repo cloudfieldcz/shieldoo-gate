@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -16,7 +17,8 @@ import (
 // Refs #414 (round 1, important 2).
 
 type migration050Fixture struct {
-	solo, collA, collB int64 // repo ids
+	ns                 string // per-run namespace, so the PG test can re-run on one database
+	solo, collA, collB int64  // repo ids
 	projectID          int64
 	overrideSolo       int64
 	overrideColl       int64
@@ -53,16 +55,18 @@ func seedMigration050(t *testing.T, db *GateDB) migration050Fixture {
 	status := func(id, st, reason string) {
 		exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason) VALUES (?, ?, ?)`, id, st, reason)
 	}
+	ns := fmt.Sprintf("m%d", now.UnixNano())
 	f := migration050Fixture{
-		solo:  repo("m050/solo"),
-		collA: repo("m050_a/app"),
-		collB: repo("m050/a_app"),
+		ns:    ns,
+		solo:  repo(ns + "/solo"),
+		collA: repo(ns + "_a/app"),
+		collB: repo(ns + "/a_app"),
 	}
-	f.projectID = insertID(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled) VALUES ('m050', '', '', ?, 'test', TRUE)`, now)
+	f.projectID = insertID(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled) VALUES (?, '', '', ?, 'test', TRUE)`, ns, now)
 
 	// Solo repo: plain rename of a hard-quarantined manifest + its tag, refs, scan result.
-	solo := m050Legacy("m050/solo", "1.0")
-	art(solo, model.LegacyDockerInternalSafeName("m050/solo"), "1.0")
+	solo := m050Legacy(ns+"/solo", "1.0")
+	art(solo, model.LegacyDockerInternalSafeName(ns+"/solo"), "1.0")
 	status(solo, "QUARANTINED", "manual quarantine via API")
 	exec(`INSERT INTO docker_tags (repo_id, tag, manifest_digest, artifact_id, created_at, updated_at) VALUES (?, '1.0', 'sha256:s', ?, ?, ?)`, f.solo, solo, now, now)
 	exec(`INSERT INTO docker_blob_refs (repo_id, blob_digest, manifest_artifact_id, created_at) VALUES (?, 'sha256:sl', ?, ?)`, f.solo, solo, now)
@@ -70,28 +74,28 @@ func seedMigration050(t *testing.T, db *GateDB) migration050Fixture {
 	exec(`INSERT INTO audit_log (ts, event_type, artifact_id, reason) VALUES (?, 'QUARANTINED', ?, 'old')`, now, solo)
 
 	// Colliding repos, tag 1.0 owned by collA only (unambiguous by tags).
-	owned := m050Legacy("m050_a/app", "1.0")
-	art(owned, model.LegacyDockerInternalSafeName("m050_a/app"), "1.0")
+	owned := m050Legacy(ns+"_a/app", "1.0")
+	art(owned, model.LegacyDockerInternalSafeName(ns+"_a/app"), "1.0")
 	status(owned, "CLEAN", "")
 	exec(`INSERT INTO docker_tags (repo_id, tag, manifest_digest, artifact_id, created_at, updated_at) VALUES (?, '1.0', 'sha256:o', ?, ?, ?)`, f.collA, owned, now, now)
 
 	// Colliding repos, tag 2.0 tagged in both (ambiguous), soft quarantined.
-	shared := m050Legacy("m050_a/app", "2.0")
-	art(shared, model.LegacyDockerInternalSafeName("m050_a/app"), "2.0")
+	shared := m050Legacy(ns+"_a/app", "2.0")
+	art(shared, model.LegacyDockerInternalSafeName(ns+"_a/app"), "2.0")
 	status(shared, "QUARANTINED", model.SoftReason("flagged"))
 	exec(`INSERT INTO docker_tags (repo_id, tag, manifest_digest, artifact_id, created_at, updated_at) VALUES (?, '2.0', 'sha256:a', ?, ?, ?)`, f.collA, shared, now, now)
 	exec(`INSERT INTO docker_tags (repo_id, tag, manifest_digest, artifact_id, created_at, updated_at) VALUES (?, '2.0', 'sha256:b', ?, ?, ?)`, f.collB, shared, now, now)
 	exec(`INSERT INTO docker_blob_refs (repo_id, blob_digest, manifest_artifact_id, created_at) VALUES (?, 'sha256:bl', ?, ?)`, f.collB, shared, now)
 
 	// Colliding repos, untagged quarantined push (no owner known): both blocked.
-	untagged := m050Legacy("m050_a/app", "3.0")
-	art(untagged, model.LegacyDockerInternalSafeName("m050_a/app"), "3.0")
+	untagged := m050Legacy(ns+"_a/app", "3.0")
+	art(untagged, model.LegacyDockerInternalSafeName(ns+"_a/app"), "3.0")
 	status(untagged, "QUARANTINED", model.SoftReason("flagged"))
 
 	f.overrideSolo = insertID(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
-		VALUES ('docker', ?, '', 'package', 'allow', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName("m050/solo"), f.projectID, now)
+		VALUES ('docker', ?, '', 'package', 'allow', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName(ns+"/solo"), f.projectID, now)
 	f.overrideColl = insertID(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
-		VALUES ('docker', ?, '', 'package', 'deny', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName("m050_a/app"), f.projectID, now)
+		VALUES ('docker', ?, '', 'package', 'deny', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName(ns+"_a/app"), f.projectID, now)
 	return f
 }
 
@@ -104,6 +108,7 @@ func statusOf(t *testing.T, db *GateDB, id string) (string, string) {
 
 func runMigration050Test(t *testing.T, db *GateDB) {
 	f := seedMigration050(t, db)
+	ns := f.ns
 	ctx := context.Background()
 	require.NoError(t, migrateDockerInternalArtifactIDs(ctx, db.DB))
 
@@ -114,45 +119,46 @@ func runMigration050Test(t *testing.T, db *GateDB) {
 	}
 
 	// Solo: renamed everywhere, hard quarantine kept, legacy row gone, audit_log history untouched.
-	solo := m050New("m050/solo", "1.0")
+	solo := m050New(ns+"/solo", "1.0")
 	st, reason := statusOf(t, db, solo)
 	assert.Equal(t, "QUARANTINED", st)
 	assert.Equal(t, "manual quarantine via API", reason)
-	assert.Equal(t, 0, count(`SELECT COUNT(*) FROM artifacts WHERE id = ?`, m050Legacy("m050/solo", "1.0")))
+	assert.Equal(t, 0, count(`SELECT COUNT(*) FROM artifacts WHERE id = ?`, m050Legacy(ns+"/solo", "1.0")))
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_tags WHERE artifact_id = ?`, solo))
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_blob_refs WHERE manifest_artifact_id = ?`, solo))
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM scan_results WHERE artifact_id = ?`, solo))
-	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM audit_log WHERE event_type = 'QUARANTINED' AND artifact_id = ?`, m050Legacy("m050/solo", "1.0")), "audit_log is never rewritten")
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM audit_log WHERE event_type = 'QUARANTINED' AND artifact_id = ?`, m050Legacy(ns+"/solo", "1.0")), "audit_log is never rewritten")
 	var name string
 	require.NoError(t, db.Get(&name, db.Rebind(`SELECT name FROM artifacts WHERE id = ?`), solo))
-	assert.Equal(t, model.DockerInternalSafeName("m050/solo"), name)
+	assert.Equal(t, model.DockerInternalSafeName(ns+"/solo"), name)
 
 	// Owned by tags: goes to collA only.
-	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_tags WHERE repo_id = ? AND artifact_id = ?`, f.collA, m050New("m050_a/app", "1.0")))
-	assert.Equal(t, 0, count(`SELECT COUNT(*) FROM artifacts WHERE id = ?`, m050New("m050/a_app", "1.0")))
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_tags WHERE repo_id = ? AND artifact_id = ?`, f.collA, m050New(ns+"_a/app", "1.0")))
+	assert.Equal(t, 0, count(`SELECT COUNT(*) FROM artifacts WHERE id = ?`, m050New(ns+"/a_app", "1.0")))
 
 	// Ambiguous (tagged in both / untagged): both repos keep the quarantine.
-	for _, id := range []string{m050New("m050_a/app", "2.0"), m050New("m050/a_app", "2.0"), m050New("m050_a/app", "3.0"), m050New("m050/a_app", "3.0")} {
+	for _, id := range []string{m050New(ns+"_a/app", "2.0"), m050New(ns+"/a_app", "2.0"), m050New(ns+"_a/app", "3.0"), m050New(ns+"/a_app", "3.0")} {
 		st, reason := statusOf(t, db, id)
 		assert.Equal(t, "QUARANTINED", st, id)
 		assert.Equal(t, model.SoftReason("flagged"), reason, id)
 	}
-	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_tags WHERE repo_id = ? AND artifact_id = ?`, f.collB, m050New("m050/a_app", "2.0")))
-	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_blob_refs WHERE repo_id = ? AND manifest_artifact_id = ?`, f.collB, m050New("m050/a_app", "2.0")))
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_tags WHERE repo_id = ? AND artifact_id = ?`, f.collB, m050New(ns+"/a_app", "2.0")))
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_blob_refs WHERE repo_id = ? AND manifest_artifact_id = ?`, f.collB, m050New(ns+"/a_app", "2.0")))
 
 	// Overrides follow the new names; the colliding one applies to both repos.
 	require.NoError(t, db.Get(&name, db.Rebind(`SELECT name FROM policy_overrides WHERE id = ?`), f.overrideSolo))
-	assert.Equal(t, model.DockerInternalSafeName("m050/solo"), name)
-	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM policy_overrides WHERE name = ? AND kind = 'deny' AND revoked = FALSE`, model.DockerInternalSafeName("m050_a/app")))
-	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM policy_overrides WHERE name = ? AND kind = 'deny' AND revoked = FALSE`, model.DockerInternalSafeName("m050/a_app")))
+	assert.Equal(t, model.DockerInternalSafeName(ns+"/solo"), name)
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM policy_overrides WHERE name = ? AND kind = 'deny' AND revoked = FALSE`, model.DockerInternalSafeName(ns+"_a/app")))
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM policy_overrides WHERE name = ? AND kind = 'deny' AND revoked = FALSE`, model.DockerInternalSafeName(ns+"/a_app")))
 
 	// One audit row per rewritten artifact id and override.
-	audits := count(`SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND user_email = 'migration:050'`, string(model.EventArtifactIDMigrated))
+	auditQ := `SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND user_email = 'migration:050' AND reason LIKE ?`
+	audits := count(auditQ, string(model.EventArtifactIDMigrated), "%"+ns+"%")
 	assert.Equal(t, 1+1+2+2+1+2, audits)
 
 	// Idempotent.
 	require.NoError(t, migrateDockerInternalArtifactIDs(ctx, db.DB))
-	assert.Equal(t, audits, count(`SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND user_email = 'migration:050'`, string(model.EventArtifactIDMigrated)))
+	assert.Equal(t, audits, count(auditQ, string(model.EventArtifactIDMigrated), "%"+ns+"%"))
 }
 
 func TestMigrateDockerInternalArtifactIDs_SQLite_RewritesAndKeepsQuarantines(t *testing.T) {

@@ -170,3 +170,59 @@ func TestDockerPushSafeNameCollision_CleanPushDoesNotLiftOtherRepoQuarantine(t *
 	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/team_a/app/blobs/"+l1, f.projectB, nil).Code)
 	assert.Equal(t, http.StatusOK, f.serve(t, http.MethodGet, "/v2/team/a_app/manifests/1.0", f.projectB, nil).Code)
 }
+
+// Round 1 minors.
+
+func TestDockerPushUploadSession_OtherRepoURL_Rejected(t *testing.T) {
+	f := setupPushedImage(t)
+	content := []byte("session bound layer")
+	sum := sha256.Sum256(content)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	w := f.serve(t, http.MethodPost, "/v2/evil/x/blobs/uploads/", nil, nil)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	uuid := w.Header().Get("Docker-Upload-UUID")
+
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodPatch, "/v2/myteam/myapp/blobs/uploads/"+uuid, nil, content).Code)
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodPut, "/v2/myteam/myapp/blobs/uploads/"+uuid+"?digest="+digest, nil, content).Code)
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodHead, "/v2/myteam/myapp/blobs/"+digest, nil, nil).Code)
+	// The session still works for its own repository.
+	assert.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/evil/x/blobs/uploads/"+uuid+"?digest="+digest, nil, content).Code)
+}
+
+func TestDockerPushManifestPutByDigest_DigestMismatch_Returns400(t *testing.T) {
+	f := setupPushedImage(t)
+	body := imageManifest(f.layer)
+	w := f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/sha256:0000000000000000000000000000000000000000000000000000000000000000", nil, body)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "DIGEST_INVALID")
+
+	sum := sha256.Sum256(body)
+	assert.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/sha256:"+hex.EncodeToString(sum[:]), nil, body).Code)
+}
+
+func TestDockerPushManifest_KnownRepoUnknownRef_Returns404NoUpstream(t *testing.T) {
+	f := setupPushedImage(t)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, ref := range []string{"nope", "sha256:1111111111111111111111111111111111111111111111111111111111111111"} {
+			w := f.serve(t, method, "/v2/myteam/myapp/manifests/"+ref, nil, nil)
+			assert.Equal(t, http.StatusNotFound, w.Code, "%s %s", method, ref)
+			if method == http.MethodGet {
+				assert.Contains(t, w.Body.String(), "MANIFEST_UNKNOWN", ref)
+			}
+		}
+	}
+	var n int
+	require.NoError(t, f.db.QueryRow(`SELECT COUNT(*) FROM docker_repositories WHERE registry <> ''`).Scan(&n))
+	assert.Zero(t, n, "no pull-through repository row: the request never went upstream")
+}
+
+func TestDockerPushManifest_TooManyReferences_Returns400(t *testing.T) {
+	f := setupPushedImage(t)
+	layers := make([]string, docker.MaxManifestBlobRefs+1)
+	for i := range layers {
+		layers[i] = fmt.Sprintf("sha256:%064x", i)
+	}
+	w := f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/big", nil, imageManifest(layers...))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "MANIFEST_INVALID")
+}

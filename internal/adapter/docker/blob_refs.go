@@ -3,7 +3,9 @@ package docker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
@@ -61,21 +63,55 @@ func RecordBlobUpload(ctx context.Context, db *config.GateDB, repoID int64, blob
 	return nil
 }
 
+// MaxManifestBlobRefs caps the blob references a pushed manifest may carry
+// (config + layers + child manifests); real images stay far below it.
+const MaxManifestBlobRefs = 1000
+
+// ErrTooManyBlobRefs is returned by MissingRepoBlobs for more than
+// MaxManifestBlobRefs digests.
+var ErrTooManyBlobRefs = errors.New("docker push: manifest references too many blobs")
+
+// missingRepoBlobsBatch bounds the IN (...) list of one lookup query.
+const missingRepoBlobsBatch = 100
+
 // MissingRepoBlobs returns the digests that were not uploaded to repo repoID,
-// in input order. A manifest PUT that references any of them is rejected with
-// MANIFEST_BLOB_UNKNOWN, so a digest known from another repository cannot be
-// mounted by reference (#414).
+// in input order and without duplicates. A manifest PUT that references any of
+// them is rejected with MANIFEST_BLOB_UNKNOWN, so a digest known from another
+// repository cannot be mounted by reference (#414). At most
+// MaxManifestBlobRefs digests (ErrTooManyBlobRefs otherwise), looked up in
+// batches of missingRepoBlobsBatch.
 func MissingRepoBlobs(ctx context.Context, db *config.GateDB, repoID int64, digests []string) ([]string, error) {
-	var missing []string
+	if len(digests) > MaxManifestBlobRefs {
+		return nil, fmt.Errorf("%w: %d > %d", ErrTooManyBlobRefs, len(digests), MaxManifestBlobRefs)
+	}
+	seen := make(map[string]bool, len(digests))
+	unique := make([]string, 0, len(digests))
 	for _, d := range digests {
-		var n int
-		if err := db.GetContext(ctx, &n,
-			db.Rebind(`SELECT COUNT(*) FROM docker_blob_uploads WHERE repo_id = ? AND blob_digest = ?`),
-			repoID, d,
-		); err != nil {
-			return nil, fmt.Errorf("docker blob uploads: checking %s: %w", d, err)
+		if !seen[d] {
+			seen[d] = true
+			unique = append(unique, d)
 		}
-		if n == 0 {
+	}
+	present := make(map[string]bool, len(unique))
+	for start := 0; start < len(unique); start += missingRepoBlobsBatch {
+		batch := unique[start:min(start+missingRepoBlobsBatch, len(unique))]
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, repoID)
+		for _, d := range batch {
+			args = append(args, d)
+		}
+		var found []string
+		q := `SELECT blob_digest FROM docker_blob_uploads WHERE repo_id = ? AND blob_digest IN (?` + strings.Repeat(", ?", len(batch)-1) + `)`
+		if err := db.SelectContext(ctx, &found, db.Rebind(q), args...); err != nil {
+			return nil, fmt.Errorf("docker blob uploads: checking %d digests: %w", len(batch), err)
+		}
+		for _, d := range found {
+			present[d] = true
+		}
+	}
+	var missing []string
+	for _, d := range unique {
+		if !present[d] {
 			missing = append(missing, d)
 		}
 	}

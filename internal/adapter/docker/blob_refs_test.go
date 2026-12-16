@@ -2,6 +2,7 @@ package docker_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -131,4 +132,28 @@ func TestBlobUploadsAndRefs_Postgres_ScopedAndReplaced(t *testing.T) {
 	var got []string
 	require.NoError(t, db.Select(&got, db.Rebind(`SELECT blob_digest FROM docker_blob_refs WHERE repo_id = ?`), repo.ID))
 	require.Equal(t, []string{"sha256:l1"}, got)
+}
+
+func TestMissingRepoBlobs_ManyDigests_BatchedAndOrdered(t *testing.T) {
+	db := newBlobRefsTestDB(t)
+	ctx := context.Background()
+	repo, err := docker.EnsureRepository(db, "", "team/many", true)
+	require.NoError(t, err)
+	var all, want []string
+	for i := 0; i < 250; i++ {
+		d := fmt.Sprintf("sha256:%064x", i)
+		all = append(all, d)
+		if i%3 == 0 {
+			require.NoError(t, docker.RecordBlobUpload(ctx, db, repo.ID, d))
+		} else {
+			want = append(want, d)
+		}
+	}
+	all = append(all, all[1]) // duplicates are reported once
+	missing, err := docker.MissingRepoBlobs(ctx, db, repo.ID, all)
+	require.NoError(t, err)
+	require.Equal(t, want, missing)
+
+	_, err = docker.MissingRepoBlobs(ctx, db, repo.ID, make([]string, docker.MaxManifestBlobRefs+1))
+	require.ErrorIs(t, err, docker.ErrTooManyBlobRefs)
 }
