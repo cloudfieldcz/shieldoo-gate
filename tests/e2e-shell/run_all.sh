@@ -209,6 +209,7 @@ e2e_run test_license_per_project
 
 # License scenario L: global block + ALLOW in A, B-only project license policy.
 e2e_run test_project_isolation_license
+e2e_run test_project_isolation_components
 
 # Vulnerability-scan endpoints (push-from-CI SBOM upload, ignores, rescan, cursor pagination).
 # Each function self-skips when the feature is disabled (503 from /summary).

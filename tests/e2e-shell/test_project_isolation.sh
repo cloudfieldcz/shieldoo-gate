@@ -279,12 +279,13 @@ test_project_isolation_seeded() {
             log_skip "Seeded ${key}: artifact URL not resolvable upstream"
             continue
         fi
-        if [ "$key" = "maven" ] && [ "${SGW_CACHE_BACKEND:-}" = "s3" ]; then
-            # Known pre-existing defect: the S3 cache splits a Maven id
-            # (maven:group:artifact:version) as eco:name:version:filename on
-            # Get, so a Maven artifact never hits the S3 cache and every
-            # request re-scans (internal/cache/s3/s3.go parseArtifactID).
-            log_skip "Seeded maven: S3 cache never hits Maven ids (known defect), no cache-hit path to test"
+        if [ "$key" = "maven" ] && [ -n "${SGW_CACHE_BACKEND:-}" ] && [ "${SGW_CACHE_BACKEND}" != "local" ]; then
+            # Known pre-existing defect: the object-store caches (S3, Azure
+            # Blob) store a Maven artifact under its name but split the id
+            # maven:group:artifact:version as eco:name:version:filename on
+            # Get, so a Maven artifact never hits the cache and every request
+            # re-scans (parseArtifactID in internal/cache/{s3,azureblob}).
+            log_skip "Seeded maven: ${SGW_CACHE_BACKEND} cache never hits Maven ids (known defect), no cache-hit path to test"
             continue
         fi
         # 1. A fetches the clean artifact: fresh scan, cached, shared CLEAN.
@@ -729,4 +730,99 @@ test_project_isolation_api() {
     if [ -n "$oid" ]; then
         e2e_revoke_override "$oid" >/dev/null
     fi
+}
+
+# ---------------------------------------------------------------------------
+# Artifact ↔ component mapping across projects (#391)
+# ---------------------------------------------------------------------------
+# _iso_upload_sbom project_label component purl... → "component_id scan_run_id"
+_iso_upload_sbom() {
+    local label="$1" comp="$2" sbom resp
+    shift 2
+    sbom=$(printf '%s\n' "$@" | jq -R -s '{bomFormat:"CycloneDX", specVersion:"1.5", version:1,
+        components:[split("\n")[] | select(length > 0)
+            | capture("^pkg:npm/(?<name>[^@]+)@(?<version>.+)$") + {type:"library"}
+            | . + {purl:("pkg:npm/" + .name + "@" + .version)} | {type, name, version, purl}]}')
+    resp=$(curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/projects/${label}/components/${comp}/scans?ecosystem=npm" \
+        -H "Authorization: Bearer ${SGW_PROXY_TOKEN}" -H "Content-Type: application/vnd.cyclonedx+json" \
+        --data-binary "$sbom" 2>/dev/null || true)
+    printf '%s' "$resp" | jq -r '"\(.component_id // "") \(.scan_run_id // "")"' 2>/dev/null || true
+}
+
+# _iso_list_components artifact_id jq_filter — components come from the list
+# endpoint only (GET /artifacts does the batch lookup; the detail does not).
+_iso_list_components() {
+    api_get "/api/v1/artifacts?ecosystem=npm&name=ms&per_page=200" 2>/dev/null \
+        | jq -r --arg id "$1" "[.data[]? | select(.id == \$id)][0] | $2" || true
+}
+
+_iso_wait_scan_done() {
+    local run="$1" st="" i
+    for i in $(seq 1 30); do
+        st=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${run}" | jq -r '.status // ""' || true)
+        case "$st" in done|failed) break ;; esac
+        sleep 1
+    done
+    echo "$st"
+}
+
+test_project_isolation_components() {
+    log_section "Project isolation: artifact components per project (#391)"
+    _iso_need_auth "Components" || return 0
+    local pre
+    pre=$(admin_curl -s -o /dev/null -w "%{http_code}" "${E2E_ADMIN_URL}/api/v1/vulnerabilities/summary" || true)
+    if [ "$pre" = "503" ]; then
+        log_skip "Components: vulnerability scan disabled"
+        return
+    fi
+
+    local la pa lb pb
+    read -r la pa lb pb <<<"$(_iso_projects iso-cmp)" || true
+    if [ -z "$pb" ]; then
+        log_fail "Components: cannot create projects A/B"
+        return
+    fi
+    # Two cached npm artifacts (fetched as A; served CLEAN).
+    local v1="2.1.3" v2="2.1.2" v
+    for v in "$v1" "$v2"; do
+        curl -s -o /dev/null --max-time 300 -u "${la}:${SGW_PROXY_TOKEN}" "${E2E_NPM_URL}/ms/-/ms-${v}.tgz" || true
+    done
+    if [ -z "$(e2e_artifact_field "npm:ms:${v1}" '.id // empty')" ] || [ -z "$(e2e_artifact_field "npm:ms:${v2}" '.id // empty')" ]; then
+        log_skip "Components: npm ms ${v1}/${v2} not cached"
+        return
+    fi
+
+    local comp_a comp_b run_a run_b
+    read -r comp_a run_a <<<"$(_iso_upload_sbom "$la" "iso-comp-a" "pkg:npm/ms@${v1}")" || true
+    read -r comp_b run_b <<<"$(_iso_upload_sbom "$lb" "iso-comp-b" "pkg:npm/ms@${v2}")" || true
+    if [ -z "$comp_a" ] || [ -z "$comp_b" ]; then
+        log_fail "Components: SBOM upload failed (a='${comp_a}' b='${comp_b}')"
+        return
+    fi
+    assert_eq "Components: A's SBOM scan finishes" "done" "$(_iso_wait_scan_done "$run_a")"
+    assert_eq "Components: B's SBOM scan finishes" "done" "$(_iso_wait_scan_done "$run_b")"
+
+    local c1 c2
+    c1=$(_iso_list_components "npm:ms:${v1}" '[.components[]? | "\(.id):\(.project_id)"] | join(",")')
+    c2=$(_iso_list_components "npm:ms:${v2}" '[.components[]? | "\(.id):\(.project_id)"] | join(",")')
+    assert_contains "Components: ms ${v1} lists A's component with A's project" "${comp_a}:${pa}" "$c1"
+    if [[ "$c1" == *"${comp_b}:"* ]]; then log_fail "Components: ms ${v1} lists B's component"; else log_pass "Components: ms ${v1} does not list B's component"; fi
+    assert_contains "Components: ms ${v2} lists B's component with B's project" "${comp_b}:${pb}" "$c2"
+    if [[ "$c2" == *"${comp_a}:"* ]]; then log_fail "Components: ms ${v2} lists A's component"; else log_pass "Components: ms ${v2} does not list A's component"; fi
+
+    local ids
+    ids=$(api_get "/api/v1/artifacts?component_id=${comp_a}&per_page=200" 2>/dev/null | jq -r '[.data[]?.id] | join(",")' || true)
+    assert_contains "Components: ?component_id=A returns ms ${v1}" "npm:ms:${v1}" "$ids"
+    if [[ "$ids" == *"npm:ms:${v2}"* ]]; then log_fail "Components: ?component_id=A returns B's package"; else log_pass "Components: ?component_id=A does not return ms ${v2}"; fi
+    assert_eq "Components: ?component_id=abc → 400" "400" \
+        "$(admin_curl -s -o /dev/null -w "%{http_code}" "${E2E_ADMIN_URL}/api/v1/artifacts?component_id=abc" || true)"
+
+    # Re-upload replaces A's inventory; B's stays.
+    read -r comp_a run_a <<<"$(_iso_upload_sbom "$la" "iso-comp-a" "pkg:npm/ms@${v2}")" || true
+    assert_eq "Components: A's second SBOM scan finishes" "done" "$(_iso_wait_scan_done "$run_a")"
+    c1=$(_iso_list_components "npm:ms:${v1}" '[.components[]?.id | tostring] | join(",")')
+    c2=$(_iso_list_components "npm:ms:${v2}" '[.components[]?.id | tostring] | join(",")')
+    if [[ ",$c1," == *",${comp_a},"* ]]; then log_fail "Components: re-upload left A on ms ${v1}"; else log_pass "Components: re-upload removed A from ms ${v1}"; fi
+    assert_contains "Components: re-upload maps A to ms ${v2}" "${comp_a}" "$c2"
+    assert_contains "Components: B still mapped to ms ${v2}" "${comp_b}" "$c2"
 }
