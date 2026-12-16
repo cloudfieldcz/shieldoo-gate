@@ -743,9 +743,21 @@ _iso_upload_sbom() {
         components:[split("\n")[] | select(length > 0)
             | capture("^pkg:npm/(?<name>[^@]+)@(?<version>.+)$") + {type:"library"}
             | . + {purl:("pkg:npm/" + .name + "@" + .version)} | {type, name, version, purl}]}')
-    resp=$(curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/projects/${label}/components/${comp}/scans?ecosystem=npm" \
-        -H "Authorization: Bearer ${SGW_PROXY_TOKEN}" -H "Content-Type: application/vnd.cyclonedx+json" \
-        --data-binary "$sbom" 2>/dev/null || true)
+    # The scan-upload limiter allows a burst of 10 uploads per token and then
+    # one per minute; the vuln_scan_* suites share the global token, so wait
+    # out a 429 instead of failing.
+    local out code i
+    out=$(mktemp)
+    for i in 1 2 3; do
+        code=$(curl -s -o "$out" -w "%{http_code}" -X POST \
+            "${E2E_ADMIN_URL}/api/v1/projects/${label}/components/${comp}/scans?ecosystem=npm" \
+            -H "Authorization: Bearer ${SGW_PROXY_TOKEN}" -H "Content-Type: application/vnd.cyclonedx+json" \
+            --data-binary "$sbom" || true)
+        [ "$code" != "429" ] && break
+        sleep 65
+    done
+    resp=$(cat "$out")
+    rm -f "$out"
     printf '%s' "$resp" | jq -r '"\(.component_id // "") \(.scan_run_id // "")"' 2>/dev/null || true
 }
 

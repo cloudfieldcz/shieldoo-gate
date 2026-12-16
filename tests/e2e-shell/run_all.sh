@@ -213,7 +213,6 @@ e2e_run test_license_per_project
 
 # License scenario L: global block + ALLOW in A, B-only project license policy.
 e2e_run test_project_isolation_license
-e2e_run test_project_isolation_components
 
 # Vulnerability-scan endpoints (push-from-CI SBOM upload, ignores, rescan, cursor pagination).
 # Each function self-skips when the feature is disabled (503 from /summary).
@@ -227,6 +226,10 @@ e2e_run test_vuln_scan_super_token_audit
 e2e_run test_vuln_scan_ai_ssrf
 e2e_run test_vuln_scan_shdg
 e2e_run test_vuln_scan_shdg_image
+
+# Component mapping across projects. After the vuln_scan_* suites: its SBOM
+# uploads share the global token's scan-upload burst (10, then 1/minute).
+e2e_run test_project_isolation_components
 
 # Migrations 041/044 re-run on the live PostgreSQL DB. MUST stay last: 041
 # copies every active ALLOW row (also other suites' rows) into every project.
