@@ -378,8 +378,10 @@ const (
 // socket itself carries that deadline as a read/write deadline until the lock
 // is acquired (lib/pq only sends a CancelRequest on context expiry and keeps
 // waiting for the server's answer, which never arrives on a dead socket).
-// Once the lock is held the socket deadline is cleared, so long migrations
-// keep the lock connection alive.
+// The socket is a boundedConn, so lib/pq's own connect_timeout deadline (reset
+// to none after the startup handshake) cannot lift that bound. Once the lock
+// is held the bound is cleared, so long migrations keep the lock connection
+// alive.
 func withPostgresMigrationLock(dsn string, timeout time.Duration, fn func() error) error {
 	// pq.NewConnector + sql.OpenDB, not sql.Open: only a driver.Connector
 	// passes the context to the dial, so the connect timeout below applies.
@@ -439,13 +441,16 @@ func withPostgresMigrationLock(dsn string, timeout time.Duration, fn func() erro
 	return fn()
 }
 
-// migrationLockDialer is the pq.Dialer of the migration lock connection. It
-// sets deadline as the read/write deadline of every connection it dials, so a
-// half-open socket cannot block the lock wait past it, until clearDeadline.
+// migrationLockDialer is the pq.Dialer of the migration lock connection. Every
+// connection it dials is wrapped in a boundedConn whose deadline can never be
+// later than deadline (nor cleared) until clearDeadline, so a half-open
+// socket cannot block the lock wait past it. The wrapper matters: lib/pq sets
+// its own deadline for connect_timeout and resets it to zero after the
+// startup handshake, which would otherwise drop a plain SetDeadline.
 type migrationLockDialer struct {
 	deadline time.Time
 	mu       sync.Mutex
-	conns    []net.Conn
+	conns    []*boundedConn
 	cleared  bool
 }
 
@@ -467,26 +472,57 @@ func (d *migrationLockDialer) DialContext(ctx context.Context, network, address 
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.cleared {
+	bc := &boundedConn{Conn: c, deadline: d.deadline, bounded: !d.cleared}
+	if bc.bounded {
 		if err := c.SetDeadline(d.deadline); err != nil {
 			c.Close()
 			return nil, err
 		}
-		d.conns = append(d.conns, c)
+		d.conns = append(d.conns, bc)
 	}
-	return c, nil
+	return bc, nil
 }
 
-// clearDeadline removes the deadline from every dialled connection.
+// clearDeadline lifts the bound and removes the deadline from every dialled
+// connection.
 func (d *migrationLockDialer) clearDeadline() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.cleared = true
 	for _, c := range d.conns {
-		_ = c.SetDeadline(time.Time{})
+		c.unbound()
 	}
 	d.conns = nil
 }
+
+// boundedConn clamps every deadline set on it to min(t, deadline) — a zero
+// t (no deadline) becomes deadline — while bounded is true.
+type boundedConn struct {
+	net.Conn
+	mu       sync.Mutex
+	deadline time.Time
+	bounded  bool
+}
+
+func (c *boundedConn) clamp(t time.Time) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bounded && (t.IsZero() || t.After(c.deadline)) {
+		return c.deadline
+	}
+	return t
+}
+
+func (c *boundedConn) unbound() {
+	c.mu.Lock()
+	c.bounded = false
+	c.mu.Unlock()
+	_ = c.Conn.SetDeadline(time.Time{})
+}
+
+func (c *boundedConn) SetDeadline(t time.Time) error      { return c.Conn.SetDeadline(c.clamp(t)) }
+func (c *boundedConn) SetReadDeadline(t time.Time) error  { return c.Conn.SetReadDeadline(c.clamp(t)) }
+func (c *boundedConn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWriteDeadline(c.clamp(t)) }
 
 // migrationLockHolder returns the backend pid holding the migration lock, or
 // "unknown". A bigint advisory key shows in pg_locks as classid (high 32 bits)

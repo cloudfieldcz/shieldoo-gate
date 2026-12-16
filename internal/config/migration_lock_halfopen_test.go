@@ -65,6 +65,17 @@ func (p *blackholeProxy) pipe(dst io.Writer, src io.Reader) {
 // FA5 review: the polling queries used context.Background(), so a half-open
 // lock connection could block a replica's startup past the overall timeout.
 func TestWithPostgresMigrationLock_HalfOpenConnection_ReturnsByDeadline(t *testing.T) {
+	runHalfOpenLockTest(t, nil)
+}
+
+// lib/pq sets its own socket deadline for connect_timeout and clears it to
+// zero after the startup handshake; that must not drop the lock-wait bound
+// (security review of #406, Refs #408).
+func TestWithPostgresMigrationLock_HalfOpenWithConnectTimeout_ReturnsByDeadline(t *testing.T) {
+	runHalfOpenLockTest(t, map[string]string{"connect_timeout": "5"})
+}
+
+func runHalfOpenLockTest(t *testing.T, params map[string]string) {
 	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("SGW_TEST_POSTGRES_DSN not set")
@@ -90,6 +101,11 @@ func TestWithPostgresMigrationLock_HalfOpenConnection_ReturnsByDeadline(t *testi
 	require.NoError(t, err)
 	proxy := newBlackholeProxy(t, u.Host)
 	u.Host = proxy.ln.Addr().String()
+	q := u.Query()
+	for k, v := range params {
+		q.Set(k, v)
+	}
+	u.RawQuery = q.Encode()
 
 	// The first poll goes through; then the connection turns half-open.
 	time.AfterFunc(700*time.Millisecond, func() { proxy.blackhole.Store(true) })
@@ -108,4 +124,33 @@ func TestWithPostgresMigrationLock_HalfOpenConnection_ReturnsByDeadline(t *testi
 	case <-time.After(timeout + 20*time.Second):
 		t.Fatal("withPostgresMigrationLock hung on a half-open connection past its deadline")
 	}
+}
+
+func TestBoundedConn_Clamp_ZeroAndLaterBecomeDeadline(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	deadline := time.Now().Add(time.Hour)
+	c := &boundedConn{Conn: a, deadline: deadline, bounded: true}
+	defer c.Close()
+
+	assert.Equal(t, deadline, c.clamp(time.Time{}), "clearing the deadline keeps the bound")
+	assert.Equal(t, deadline, c.clamp(deadline.Add(time.Minute)), "a later deadline is clamped")
+	earlier := deadline.Add(-time.Minute)
+	assert.Equal(t, earlier, c.clamp(earlier), "an earlier deadline is kept")
+	require.NoError(t, c.SetDeadline(time.Time{}))
+
+	c.unbound()
+	assert.True(t, c.clamp(time.Time{}).IsZero(), "after unbound a zero deadline is allowed")
+}
+
+func TestBoundedConn_PastDeadline_ReadFailsDespiteZeroReset(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	c := &boundedConn{Conn: a, deadline: time.Now().Add(100 * time.Millisecond), bounded: true}
+	defer c.Close()
+	require.NoError(t, c.SetDeadline(time.Time{})) // what lib/pq does after startup
+	start := time.Now()
+	_, err := c.Read(make([]byte, 1))
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
 }
