@@ -18,6 +18,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
@@ -575,13 +576,14 @@ func (s *Server) handleRescanArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO artifact_status (artifact_id, status, rescan_due_at)
-		 VALUES (?, 'PENDING_SCAN', ?)
-		 ON CONFLICT(artifact_id) DO UPDATE SET status='PENDING_SCAN', rescan_due_at=excluded.rescan_due_at`,
-		id, now)
+	queued, err := queueManualRescan(r.Context(), tx, id, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to queue rescan")
+		return
+	}
+	if !queued {
+		// A hard quarantine landed between the check above and the upsert.
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "hard_quarantine"})
 		return
 	}
 
@@ -616,6 +618,28 @@ func (s *Server) handleRescanArtifact(w http.ResponseWriter, r *http.Request) {
 		"artifact_id": id,
 		"message":     "rescan queued",
 	})
+}
+
+// queueManualRescan sets the artifact to PENDING_SCAN. The upsert skips a
+// hard quarantine (ADR-023), so a hard quarantine written after the handler's
+// check survives; queued is false in that case.
+func queueManualRescan(ctx context.Context, tx *config.GateTx, id string, now time.Time) (queued bool, err error) {
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO artifact_status (artifact_id, status, rescan_due_at)
+		 VALUES (?, 'PENDING_SCAN', ?)
+		 ON CONFLICT(artifact_id) DO UPDATE SET status='PENDING_SCAN', rescan_due_at=excluded.rescan_due_at
+		 WHERE NOT (artifact_status.status = 'QUARANTINED'
+		            AND (artifact_status.quarantine_reason IS NULL
+		                 OR NOT (`+model.SQLIsSoftQuarantine("artifact_status.quarantine_reason")+`)))`,
+		id, now)
+	if err != nil {
+		return false, fmt.Errorf("queueing rescan for %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("queueing rescan for %s: %w", id, err)
+	}
+	return n > 0, nil
 }
 
 // handleQuarantineArtifact handles POST /api/v1/artifacts/{id}/quarantine.

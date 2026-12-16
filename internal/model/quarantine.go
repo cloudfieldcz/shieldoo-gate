@@ -1,6 +1,9 @@
 package model
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // Quarantine classes (ADR-023). A soft quarantine carries SoftQuarantinePrefix
 // in its reason; a project ALLOW override may accept it for its own project.
@@ -28,6 +31,14 @@ const (
 
 // SQLSoftQuarantineLike is a LIKE pattern that matches soft quarantine reasons.
 const SQLSoftQuarantineLike = SoftQuarantinePrefix + "%"
+
+// SQLIsSoftQuarantine returns an SQL predicate that is true when column
+// starts with SoftQuarantinePrefix. Unlike LIKE, which ignores ASCII case in
+// SQLite, the comparison is exact in both SQLite and PostgreSQL, so it
+// agrees with IsHardQuarantine. column must be a trusted identifier.
+func SQLIsSoftQuarantine(column string) string {
+	return fmt.Sprintf("SUBSTR(%s, 1, %d) = '%s'", column, len(SoftQuarantinePrefix), SoftQuarantinePrefix)
+}
 
 // IsHardQuarantine reports whether a quarantine reason marks a hard
 // quarantine. Only a reason with SoftQuarantinePrefix is soft.

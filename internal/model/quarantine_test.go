@@ -44,3 +44,7 @@ func TestSoftReason_AlreadyMarked_IsIdempotent(t *testing.T) {
 	l := SoftLicenseReason("y")
 	assert.Equal(t, l, SoftLicenseReason(l))
 }
+
+func TestSQLIsSoftQuarantine_Column_ComparesExactPrefix(t *testing.T) {
+	assert.Equal(t, "SUBSTR(s.quarantine_reason, 1, 17) = 'soft quarantine: '", SQLIsSoftQuarantine("s.quarantine_reason"))
+}
