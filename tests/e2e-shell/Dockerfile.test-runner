@@ -147,6 +147,11 @@ RUN chmod +x /usr/local/bin/shdg
 # ---------------------------------------------------------------------------
 WORKDIR /tests
 COPY tests/e2e-shell/ /tests/
+# Migration SQL that test_override_migration.sh re-runs against the pass-2/3
+# PostgreSQL database (migrations 041 and 044 are idempotent).
+COPY internal/config/migrations/postgres/041_replicate_overrides_to_projects.sql \
+     internal/config/migrations/postgres/044_mark_soft_quarantines.sql \
+     /tests/migrations/
 RUN chmod +x /tests/*.sh
 
 ENTRYPOINT ["/bin/bash"]
