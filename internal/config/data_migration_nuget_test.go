@@ -266,3 +266,23 @@ func TestDataMigrations_NuGetCanonicalRunsAfterUniqueIndex(t *testing.T) {
 	require.Contains(t, pos, "049_nuget_canonical_artifact_ids")
 	assert.Greater(t, pos["049_nuget_canonical_artifact_ids"], pos["045_override_unique_index_canonical_name"])
 }
+
+// Security review of #406: QuarantineBlocks treats a PENDING_SCAN row with a
+// hard (non-soft, non scanner-outage) reason as non-overridable, so the merge
+// must not let a soft quarantine outrank it.
+func TestStatusRestrictiveness_PendingScanHardReason_RanksAsHard(t *testing.T) {
+	row := func(status, reason string) nugetStatusRow {
+		r := nugetStatusRow{Status: status}
+		r.Reason.String, r.Reason.Valid = reason, reason != ""
+		return r
+	}
+	hard := statusRestrictiveness(row("QUARANTINED", "manual quarantine: x"))
+	assert.Equal(t, hard, statusRestrictiveness(row("PENDING_SCAN", "manual quarantine: x")))
+	assert.Equal(t, hard, statusRestrictiveness(row("PENDING_SCAN", "threat feed: x")))
+	assert.Greater(t, statusRestrictiveness(row("PENDING_SCAN", "manual quarantine: x")),
+		statusRestrictiveness(row("QUARANTINED", "soft quarantine: x")))
+	assert.Less(t, statusRestrictiveness(row("PENDING_SCAN", "scan pending: required scanner unavailable")),
+		statusRestrictiveness(row("QUARANTINED", "soft quarantine: x")))
+	assert.Less(t, statusRestrictiveness(row("PENDING_SCAN", "soft quarantine: x")),
+		statusRestrictiveness(row("QUARANTINED", "soft quarantine: x")))
+}

@@ -121,8 +121,9 @@ func canonicalizeNuGetArtifacts(ctx context.Context, tx *sqlx.Tx) (int, error) {
 
 // statusRestrictiveness ranks an artifact_status row; the highest rank wins
 // when legacy rows merge. A hard quarantine is never downgraded: it outranks
-// everything, then a soft quarantine, then a blocking PENDING_SCAN (scanner
-// outage / rescan of a quarantine), SUSPICIOUS, a non-blocking PENDING_SCAN
+// everything (also a PENDING_SCAN rescan that still carries a hard reason),
+// then a soft quarantine, then a blocking PENDING_SCAN (scanner outage /
+// rescan of a soft quarantine), SUSPICIOUS, a non-blocking PENDING_SCAN
 // and CLEAN. An unknown status ranks above CLEAN.
 func statusRestrictiveness(s nugetStatusRow) int {
 	reason := s.Reason.String
@@ -133,6 +134,11 @@ func statusRestrictiveness(s nugetStatusRow) int {
 		}
 		return 5
 	case model.StatusPendingScan:
+		// A rescan of a hard quarantine keeps its hard reason; QuarantineBlocks
+		// refuses it for every project, exactly like a hard quarantine.
+		if reason != "" && reason != model.ScanUnavailableReason && model.IsHardQuarantine(reason) {
+			return 6
+		}
 		if reason != "" {
 			return 4
 		}
