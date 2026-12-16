@@ -62,7 +62,7 @@ In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
 - `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
-- `048_npm_scoped_artifact_ids` — rewrites scoped npm artifact IDs from the colliding legacy segment (`npm:foo_bar:1.0.0` for `@foo/bar`) to the collision-free encoding (`npm:_3_foo_bar:1.0.0`). Quarantined legacy IDs stay blocked. `audit_log` is not rewritten. See [npm scoped artifact IDs (migration 048)](#npm-scoped-artifact-ids-migration-048).
+- `048_npm_scoped_artifact_ids` — rewrites scoped npm artifact IDs from the colliding legacy segment (`npm:foo_bar:1.0.0` for `@foo/bar`) to the collision-free encoding (`npm:_3_foo_bar:1.0.0`). Quarantined legacy IDs stay blocked (stub renamed to the legacy segment). Legacy overrides named after the segment are renamed to the scoped name or revoked if ambiguous, with audit rows. `audit_log` is not rewritten. See [npm scoped artifact IDs (migration 048)](#npm-scoped-artifact-ids-migration-048).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
 SQLite PRAGMAs applied to **every pooled connection**:
@@ -335,6 +335,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `SCANNED` | Scan completed for an artifact |
 | `OVERRIDE_CREATED` | Policy override created via API |
 | `OVERRIDE_REVOKED` | Policy override revoked via API |
+| `OVERRIDE_RENAMED` | Policy override name rewritten in place by a data migration (`048_npm_scoped_artifact_ids`; `user_email` `migration:048`) |
 | `TAG_MUTATED` | Upstream tag/version digest changed (tag mutability detection) |
 | `RESCAN_QUEUED` | Manual rescan triggered via API |
 | `ALLOWED_WITH_WARNING` | Artifact served but a non-blocking warning was attached (e.g. license warn) |
@@ -1013,8 +1014,30 @@ Before issue #412 the npm ID dropped `@` and mapped `/` to `_`, so `@foo/bar` an
 1. Copies the `artifacts` row under the new ID (every column, so later columns are kept).
 2. Repoints `scan_results`, `artifact_status`, `version_diff_results` (`artifact_id` and `previous_artifact`), `artifact_project_usage` and `sbom_metadata` to the new ID.
 3. Does **not** rewrite `audit_log` (append-only). Historical rows keep the legacy ID.
-4. If the legacy status was `QUARANTINED` (hard or soft), keeps the legacy `artifacts` row and re-inserts a copy of the status under the legacy ID (`last_scan_id` NULL). The database cannot tell whether the scoped package or an unscoped look-alike caused the quarantine, so both IDs stay blocked. A hard quarantine is never downgraded. A soft-quarantined legacy ID can be released per project with an override as usual. Otherwise the legacy `artifacts` row is deleted, and an unscoped look-alike gets a fresh scan on its next fetch.
+4. If the legacy status was `QUARANTINED` (hard or soft), keeps the legacy `artifacts` row as a stub and re-inserts a copy of the status under the legacy ID (`last_scan_id` NULL). The stub's `name` becomes the legacy segment (`foo_bar`): the legacy ID is what the unscoped look-alike now requests, so the stub doesn't show up as a second `@foo/bar` artifact. The database cannot tell whether the scoped package or the look-alike caused the quarantine, so both IDs stay blocked. A hard quarantine is never downgraded. A soft-quarantined legacy ID can be released per project with an override as usual. Otherwise the legacy `artifacts` row is deleted, and an unscoped look-alike gets a fresh scan on its next fetch.
 
-Rows whose new ID already exists, or whose ID does not have the legacy shape, are left untouched and logged. Cache blobs are not moved. The first fetch under the new ID is a cache miss, which re-downloads, re-verifies the recorded SHA-256 and rescans. The old blob stays orphaned under the legacy path until the cache is cleaned. The migration is idempotent.
+Rows whose new ID already exists, or whose ID does not have the legacy shape, are left untouched and logged. The migration is idempotent.
+
+**Legacy overrides.** Before #412, `POST /api/v1/artifacts/{id}/override` took the override name from the ID, so an override for `@foo/bar` was stored as `foo_bar`. It never applied to `@foo/bar`, but with collision-free IDs it would apply to the unscoped package `foo_bar`. Someone could then publish `foo_bar@<v>` and get past a soft quarantine on the admin's ALLOW. Before moving any artifact, the migration checks every active override whose `(ecosystem, name)` equals the legacy segment of a scoped artifact in the same ecosystem (`npm` or `npm__<index>`):
+
+- It renames the override to the scoped name (`@foo/bar`), which keeps the admin's intent, and writes an `OVERRIDE_RENAMED` audit row.
+- It revokes the override instead (never deletes it) and writes an `OVERRIDE_REVOKED` audit row in any of these cases:
+  - A real unscoped artifact with that name exists, so the name is ambiguous.
+  - Two scoped names share the segment.
+  - An active override on the scoped name with the same version, scope, project and kind already exists.
+
+  The reason gets the suffix `(revoked by migration 048: …)`.
+
+Audit rows are plain INSERTs in the same transaction, with `user_email = 'migration:048'` and `metadata_json` `{"override_id":N,…,"migration":"048"}`. Revoked overrides stay as history and are not touched.
+
+**Cache blobs** are not moved. The first fetch under the new ID is a cache miss, which re-downloads, re-verifies the recorded SHA-256 and rescans. The old blob stays under the legacy path. The npm adapter treats a cached blob with no `artifacts` row as a miss and deletes it under the per-artifact lock. A leftover blob therefore cannot trip the cache-hit integrity check (`403 integrity_violation`) for the unscoped look-alike that now owns the legacy ID.
+
+**Recovering a collision-only integrity quarantine.** If the legacy ID was hard-quarantined by an integrity check, the scoped ID inherits a hard quarantine, which can't be released. Integrity quarantines start with `integrity:` and record a `cached file SHA256 mismatch` or upstream mutation in `audit_log`. If the cause was only the old collision (the scoped and unscoped tarballs replaced each other under one ID), an admin can recover:
+
+1. Confirm the expected/actual SHA-256 in the `INTEGRITY_VIOLATION` audit row matches the two twin tarballs.
+2. Delete the artifact with `DELETE /api/v1/artifacts/{id}` for the new ID. This removes the cache blob, `scan_results` and the status, and writes `ARTIFACT_DELETED`.
+3. Let the next client fetch re-download, scan and persist a fresh row.
+
+Do the same for the legacy stub ID if the unscoped package is legitimate. Do not do this for an integrity quarantine you cannot attribute to the collision.
 
 This ID is used as the primary key in the `artifacts` table and as the `artifact_id` foreign key in related tables. It is computed by `model.Artifact.ID()` and URL-encoded/decoded when used in API paths.

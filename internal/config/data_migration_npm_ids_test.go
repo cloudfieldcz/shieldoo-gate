@@ -117,6 +117,9 @@ func runNPMScopedIDMigrationTest(t *testing.T, db *GateDB, ver string) {
 	s, r = status(hardLegacy)
 	assert.Equal(t, "QUARANTINED", s)
 	assert.Equal(t, "integrity: upstream content changed", r)
+	var stubName string
+	require.NoError(t, db.QueryRow(db.Rebind(`SELECT name FROM artifacts WHERE id = ?`), hardLegacy).Scan(&stubName))
+	assert.Equal(t, "evil_pkg", stubName, "legacy stub carries the segment, not the scoped name")
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM scan_results WHERE artifact_id = ?`, hardNew))
 
 	// Soft quarantine on an extra-index ecosystem behaves the same.
@@ -162,7 +165,9 @@ func TestMigrateNPMScopedArtifactIDs_Postgres_MovesCleanKeepsQuarantineStubs(t *
 	}
 	db, err := InitDB(DatabaseConfig{Backend: "postgres", Postgres: PostgresConfig{DSN: dsn}})
 	require.NoError(t, err)
-	defer db.Close()
+	// Cleanups run LIFO: registering Close first keeps the DB open for the
+	// row cleanup registered below.
+	t.Cleanup(func() { db.Close() })
 	ver := fmt.Sprintf("9.%d.0", time.Now().UnixNano())
 	t.Cleanup(func() { cleanupNPMScopedIDRows(t, db, ver) })
 	runNPMScopedIDMigrationTest(t, db, ver)
@@ -196,4 +201,117 @@ func TestDataMigrations_IncludesNPMScopedArtifactIDs(t *testing.T) {
 		}
 	}
 	assert.True(t, found)
+}
+
+// runNPMLegacyOverrideMigrationTest covers the policy_overrides part of
+// migration 048: overrides created from a scoped artifact before #412 carry
+// the legacy segment (foo_bar) and would now apply to the unscoped package.
+func runNPMLegacyOverrideMigrationTest(t *testing.T, db *GateDB, ver string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	insertArtifact := func(id, eco, name string) {
+		_, err := db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+			VALUES (?, ?, ?, ?, 'u', 's', 1, ?, ?, '')`, id, eco, name, ver, now, now)
+		require.NoError(t, err)
+	}
+	insertOverride := func(eco, name string, revoked bool) int64 {
+		var id int64
+		require.NoError(t, db.QueryRow(db.Rebind(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+			VALUES (?, ?, ?, 'version', 'allow', NULL, 'fp', 'admin', ?, ?) RETURNING id`), eco, name, ver, now, revoked).Scan(&id))
+		return id
+	}
+
+	// Scoped artifacts whose legacy segment an override may carry.
+	insertArtifact("npm:foo_bar:"+ver, "npm", "@foo/bar")
+	insertArtifact("npm__corp:corp_lib:"+ver, "npm__corp", "@corp/lib")
+	insertArtifact("npm:dup_x:"+ver, "npm", "@dup/x")
+	insertArtifact("npm:col_y:"+ver, "npm", "@col/y")
+	// A genuine unscoped dup_x (other version) makes "dup_x" ambiguous.
+	insertArtifact("npm:dup_x:0.0.1-"+ver, "npm", "dup_x")
+
+	renamed := insertOverride("npm", "foo_bar", false)
+	renamedCorp := insertOverride("npm__corp", "corp_lib", false)
+	ambiguous := insertOverride("npm", "dup_x", false)
+	alreadyRevoked := insertOverride("npm", "foo_bar", true)
+	unrelated := insertOverride("npm", "plain_pkg", false)
+	// Renaming col_y would collide with an existing active @col/y override.
+	existingScoped := insertOverride("npm", "@col/y", false)
+	collides := insertOverride("npm", "col_y", false)
+
+	require.NoError(t, migrateNPMScopedArtifactIDs(ctx, db.DB))
+	require.NoError(t, migrateNPMScopedArtifactIDs(ctx, db.DB), "idempotent")
+
+	get := func(id int64) (string, bool, string) {
+		var name, reason string
+		var revoked bool
+		require.NoError(t, db.QueryRow(db.Rebind(`SELECT name, revoked, reason FROM policy_overrides WHERE id = ?`), id).Scan(&name, &revoked, &reason))
+		return name, revoked, reason
+	}
+	audits := func(id int64, event string) int {
+		var n int
+		require.NoError(t, db.QueryRow(db.Rebind(`SELECT COUNT(*) FROM audit_log
+			WHERE event_type = ? AND user_email = 'migration:048' AND metadata_json LIKE ?`),
+			event, fmt.Sprintf(`{"override_id":%d,%%`, id)).Scan(&n))
+		return n
+	}
+
+	name, revoked, _ := get(renamed)
+	assert.Equal(t, "@foo/bar", name)
+	assert.False(t, revoked)
+	assert.Equal(t, 1, audits(renamed, "OVERRIDE_RENAMED"))
+
+	name, revoked, _ = get(renamedCorp)
+	assert.Equal(t, "@corp/lib", name)
+	assert.False(t, revoked)
+	assert.Equal(t, 1, audits(renamedCorp, "OVERRIDE_RENAMED"))
+
+	name, revoked, reason := get(ambiguous)
+	assert.Equal(t, "dup_x", name)
+	assert.True(t, revoked, "ambiguous legacy override must be revoked")
+	assert.Contains(t, reason, "migration 048")
+	assert.Equal(t, 1, audits(ambiguous, "OVERRIDE_REVOKED"))
+
+	name, revoked, _ = get(collides)
+	assert.Equal(t, "col_y", name)
+	assert.True(t, revoked, "rename collision must revoke the legacy row")
+	assert.Equal(t, 1, audits(collides, "OVERRIDE_REVOKED"))
+	_, revoked, _ = get(existingScoped)
+	assert.False(t, revoked)
+
+	name, _, _ = get(alreadyRevoked)
+	assert.Equal(t, "foo_bar", name, "revoked rows are history, left as is")
+	assert.Equal(t, 0, audits(alreadyRevoked, "OVERRIDE_RENAMED"))
+	name, revoked, _ = get(unrelated)
+	assert.Equal(t, "plain_pkg", name)
+	assert.False(t, revoked)
+}
+
+func cleanupNPMLegacyOverrideRows(t *testing.T, db *GateDB, ver string) {
+	t.Helper()
+	_, _ = db.Exec(`DELETE FROM policy_overrides WHERE version = ?`, ver)
+	_, _ = db.Exec(`DELETE FROM artifacts WHERE id LIKE ?`, "%"+ver)
+}
+
+func TestMigrateNPMScopedArtifactIDs_SQLite_RewritesLegacyOverrides(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+	runNPMLegacyOverrideMigrationTest(t, db, "1.0.0")
+}
+
+func TestMigrateNPMScopedArtifactIDs_Postgres_RewritesLegacyOverrides(t *testing.T) {
+	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	db, err := InitDB(DatabaseConfig{Backend: "postgres", Postgres: PostgresConfig{DSN: dsn}})
+	require.NoError(t, err)
+	// Cleanups run LIFO: registering Close first keeps the DB open for the
+	// row cleanup registered below.
+	t.Cleanup(func() { db.Close() })
+	ver := fmt.Sprintf("8.%d.0", time.Now().UnixNano())
+	t.Cleanup(func() { cleanupNPMLegacyOverrideRows(t, db, ver) })
+	runNPMLegacyOverrideMigrationTest(t, db, ver)
 }
