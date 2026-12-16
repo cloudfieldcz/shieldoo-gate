@@ -1,16 +1,12 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { userApi, apiKeysApi, configApi } from '../api/client'
-import { Key, Plus, Copy, Check, Trash2, AlertTriangle } from 'lucide-react'
+import { Key, Plus, Copy, Check, Trash2, AlertTriangle, Pencil } from 'lucide-react'
 import type { APIKey, PublicURLs, APIKeyScope } from '../api/types'
 import { ALL_SCOPES } from '../api/types'
-
-const SCOPE_LABELS: Record<APIKeyScope, { title: string; help: string }> = {
-  'proxy:fetch':  { title: 'Proxy fetch',   help: 'Required for Basic-auth proxy traffic (pip/npm/docker/etc).' },
-  'scan:upload':  { title: 'Scan upload',   help: 'POST CycloneDX SBOMs to /api/v1/projects/{label}/components/{name}/scans.' },
-  'admin:read':   { title: 'Admin read',    help: 'Read-only admin API: artifacts, vulnerabilities, audit log.' },
-  'admin:write':  { title: 'Admin write',   help: 'Write admin API: ignores, overrides, deletes, rescan.' },
-}
+import APIKeyEditModal from '../components/apikeys/APIKeyEditModal'
+import ScopeCheckboxes from '../components/apikeys/ScopeCheckboxes'
+import { parseScopes } from '../components/apikeys/scopes'
 
 export default function Profile() {
   const queryClient = useQueryClient()
@@ -99,22 +95,19 @@ function APIKeysSection({
   const [newToken, setNewToken] = useState<string | null>(null)
   const [newKeyName, setNewKeyName] = useState('')
   const [nameError, setNameError] = useState('')
-  const [selectedScopes, setSelectedScopes] = useState<APIKeyScope[]>(['proxy:fetch'])
+  const [selectedScopes, setSelectedScopes] = useState<string[]>(['proxy:fetch'])
 
   // Deep-link: ?scope=scan:upload pre-checks the box and opens the create panel.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const wanted = params.getAll('scope').filter((s): s is APIKeyScope => (ALL_SCOPES as string[]).includes(s))
     if (wanted.length === 0) return
-    setSelectedScopes((prev) => {
-      const merged = new Set<APIKeyScope>([...prev, ...wanted])
-      return ALL_SCOPES.filter((s) => merged.has(s))
-    })
+    setSelectedScopes((prev) => [...new Set([...prev, ...wanted])])
     setShowCreate(true)
   }, [])
 
   const createMutation = useMutation({
-    mutationFn: ({ name, scopes }: { name: string; scopes: APIKeyScope[] }) =>
+    mutationFn: ({ name, scopes }: { name: string; scopes: string[] }) =>
       apiKeysApi.create(name, scopes),
     onSuccess: (data) => {
       setNewToken(data.token)
@@ -125,15 +118,6 @@ function APIKeysSection({
       queryClient.invalidateQueries({ queryKey: ['api-keys'] })
     },
   })
-
-  const toggleScope = (scope: APIKeyScope) => {
-    setSelectedScopes((prev) => {
-      const has = prev.includes(scope)
-      const next = has ? prev.filter((s) => s !== scope) : [...prev, scope]
-      // keep canonical order (matches ALL_SCOPES)
-      return ALL_SCOPES.filter((s) => next.includes(s))
-    })
-  }
 
   const handleCreate = () => {
     const trimmed = newKeyName.trim()
@@ -189,31 +173,7 @@ function APIKeysSection({
           </div>
           <div>
             <label className="block text-xs font-medium text-gray-600 mb-2">Scopes</label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {ALL_SCOPES.map((scope) => {
-                const meta = SCOPE_LABELS[scope]
-                const checked = selectedScopes.includes(scope)
-                return (
-                  <label
-                    key={scope}
-                    className={`flex items-start gap-2 px-3 py-2 rounded-lg border text-sm cursor-pointer ${
-                      checked ? 'border-blue-400 bg-blue-50' : 'border-gray-200 bg-white hover:border-gray-300'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleScope(scope)}
-                      className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                    />
-                    <span className="flex-1">
-                      <span className="font-mono text-xs text-gray-700">{scope}</span>
-                      <span className="block text-xs text-gray-500 mt-0.5">{meta.help}</span>
-                    </span>
-                  </label>
-                )
-              })}
-            </div>
+            <ScopeCheckboxes selected={selectedScopes} onChange={setSelectedScopes} />
           </div>
           {nameError && <p className="text-xs text-red-500">{nameError}</p>}
           {createMutation.isError && <p className="text-xs text-red-500">Failed to create key.</p>}
@@ -313,6 +273,7 @@ function KeysTable({
   queryClient: ReturnType<typeof useQueryClient>
 }) {
   const [confirmRevoke, setConfirmRevoke] = useState<APIKey | null>(null)
+  const [editing, setEditing] = useState<APIKey | null>(null)
 
   const revokeMutation = useMutation({
     mutationFn: (id: number) => apiKeysApi.revoke(id),
@@ -338,7 +299,7 @@ function KeysTable({
           </thead>
           <tbody className="divide-y divide-gray-100">
             {keys.map((key) => {
-              const keyScopes = (key.scopes ? key.scopes.split(',').map((s) => s.trim()).filter(Boolean) : ['proxy:fetch']) as APIKeyScope[]
+              const keyScopes = parseScopes(key.scopes)
               return (
               <tr key={key.id} className={key.enabled ? '' : 'opacity-50'}>
                 <td className="py-2.5 font-mono flex items-center gap-2">
@@ -363,15 +324,24 @@ function KeysTable({
                     <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-500">Revoked</span>
                   )}
                 </td>
-                <td className="py-2.5 text-right">
+                <td className="py-2.5 text-right whitespace-nowrap">
                   {key.enabled && (
-                    <button
-                      onClick={() => setConfirmRevoke(key)}
-                      className="text-red-500 hover:text-red-700 p-1"
-                      title="Revoke key"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <>
+                      <button
+                        onClick={() => setEditing(key)}
+                        className="text-gray-500 hover:text-blue-600 p-1"
+                        title="Edit key"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => setConfirmRevoke(key)}
+                        className="text-red-500 hover:text-red-700 p-1"
+                        title="Revoke key"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
                   )}
                 </td>
               </tr>
@@ -380,6 +350,17 @@ function KeysTable({
           </tbody>
         </table>
       </div>
+
+      {editing && (
+        <APIKeyEditModal
+          apiKey={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null)
+            queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+          }}
+        />
+      )}
 
       {/* Revoke confirmation */}
       {confirmRevoke && (

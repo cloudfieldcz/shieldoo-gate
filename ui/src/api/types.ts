@@ -179,6 +179,12 @@ export interface APIKey {
   scopes?: string
 }
 
+/** PATCH /api-keys/{id}. An omitted field is left unchanged; scopes replaces the whole list. */
+export interface APIKeyUpdateRequest {
+  name?: string
+  scopes?: string[]
+}
+
 export interface PublicURLs {
   pypi?: string
   npm?: string
@@ -200,7 +206,9 @@ export interface APIKeyCreateResponse {
 }
 
 /**
- * Canonical scope tokens. Mirrors model.AllScopes in Go.
+ * Scope tokens that can be granted or removed in the UI. This is a subset of
+ * model.AllScopes in Go: keys:manage is managed via the API only, so a key may hold
+ * scopes that are not listed here and must not lose them when edited.
  * proxy:fetch — required for Basic-auth proxy traffic
  * scan:upload — required for POST .../components/{name}/scans
  * admin:read  — read-only admin API access (artifacts, audit, vulns)
