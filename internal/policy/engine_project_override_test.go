@@ -151,11 +151,9 @@ func TestEngine_Evaluate_ProjectDenyBeatsProjectAllow(t *testing.T) {
 	assert.Equal(t, policy.ActionBlock, result.Action, "deny must beat allow within same project")
 }
 
-func TestEngine_Evaluate_ProjectAllowBeatsGlobalAllow(t *testing.T) {
-	// Both global ALLOW and project ALLOW present — Evaluate behavior is the
-	// same (Allow either way), but the override_id stamped should be the
-	// project-scoped one. We assert the precedence indirectly via lookup in
-	// HasOverride.
+func TestEngine_HasOverride_ProjectAllowWithGlobalRow_ReturnsProjectRow(t *testing.T) {
+	// ADR-023: a global row (project_id IS NULL) never matches. Only the
+	// project row is returned, and without a project nothing matches.
 	db := setupTestDB(t)
 	now := time.Now().UTC()
 
@@ -165,33 +163,27 @@ func TestEngine_Evaluate_ProjectAllowBeatsGlobalAllow(t *testing.T) {
 	require.NoError(t, err)
 	projectID, _ := res.LastInsertId()
 
-	// Global allow first
-	resG, err := db.Exec(
-		`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
-		 VALUES ('npm', 'foo', '', 'package', 'allow', NULL, 'global', 'test', ?, 0)`, now)
-	require.NoError(t, err)
-	globalID, _ := resG.LastInsertId()
-
-	// Project allow second (more recent)
+	// Global allow is the most recent row: it still must not win.
 	resP, err := db.Exec(
 		`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
 		 VALUES ('npm', 'foo', '', 'package', 'allow', ?, 'project', 'test', ?, 0)`,
-		projectID, now.Add(time.Second))
+		projectID, now)
 	require.NoError(t, err)
 	projectAllowID, _ := resP.LastInsertId()
+	_, err = db.Exec(
+		`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		 VALUES ('npm', 'foo', '', 'package', 'allow', NULL, 'global', 'test', ?, 0)`, now.Add(time.Second))
+	require.NoError(t, err)
 
 	engine := policy.NewEngine(policy.EngineConfig{}, db)
 
 	ctx := withProject(context.Background(), projectID, "acme")
 	gotID, ok := engine.HasOverride(ctx, scanner.EcosystemNPM, "foo", "1.0.0")
 	require.True(t, ok)
-	assert.Equal(t, projectAllowID, gotID, "project-scoped allow should win over global allow")
-	assert.NotEqual(t, globalID, gotID)
+	assert.Equal(t, projectAllowID, gotID)
 
-	// Without project context, only global allow matches.
-	gotID, ok = engine.HasOverride(context.Background(), scanner.EcosystemNPM, "foo", "1.0.0")
-	require.True(t, ok)
-	assert.Equal(t, globalID, gotID, "no project context — global allow should match")
+	_, ok = engine.HasOverride(context.Background(), scanner.EcosystemNPM, "foo", "1.0.0")
+	assert.False(t, ok, "no project context — no override matches")
 }
 
 func TestEngine_Evaluate_ProjectDeny_OverridesEvenWhenLicensingDisabled(t *testing.T) {

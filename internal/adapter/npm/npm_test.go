@@ -15,6 +15,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache/local"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/builtin"
 )
@@ -342,13 +343,18 @@ func TestNPMAdapter_TyposquatPackageOverride_AllowsThrough(t *testing.T) {
 	})
 
 	now := time.Now().UTC()
-	_, err := db.Exec(
-		`INSERT INTO policy_overrides (ecosystem, name, version, scope, reason, created_by, created_at, revoked)
-		 VALUES ('npm', 'lodahs', '', 'package', 'manual release', 'test', ?, 0)`, now)
+	projRes, err := db.Exec(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled)
+		VALUES ('typo-team', '', '', ?, 'test', 1)`, now)
+	require.NoError(t, err)
+	projID, _ := projRes.LastInsertId()
+	_, err = db.Exec(
+		`INSERT INTO policy_overrides (project_id, ecosystem, name, version, scope, reason, created_by, created_at, revoked)
+		 VALUES (?, 'npm', 'lodahs', '', 'package', 'manual release', 'test', ?, 0)`, projID, now)
 	require.NoError(t, err)
 
 	req := httptest.NewRequest(http.MethodGet, "/lodahs", nil)
 	w := httptest.NewRecorder()
+	req = req.WithContext(project.WithContext(req.Context(), &project.Project{ID: projID, Label: "typo-team"}))
 	a.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusOK, w.Code, "package-scope override must suppress typosquat block")

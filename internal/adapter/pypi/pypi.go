@@ -472,7 +472,7 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -552,7 +552,7 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -574,6 +574,11 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 			return
 		}
 		http.ServeFile(w, r, cachedPath)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, a.db, artifactID) {
 		return
 	}
 
@@ -634,6 +639,9 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 
 	// 5. Policy evaluation.
 	policyResult := a.policyEngine.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -650,8 +658,7 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -667,7 +674,7 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -682,8 +689,7 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -701,7 +707,7 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 
 	// 7. Allow — cache artifact and serve.
 	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
-	_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 
 	// Emit any non-blocking policy warnings (license, etc.) before writing the body.
 	adapter.ApplyPolicyWarnings(w, r.Context(), a.db, artifactID, policyResult.Warnings)

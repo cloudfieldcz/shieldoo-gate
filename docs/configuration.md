@@ -348,7 +348,7 @@ alerts:
     on: []                                       # Event filter; empty = ALL events
     # Valid event types: SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED,
     #   SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED,
-    #   ALLOWED_WITH_WARNING, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
+    #   ALLOWED_WITH_WARNING, SERVED_UNDER_OVERRIDE, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
     #   PROJECT_NOT_FOUND, SBOM_GENERATED, api_key_scope_changed, api_key_renamed, api_key_regenerated,
     #   vuln_notification_sent, notification_recipients_changed
 

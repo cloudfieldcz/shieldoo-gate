@@ -117,6 +117,11 @@ func WithContext(ctx context.Context, p *Project) context.Context {
 	return context.WithValue(ctx, ContextKey{}, p)
 }
 
+// WithoutProject returns a context on which FromContext returns nil.
+func WithoutProject(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ContextKey{}, (*Project)(nil))
+}
+
 // FromContext returns the project in ctx, or nil if absent.
 func FromContext(ctx context.Context) *Project {
 	p, _ := ctx.Value(ContextKey{}).(*Project)

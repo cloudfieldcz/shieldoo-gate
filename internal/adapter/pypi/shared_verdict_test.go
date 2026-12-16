@@ -1,0 +1,165 @@
+package pypi_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter/pypi"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/cache/local"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/license"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/sbom"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
+)
+
+const flaggedID = "pypi:flagged:1.0.0:flagged-1.0.0.tar.gz"
+
+type sharedPyPI struct {
+	adapter *pypi.PyPIAdapter
+	db      *config.GateDB
+	sbom    sbom.Storage
+	projA   *project.Project
+	projB   *project.Project
+}
+
+type sharedPyPIOpts struct {
+	scanFn        func(context.Context, scanner.Artifact) (scanner.ScanResult, error)
+	required      bool
+	globalBlocked []string
+	bBlocked      *string // project B override license policy block list
+	allowA        bool    // project A holds an ALLOW override
+}
+
+func setupSharedPyPI(t *testing.T, o sharedPyPIOpts) *sharedPyPI {
+	t.Helper()
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	blobs, err := local.NewLocalCacheStore(t.TempDir(), 1)
+	require.NoError(t, err)
+	store := sbom.NewStorage(db, blobs, "")
+
+	sc := &pypiTestScanner{name: "guarddog", ecosystems: []scanner.Ecosystem{scanner.EcosystemPyPI}, scanFn: o.scanFn}
+	var opts []scanner.EngineOption
+	cfg := policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious, MinimumConfidence: 0.7}
+	if o.required {
+		crit := map[string]scanner.Criticality{"guarddog": scanner.CriticalityRequired}
+		opts = append(opts, scanner.WithRetry(1, time.Millisecond), scanner.WithCriticality(crit))
+		cfg.OnScanError = policy.ScanErrorModeQuarantine
+		cfg.ScannerCriticality = crit
+	}
+	scanEngine := scanner.NewEngine([]scanner.Scanner{sc}, time.Second, 0, opts...)
+	resolver := license.NewResolver(db, license.ResolverConfig{Global: license.Policy{Blocked: o.globalBlocked, Source: "global"}})
+	eng := policy.NewEngine(cfg, db, policy.WithLicenseEvaluator(license.NewEvaluator(), resolver, store, license.ActionAllow))
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("flagged sdist bytes"))
+	}))
+	t.Cleanup(upstream.Close)
+	cacheStore, err := local.NewLocalCacheStore(t.TempDir(), 10)
+	require.NoError(t, err)
+	a := pypi.NewPyPIAdapter(db, cacheStore, scanEngine, eng, config.UpstreamSet{Default: upstream.URL}, config.TagMutabilityConfig{})
+	a.SetFilesHost(upstream.URL)
+
+	now := time.Now().UTC()
+	mk := func(label string, blocked *string) *project.Project {
+		res, err := db.Exec(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled)
+			VALUES (?, '', '', ?, 'test', 1)`, label, now)
+		require.NoError(t, err)
+		id, _ := res.LastInsertId()
+		if blocked != nil {
+			_, err = db.Exec(`INSERT INTO project_license_policy
+				(project_id, mode, blocked_json, warned_json, allowed_json, unknown_action, updated_at, updated_by)
+				VALUES (?, 'override', ?, '[]', '[]', 'allow', ?, 'test')`, id, *blocked, now)
+			require.NoError(t, err)
+		}
+		return &project.Project{ID: id, Label: label}
+	}
+	f := &sharedPyPI{adapter: a, db: db, sbom: store, projA: mk("team-a", nil), projB: mk("team-b", o.bBlocked)}
+	if o.allowA {
+		_, err = db.Exec(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+			VALUES ('pypi', 'flagged', '', 'package', 'allow', ?, 'accepted', 'test', ?, FALSE)`, f.projA.ID, now)
+		require.NoError(t, err)
+	}
+	return f
+}
+
+func (f *sharedPyPI) get(t *testing.T, p *project.Project) int {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, flaggedPath, nil)
+	req = req.WithContext(project.WithContext(req.Context(), p))
+	w := httptest.NewRecorder()
+	f.adapter.ServeHTTP(w, req)
+	return w.Code
+}
+
+func (f *sharedPyPI) row(t *testing.T) (string, string, bool) {
+	t.Helper()
+	var status, reason string
+	var due *time.Time
+	require.NoError(t, f.db.QueryRow(`SELECT status, COALESCE(quarantine_reason, ''), rescan_due_at FROM artifact_status WHERE artifact_id = ?`, flaggedID).Scan(&status, &reason, &due))
+	return status, reason, due != nil
+}
+
+func gplClean(_ context.Context, _ scanner.Artifact) (scanner.ScanResult, error) {
+	return scanner.ScanResult{ScannerID: "guarddog", Verdict: scanner.VerdictClean, Confidence: 1, Licenses: []string{"GPL-3.0-only"}}, nil
+}
+
+// TestPyPIAdapter_StrictProjectLicense_DoesNotBlockOtherProjects pins I-A for
+// a package adapter: B's strict license policy blocks only B.
+func TestPyPIAdapter_StrictProjectLicense_DoesNotBlockOtherProjects(t *testing.T) {
+	blocked := `["GPL-3.0-only"]`
+	f := setupSharedPyPI(t, sharedPyPIOpts{scanFn: gplClean, bBlocked: &blocked})
+
+	assert.Equal(t, http.StatusForbidden, f.get(t, f.projB))
+	status, _, _ := f.row(t)
+	assert.Equal(t, string(model.StatusClean), status, "B's project policy must not quarantine the shared row")
+	require.NoError(t, f.sbom.WriteLicensesOnly(context.Background(), flaggedID, []string{"GPL-3.0-only"}, "test"))
+	assert.Equal(t, http.StatusOK, f.get(t, f.projA))
+	assert.Equal(t, http.StatusOK, f.get(t, f.projA), "cache hit")
+	assert.Equal(t, http.StatusForbidden, f.get(t, f.projB), "B stays blocked on a cache hit")
+}
+
+// TestPyPIAdapter_RequiredScannerOutage_OverridePullStoresPendingScan pins
+// I-B: an override pull during a scanner outage must not store a quarantine.
+func TestPyPIAdapter_RequiredScannerOutage_OverridePullStoresPendingScan(t *testing.T) {
+	f := setupSharedPyPI(t, sharedPyPIOpts{
+		required: true, allowA: true,
+		scanFn: func(_ context.Context, _ scanner.Artifact) (scanner.ScanResult, error) {
+			return scanner.ScanResult{}, scanner.NewScanError(scanner.ErrKindRetryable, errors.New("bridge down"))
+		},
+	})
+	assert.Equal(t, http.StatusOK, f.get(t, f.projA), "A's override bypasses the outage")
+	status, reason, due := f.row(t)
+	assert.Equal(t, string(model.StatusPendingScan), status)
+	assert.Equal(t, model.ScanUnavailableReason, reason)
+	assert.True(t, due, "rescan_due_at must be set")
+	assert.Equal(t, http.StatusForbidden, f.get(t, f.projB), "an unscanned artifact is not served to B")
+}
+
+// TestPyPIAdapter_HardQuarantine_CacheMissWithAllow_Returns403 pins I1.
+func TestPyPIAdapter_HardQuarantine_CacheMissWithAllow_Returns403(t *testing.T) {
+	f := setupSharedPyPI(t, sharedPyPIOpts{scanFn: gplClean, allowA: true})
+	now := time.Now().UTC()
+	_, err := f.db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES (?, 'pypi', 'flagged', '1.0.0', '', '', 0, ?, ?, '')`, flaggedID, now, now)
+	require.NoError(t, err)
+	_, err = f.db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at) VALUES (?, 'QUARANTINED', 'manual quarantine via API', ?)`, flaggedID, now)
+	require.NoError(t, err)
+
+	assert.Equal(t, http.StatusForbidden, f.get(t, f.projA))
+	status, reason, _ := f.row(t)
+	assert.Equal(t, string(model.StatusQuarantined), status)
+	assert.Equal(t, "manual quarantine via API", reason)
+}

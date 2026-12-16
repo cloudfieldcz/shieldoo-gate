@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,10 +16,11 @@ import (
 )
 
 func TestHandleCreateOverride_Success(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, db := newTestServer(t)
 	router := srv.Routes()
+	pid := insertProjectRow(t, db, "team-a")
 
-	body := `{"ecosystem":"pypi","name":"requests","version":"2.32.3","scope":"version","reason":"false positive"}`
+	body := fmt.Sprintf(`{"project_id":%d,"ecosystem":"pypi","name":"requests","version":"2.32.3","scope":"version","reason":"false positive"}`, pid)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/overrides", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -115,38 +117,6 @@ func TestHandleRevokeOverride_AlreadyRevoked_Returns409(t *testing.T) {
 	router.ServeHTTP(w, req)
 
 	assert.Equal(t, http.StatusConflict, w.Code)
-}
-
-func TestHandleCreateArtifactOverride_ReleasesQuarantined(t *testing.T) {
-	srv, db := newTestServer(t)
-	now := time.Now().UTC()
-
-	// Insert a quarantined artifact
-	_, err := db.Exec(
-		`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
-		 VALUES ('pypi:requests:2.32.3', 'pypi', 'requests', '2.32.3', 'https://pypi.org/...', 'abc', 1000, ?, ?, '/tmp/test')`,
-		now, now)
-	require.NoError(t, err)
-
-	_, err = db.Exec(
-		`INSERT INTO artifact_status (artifact_id, status, quarantined_at)
-		 VALUES ('pypi:requests:2.32.3', 'QUARANTINED', ?)`, now)
-	require.NoError(t, err)
-
-	router := srv.Routes()
-	body := `{"reason":"false positive","scope":"version"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/pypi:requests:2.32.3/override", bytes.NewBufferString(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusCreated, w.Code)
-
-	// Verify artifact is now CLEAN
-	var status string
-	err = db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = 'pypi:requests:2.32.3'`).Scan(&status)
-	require.NoError(t, err)
-	assert.Equal(t, "CLEAN", status)
 }
 
 // Ensure Server is exported (compile-time check).

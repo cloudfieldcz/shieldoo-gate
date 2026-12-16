@@ -484,6 +484,9 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 
 	// Policy evaluation.
 	policyResult := a.policyEng.EvaluateReport(pctx, scanArtifact, scanReport)
+	// The stored status comes from the shared verdict, never from an override (ADR-023).
+	pushStatus, pushReason, pushAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "push", r.RemoteAddr, r.UserAgent())
 	}
@@ -503,8 +506,7 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
 		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "blocked",
 			Artifact: artifactID,
@@ -519,8 +521,7 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		})
 		return
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
 		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "quarantined",
 			Artifact: artifactID,
@@ -536,7 +537,7 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -555,7 +556,7 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 	}
 
 	// Allow — persist artifact as clean and create/update tag.
-	_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusClean, "", nil, scanResults)
+	_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
 	_ = UpsertTag(a.db, repo.ID, ref, manifestDigest, artifactID)
 	a.recordManifestBlobRefs(repo.ID, artifactID, manifestDigest, body)
 
@@ -825,7 +826,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -895,7 +896,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -925,6 +926,11 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		w.Header().Set("Content-Type", detectManifestContentType(manifestBytes))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(manifestBytes)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, a.db, artifactID) {
 		return
 	}
 
@@ -1034,6 +1040,9 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 
 	// 8. Policy evaluation.
 	policyResult := a.policyEng.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -1050,8 +1059,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -1067,8 +1075,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -1084,7 +1091,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -1145,7 +1152,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			UpstreamURL: scanArtifact.UpstreamURL,
 		}
 		_ = a.cache.Put(pctx, cacheArtifact, manifestTmp)
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 	}
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
@@ -1598,13 +1605,24 @@ func (a *DockerAdapter) handleManifestHead(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return
 	}
-	if status != nil && status.Status == model.StatusQuarantined {
+	if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
 		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "quarantined",
 			Artifact: artifactID,
 			Reason:   status.QuarantineReason,
 		})
 		return
+	}
+	// A project DENY override blocks HEAD the same way it blocks GET.
+	if a.policyEng != nil {
+		if hit, ok := a.policyEng.LookupOverrideForArtifact(r.Context(), artifactID); ok && hit.Kind == policy.OverrideKindDeny {
+			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
+				Error:    "blocked",
+				Artifact: artifactID,
+				Reason:   fmt.Sprintf("project policy override (deny) [override_id=%d]", hit.ID),
+			})
+			return
+		}
 	}
 
 	// Cache hit: synthesize headers from the stored manifest body.

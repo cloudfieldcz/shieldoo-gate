@@ -228,6 +228,7 @@ var knownEventTypes = map[string]bool{
 	"TAG_MUTATED":           true,
 	"RESCAN_QUEUED":         true,
 	"ALLOWED_WITH_WARNING":  true,
+	"SERVED_UNDER_OVERRIDE": true,
 	"LICENSE_BLOCKED":       true,
 	"LICENSE_WARNED":        true,
 	"LICENSE_CHECK_SKIPPED": true,

@@ -385,6 +385,7 @@ func TestRescanScheduler_QuarantinesOnMalicious(t *testing.T) {
 	status := getArtifactStatus(t, db, "pypi:evil:1.0")
 	assert.Equal(t, model.StatusQuarantined, status.Status)
 	assert.Contains(t, status.QuarantineReason, "block threshold")
+	assert.False(t, model.IsHardQuarantine(status.QuarantineReason), "a scanner verdict is a soft quarantine: %s", status.QuarantineReason)
 	assert.Nil(t, status.RescanDueAt, "quarantined artifacts should not have rescan_due_at")
 
 	// Audit log should record the quarantine event.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test_license_per_project.sh — verifies the per-project license-release flow:
-#   1. Global release on a license-blocked artifact returns 409 + project-scope hint
+#   1. Release without a project returns 400 (ADR-023: release is per project)
 #   2. POST /projects/{id}/overrides creates a per-project allow row (201)
 #   3. GET /projects/{id}/overrides surfaces the new row
 #   4. Revoke flips the row back; the project's artifact decision returns to blocked
@@ -48,29 +48,28 @@ test_license_per_project() {
         return
     fi
 
-    # Step 1: if we have a real artifact id, the global Release endpoint must
-    # 409 with the project-scope hint. (When the artifact is audit-only — no
-    # artifact_status row — there's nothing to release globally either, so
-    # skip this step in that case.)
+    # Step 1: a release without project_id must be refused (ADR-023: there is
+    # no global release). When the artifact is audit-only there is no row to
+    # release, so the endpoint answers 404 first.
     if [ -n "$first_id" ] && [ "$first_id" != "null" ]; then
         local code
         code=$(admin_curl -s -o /dev/null -w "%{http_code}" -X POST \
             "${E2E_ADMIN_URL}/api/v1/artifacts/$(printf %s "$first_id" | jq -sRr @uri)/release" \
             "${bearer[@]}")
         case "$code" in
-            409)
-                log_pass "License per-project: global release on license block returned 409"
+            400)
+                log_pass "License per-project: release without project_id returned 400"
                 ;;
             404)
-                log_skip "License per-project: artifact has no artifact_status row (audit-only); skipping 409 assertion"
+                log_skip "License per-project: artifact has no artifacts row (audit-only); skipping 400 assertion"
                 ;;
             *)
-                log_fail "License per-project: global release expected 409, got ${code}"
+                log_fail "License per-project: release without project_id expected 400, got ${code}"
                 return
                 ;;
         esac
     else
-        log_skip "License per-project: BLOCKED_LICENSE row is audit-only (no artifact id); skipping 409 assertion"
+        log_skip "License per-project: BLOCKED_LICENSE row is audit-only (no artifact id); skipping 400 assertion"
     fi
 
     # Step 2: create the per-project override.
@@ -138,10 +137,7 @@ test_license_per_project() {
     fi
 
     # Step 5: post-revoke fail-shut. After revoking the per-project allow, the
-    # artifact's decision in the project's list must NOT be WHITELISTED. If a
-    # global allow (possibly migrated by 036) is still active, the artifact may
-    # still appear CLEAN — flag that with log_skip rather than failing because
-    # the system remained safe (the global is itself an explicit approval).
+    # artifact's decision in the project's list must NOT be WHITELISTED.
     if [ -n "$first_id" ] && [ "$first_id" != "null" ]; then
         local recheck
         recheck=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/projects/${pid}/artifacts" "${bearer[@]}" \

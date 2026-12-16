@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,21 +13,30 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 type createOverrideRequest struct {
+	ProjectID int64  `json:"project_id"`
 	Ecosystem string `json:"ecosystem"`
 	Name      string `json:"name"`
 	Version   string `json:"version"`
 	Scope     string `json:"scope"`
+	Kind      string `json:"kind"` // "allow" (default) | "deny"
 	Reason    string `json:"reason"`
 }
 
 func (req createOverrideRequest) validate() error {
+	if req.ProjectID <= 0 {
+		return errProjectRequired
+	}
 	if req.Ecosystem == "" || req.Name == "" {
 		return fmt.Errorf("ecosystem and name are required")
+	}
+	if req.Kind != "allow" && req.Kind != "deny" {
+		return fmt.Errorf("kind must be 'allow' or 'deny'")
 	}
 	if req.Scope != "version" && req.Scope != "package" {
 		return fmt.Errorf("scope must be 'version' or 'package'")
@@ -43,6 +54,7 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 	activeOnly := r.URL.Query().Get("active") == "true"
 	ecosystemFilter := r.URL.Query().Get("ecosystem")
 	nameFilter := r.URL.Query().Get("name")
+	projectFilter := r.URL.Query().Get("project_id")
 
 	// Build WHERE clauses
 	var conditions []string
@@ -58,6 +70,15 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 		conditions = append(conditions, `name LIKE ? ESCAPE '\'`)
 		countArgs = append(countArgs, "%"+escapeLike(nameFilter)+"%")
 	}
+	if projectFilter != "" {
+		pid, err := strconv.ParseInt(projectFilter, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid project_id")
+			return
+		}
+		conditions = append(conditions, `project_id = ?`)
+		countArgs = append(countArgs, pid)
+	}
 
 	where := ""
 	if len(conditions) > 0 {
@@ -71,7 +92,7 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query := `SELECT id, ecosystem, name, version, scope, reason, created_by, created_at, expires_at, revoked, revoked_at
+	query := `SELECT id, project_id, kind, ecosystem, name, version, scope, reason, created_by, created_at, expires_at, revoked, revoked_at
 	          FROM policy_overrides` + where + ` ORDER BY ecosystem ASC, name ASC LIMIT ? OFFSET ?`
 	args := append(countArgs, perPage, offset)
 
@@ -104,15 +125,23 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleCreateOverride handles POST /api/v1/overrides.
+// handleCreateOverride handles POST /api/v1/overrides. The body must name a
+// project (ADR-023). The override applies only to that project and does not
+// change the shared artifact_status.
 func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	var req createOverrideRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if req.Kind == "" {
+		req.Kind = "allow"
+	}
 	if err := req.validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.requireProject(w, r, req.ProjectID) {
 		return
 	}
 
@@ -128,6 +157,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now().UTC()
+	userEmail := userEmailFromRequest(r)
 
 	tx, err := s.db.BeginTxx(r.Context(), nil)
 	if err != nil {
@@ -136,37 +166,20 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// Create override (unique index prevents duplicates for active overrides)
-	var overrideID int64
-	_, _ = tx.ExecContext(r.Context(),
-		`INSERT INTO policy_overrides (ecosystem, name, version, scope, reason, created_by, created_at, revoked)
-		 VALUES (?, ?, ?, ?, ?, 'api', ?, FALSE)
-		 ON CONFLICT DO NOTHING`,
-		req.Ecosystem, req.Name, version, req.Scope, req.Reason, now)
-	err = tx.QueryRowxContext(r.Context(),
-		`SELECT id FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND version = ? AND scope = ? AND revoked = FALSE`,
-		req.Ecosystem, req.Name, version, req.Scope).Scan(&overrideID)
+	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
+		ProjectID: req.ProjectID, Ecosystem: req.Ecosystem, Name: req.Name, Version: version,
+		Scope: req.Scope, Kind: req.Kind, Reason: req.Reason, CreatedBy: "api", CreatedAt: now,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")
 		return
 	}
 
-	// If a matching artifact is quarantined, release it
 	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, req.Name, req.Version)
-	if req.Scope == "version" && req.Version != "" {
-		_, _ = tx.ExecContext(r.Context(),
-			`UPDATE artifact_status SET status = 'CLEAN', released_at = ?
-			 WHERE artifact_id = ? AND status = 'QUARANTINED'`,
-			now, artifactID)
-	}
-
-	// Audit log
-	userEmail := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
-		 VALUES (?, ?, ?, ?, ?)`,
-		now, model.EventOverrideCreated, artifactID, req.Reason, userEmail)
+		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		now, model.EventOverrideCreated, artifactID, req.ProjectID, req.Reason, userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -176,20 +189,24 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to commit transaction")
 		return
 	}
+	projectID := req.ProjectID
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventOverrideCreated,
 		ArtifactID: artifactID,
+		ProjectID:  &projectID,
 		Reason:     req.Reason,
 		UserEmail:  userEmail,
 	})
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":        overrideID,
-		"ecosystem": req.Ecosystem,
-		"name":      req.Name,
-		"version":   version,
-		"scope":     req.Scope,
-		"reason":    req.Reason,
+		"id":         overrideID,
+		"project_id": req.ProjectID,
+		"ecosystem":  req.Ecosystem,
+		"name":       req.Name,
+		"version":    version,
+		"scope":      req.Scope,
+		"kind":       req.Kind,
+		"reason":     req.Reason,
 	})
 }
 
@@ -262,7 +279,9 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCreateArtifactOverride handles POST /api/v1/artifacts/{id}/override.
-// This is a convenience endpoint that creates an override from an artifact ID.
+// This is a convenience endpoint that creates a project ALLOW override from an
+// artifact ID. The body must name a project (ADR-023). The shared
+// artifact_status does not change.
 func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Request) {
 	id := artifactID(r)
 
@@ -271,6 +290,27 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	if len(parts) < 3 {
 		writeError(w, http.StatusBadRequest, "invalid artifact ID format, expected ecosystem:name:version[:filename]")
 		return
+	}
+
+	var body struct {
+		ProjectID int64  `json:"project_id"`
+		Reason    string `json:"reason"`
+		Scope     string `json:"scope"`
+	}
+	body.Scope = "version" // default
+	body.Reason = "false positive"
+	if r.ContentLength > 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if body.ProjectID <= 0 {
+		writeError(w, http.StatusBadRequest, errProjectRequired.Error())
+		return
+	}
+	if body.Scope != "version" && body.Scope != "package" {
+		body.Scope = "version"
 	}
 
 	// Check artifact exists
@@ -283,19 +323,8 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
-
-	// Parse optional request body for reason and scope
-	var body struct {
-		Reason string `json:"reason"`
-		Scope  string `json:"scope"`
-	}
-	body.Scope = "version" // default
-	body.Reason = "false positive"
-	if r.ContentLength > 0 {
-		_ = json.NewDecoder(r.Body).Decode(&body)
-	}
-	if body.Scope != "version" && body.Scope != "package" {
-		body.Scope = "version"
+	if !s.requireProject(w, r, body.ProjectID) {
+		return
 	}
 
 	version := parts[2]
@@ -304,6 +333,7 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	}
 
 	now := time.Now().UTC()
+	userEmail := userEmailFromRequest(r)
 
 	tx, err := s.db.BeginTxx(r.Context(), nil)
 	if err != nil {
@@ -312,34 +342,19 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// Create override (unique index prevents duplicates for active overrides)
-	var overrideID int64
-	_, _ = tx.ExecContext(r.Context(),
-		`INSERT INTO policy_overrides (ecosystem, name, version, scope, reason, created_by, created_at, revoked)
-		 VALUES (?, ?, ?, ?, ?, 'api', ?, FALSE)
-		 ON CONFLICT DO NOTHING`,
-		parts[0], parts[1], version, body.Scope, body.Reason, now)
-	err = tx.QueryRowxContext(r.Context(),
-		`SELECT id FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND version = ? AND scope = ? AND revoked = FALSE`,
-		parts[0], parts[1], version, body.Scope).Scan(&overrideID)
+	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
+		ProjectID: body.ProjectID, Ecosystem: parts[0], Name: parts[1], Version: version,
+		Scope: body.Scope, Kind: "allow", Reason: body.Reason, CreatedBy: "api", CreatedAt: now,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")
 		return
 	}
 
-	// Release artifact from quarantine if applicable
-	_, _ = tx.ExecContext(r.Context(),
-		`UPDATE artifact_status SET status = 'CLEAN', released_at = ?
-		 WHERE artifact_id = ? AND status = 'QUARANTINED'`,
-		now, id)
-
-	// Audit log
-	userEmail2 := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
-		 VALUES (?, ?, ?, ?, ?)`,
-		now, model.EventOverrideCreated, id, body.Reason, userEmail2)
+		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		now, model.EventOverrideCreated, id, body.ProjectID, body.Reason, userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -349,17 +364,71 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, "failed to commit transaction")
 		return
 	}
+	projectID := body.ProjectID
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventOverrideCreated,
 		ArtifactID: id,
+		ProjectID:  &projectID,
 		Reason:     body.Reason,
-		UserEmail:  userEmail2,
+		UserEmail:  userEmail,
 	})
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":          overrideID,
 		"artifact_id": id,
+		"project_id":  body.ProjectID,
 		"scope":       body.Scope,
 		"reason":      body.Reason,
 	})
+}
+
+// errProjectRequired is returned when an override request names no project.
+var errProjectRequired = errors.New("project_id is required: overrides are per project")
+
+// requireProject writes 404 and returns false when the project does not exist.
+func (s *Server) requireProject(w http.ResponseWriter, r *http.Request, projectID int64) bool {
+	var n int
+	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM projects WHERE id = ?`, projectID).Scan(&n); err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return false
+	}
+	if n == 0 {
+		writeError(w, http.StatusNotFound, "project not found")
+		return false
+	}
+	return true
+}
+
+// projectOverrideRow holds the columns of one policy_overrides insert.
+type projectOverrideRow struct {
+	ProjectID int64
+	Ecosystem string
+	Name      string
+	Version   string
+	Scope     string
+	Kind      string
+	Reason    string
+	CreatedBy string
+	CreatedAt time.Time
+}
+
+// upsertProjectOverride inserts a project override, or reuses the active row
+// with the same key (the unique-active index prevents duplicates). Returns the
+// row ID.
+func upsertProjectOverride(ctx context.Context, tx *config.GateTx, o projectOverrideRow) (int64, error) {
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+		 ON CONFLICT DO NOTHING`,
+		o.Ecosystem, o.Name, o.Version, o.Scope, o.ProjectID, o.Kind, o.Reason, o.CreatedBy, o.CreatedAt); err != nil {
+		return 0, fmt.Errorf("inserting project override: %w", err)
+	}
+	var id int64
+	if err := tx.QueryRowxContext(ctx,
+		`SELECT id FROM policy_overrides
+		 WHERE project_id = ? AND ecosystem = ? AND name = ? AND version = ? AND scope = ? AND kind = ? AND revoked = FALSE`,
+		o.ProjectID, o.Ecosystem, o.Name, o.Version, o.Scope, o.Kind).Scan(&id); err != nil {
+		return 0, fmt.Errorf("resolving project override: %w", err)
+	}
+	return id, nil
 }

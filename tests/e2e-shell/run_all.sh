@@ -40,6 +40,7 @@ source "${SCRIPT_DIR}/test_oversized_artifact.sh"
 source "${SCRIPT_DIR}/test_reputation.sh"
 source "${SCRIPT_DIR}/test_integrity.sh"
 source "${SCRIPT_DIR}/test_projects.sh"
+source "${SCRIPT_DIR}/test_per_project_overrides.sh"
 source "${SCRIPT_DIR}/test_sbom.sh"
 source "${SCRIPT_DIR}/test_license_policy.sh"
 source "${SCRIPT_DIR}/test_license_per_project.sh"
@@ -156,6 +157,7 @@ test_oversized_artifact
 test_reputation
 test_integrity
 test_projects
+test_per_project_overrides
 test_sbom
 
 # License policy: API guards + per-ecosystem enforcement.
@@ -169,7 +171,7 @@ test_license_maven
 test_license_rubygems
 test_license_cache_hit
 
-# Per-project license-release flow: 409 on global, 201 on project, GET listing, revoke.
+# Per-project license-release flow: 400 without project, 201 on project, GET listing, revoke.
 test_license_per_project
 
 # Vulnerability-scan endpoints (push-from-CI SBOM upload, ignores, rescan, cursor pagination).

@@ -43,6 +43,24 @@ type PolicyResult struct {
 	Reason          string
 	Warnings        []string // non-blocking notes surfaced to audit + response headers
 	ScanUnavailable []ScanUnavailable
+
+	// Set only when a project override decided Action (ADR-023).
+	OverrideID   int64
+	OverrideKind string // OverrideKindAllow | OverrideKindDeny
+	// BaseAction and BaseReason hold the shared verdict: no override, no
+	// project, global license policy, reason marked soft or hard. EvaluateReport
+	// always sets them; the shared artifact_status is written from them.
+	BaseAction Action
+	BaseReason string
+}
+
+// SharedAction returns the project-independent action: BaseAction when set,
+// otherwise Action (a result not built by EvaluateReport).
+func (r PolicyResult) SharedAction() (Action, string) {
+	if r.BaseAction != "" {
+		return r.BaseAction, r.BaseReason
+	}
+	return r.Action, r.Reason
 }
 
 // AllowlistEntry represents a parsed allowlist specification.

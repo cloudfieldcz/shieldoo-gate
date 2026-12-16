@@ -132,34 +132,37 @@ test_typosquat() {
     fi
 
     # ------------------------------------------------------------------
-    # 6c. Override flow — releasing a typosquat-blocked artifact must
-    # create a package-scoped policy override and let subsequent installs
-    # through.
+    # 6c. Override flow — releasing a typosquat-blocked artifact for a
+    # project must create a package-scoped project override and let that
+    # project's installs through. The shared status stays QUARANTINED, so
+    # other projects stay blocked (ADR-023). Overrides need a project on the
+    # request, so this flow runs only with proxy auth.
     # ------------------------------------------------------------------
-    if [ "$lodsah_status" = "QUARANTINED" ]; then
+    local release_pid=""
+    if [ "${SGW_PROXY_AUTH_ENABLED:-false}" = "true" ]; then
+        release_pid=$(e2e_project_id "ci-bot")
+    fi
+    if [ "$lodsah_status" = "QUARANTINED" ] && [ -n "$release_pid" ]; then
         local release_response
-        release_response=$(admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/artifacts/${lodsah_artifact_id_enc}/release" 2>/dev/null || echo "")
+        release_response=$(e2e_release "${lodsah_artifact_id_enc}" "$release_pid")
         if [ -n "$release_response" ]; then
-            log_pass "Typosquat override: release endpoint accepted POST"
+            log_pass "Typosquat override: release endpoint accepted POST for project ${release_pid}"
         else
             log_fail "Typosquat override: release endpoint returned no response"
         fi
 
-        # Status must now be CLEAN
         local after_release_status
         after_release_status=$(api_jq "/api/v1/artifacts/${lodsah_artifact_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat override: artifact status is CLEAN after release" \
-            "CLEAN" "$after_release_status"
+        assert_eq "Typosquat override: shared status stays QUARANTINED after per-project release" \
+            "QUARANTINED" "$after_release_status"
 
-        # Policy override must exist with scope='package' and empty version.
-        # `// empty` makes jq emit nothing (instead of the literal "null") when
-        # no matching override is present, so a missing override fails loudly
-        # against the "package" assertion below rather than masquerading as a
-        # different value.
+        # Policy override must exist with scope='package', empty version and
+        # the releasing project. `// empty` makes jq emit nothing when no
+        # override matches, so a missing override fails loudly.
         local override_scope
-        override_scope=$(api_jq "/api/v1/overrides?ecosystem=npm" \
+        override_scope=$(api_jq "/api/v1/overrides?ecosystem=npm&project_id=${release_pid}" \
             '[.data[] | select(.name=="lodsah" and .revoked==false)][0].scope // empty' 2>/dev/null || echo "")
-        assert_eq "Typosquat override: policy override created with scope=package" \
+        assert_eq "Typosquat override: project override created with scope=package" \
             "package" "$override_scope"
 
         # Re-fetch the package: must NOT return 403 anymore (404 from upstream miss is OK).
@@ -172,6 +175,8 @@ test_typosquat() {
         else
             log_pass "Typosquat override: re-fetch of 'lodsah' no longer blocked (HTTP $recheck_status)"
         fi
+    elif [ -z "$release_pid" ]; then
+        log_skip "Typosquat override: per-project release needs proxy auth (no project on requests)"
     else
         log_skip "Typosquat override: lodsah artifact not QUARANTINED — cannot exercise release flow"
     fi
@@ -194,6 +199,8 @@ test_typosquat() {
         "${E2E_PYPI_URL}/packages/requestes/requestes-1.0.0.tar.gz")
     if [ "$pypi_typo_block_status" != "403" ]; then
         log_skip "Typosquat regression (pypi): expected 403 block on 'requestes', got $pypi_typo_block_status — skipping integrity regression"
+    elif [ -z "$release_pid" ]; then
+        log_skip "Typosquat regression (pypi): per-project release needs proxy auth"
     else
         log_pass "Typosquat regression (pypi): 'requestes' blocked with HTTP 403"
 
@@ -209,19 +216,18 @@ test_typosquat() {
 
         # Release the block.
         local pypi_release_response
-        pypi_release_response=$(admin_curl -sf -X POST \
-            "${E2E_ADMIN_URL}/api/v1/artifacts/${pypi_typo_id_enc}/release" 2>/dev/null || echo "")
+        pypi_release_response=$(e2e_release "${pypi_typo_id_enc}" "$release_pid")
         if [ -n "$pypi_release_response" ]; then
             log_pass "Typosquat regression (pypi): release endpoint accepted POST"
         else
             log_fail "Typosquat regression (pypi): release endpoint returned no response"
         fi
 
-        # Status must now be CLEAN.
+        # The shared status stays QUARANTINED (ADR-023).
         local pypi_after_release_status
         pypi_after_release_status=$(api_jq "/api/v1/artifacts/${pypi_typo_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat regression (pypi): status CLEAN after release" \
-            "CLEAN" "$pypi_after_release_status"
+        assert_eq "Typosquat regression (pypi): shared status QUARANTINED after per-project release" \
+            "QUARANTINED" "$pypi_after_release_status"
 
         # Real fetch — must NOT return 403. Upstream may return any status
         # (200 if hosted, 502/404 otherwise); the regression assertion is
@@ -238,14 +244,9 @@ test_typosquat() {
             log_pass "Typosquat regression (pypi): re-fetch no longer blocked (HTTP $pypi_recheck_status)"
         fi
 
-        # Final guard: status must remain CLEAN. If the empty-SHA short-circuit
-        # in VerifyUpstreamIntegrity were missing, a successful upstream
-        # download would have flipped status back to QUARANTINED with an
-        # INTEGRITY_VIOLATION audit entry.
-        local pypi_final_status
-        pypi_final_status=$(api_jq "/api/v1/artifacts/${pypi_typo_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat regression (pypi): status remains CLEAN after re-fetch (no false integrity violation)" \
-            "CLEAN" "$pypi_final_status"
+        # Final guard: if the empty-SHA short-circuit in
+        # VerifyUpstreamIntegrity were missing, a successful upstream download
+        # would write an INTEGRITY_VIOLATION audit entry (checked below).
 
         # And no INTEGRITY_VIOLATION event for this artifact in the audit log.
         # The audit_log.artifact_id column stores the literal (unencoded)
@@ -276,10 +277,20 @@ test_typosquat() {
         assert_eq "Typosquat: NuGet synthetic row persisted as QUARANTINED (version=*)" \
             "QUARANTINED" "$nuget_status_persist"
         # Release and verify it sticks.
-        admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/artifacts/${nuget_id_enc}/release" >/dev/null 2>&1 || true
-        local nuget_after_release
-        nuget_after_release=$(api_jq "/api/v1/artifacts/${nuget_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat: NuGet status CLEAN after release" "CLEAN" "$nuget_after_release"
+        if [ -n "$release_pid" ]; then
+            local nuget_rel
+            nuget_rel=$(e2e_release "${nuget_id_enc}" "$release_pid")
+            if [ -n "$nuget_rel" ]; then
+                log_pass "Typosquat: NuGet per-project release accepted"
+            else
+                log_fail "Typosquat: NuGet per-project release failed"
+            fi
+            local nuget_after_release
+            nuget_after_release=$(api_jq "/api/v1/artifacts/${nuget_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
+            assert_eq "Typosquat: NuGet shared status stays QUARANTINED after per-project release" "QUARANTINED" "$nuget_after_release"
+        else
+            log_skip "Typosquat: NuGet per-project release needs proxy auth"
+        fi
     else
         log_skip "Typosquat: NuGet 'Newtonsoft.Jsom' returned HTTP $nuget_typo_status (skipping override sub-tests)"
     fi
@@ -299,10 +310,20 @@ test_typosquat() {
         maven_status_persist=$(api_jq "/api/v1/artifacts/${maven_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
         assert_eq "Typosquat: Maven 4-segment synthetic row persisted as QUARANTINED" \
             "QUARANTINED" "$maven_status_persist"
-        admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/artifacts/${maven_id_enc}/release" >/dev/null 2>&1 || true
-        local maven_after_release
-        maven_after_release=$(api_jq "/api/v1/artifacts/${maven_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat: Maven status CLEAN after release" "CLEAN" "$maven_after_release"
+        if [ -n "$release_pid" ]; then
+            local maven_rel
+            maven_rel=$(e2e_release "${maven_id_enc}" "$release_pid")
+            if [ -n "$maven_rel" ]; then
+                log_pass "Typosquat: Maven per-project release accepted"
+            else
+                log_fail "Typosquat: Maven per-project release failed"
+            fi
+            local maven_after_release
+            maven_after_release=$(api_jq "/api/v1/artifacts/${maven_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
+            assert_eq "Typosquat: Maven shared status stays QUARANTINED after per-project release" "QUARANTINED" "$maven_after_release"
+        else
+            log_skip "Typosquat: Maven per-project release needs proxy auth"
+        fi
     else
         log_skip "Typosquat: Maven 'com.google.guava:guave' returned HTTP $maven_typo_status"
     fi
@@ -321,10 +342,20 @@ test_typosquat() {
         rubygems_status_persist=$(api_jq "/api/v1/artifacts/${rubygems_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
         assert_eq "Typosquat: RubyGems synthetic row persisted as QUARANTINED" \
             "QUARANTINED" "$rubygems_status_persist"
-        admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/artifacts/${rubygems_id_enc}/release" >/dev/null 2>&1 || true
-        local rubygems_after_release
-        rubygems_after_release=$(api_jq "/api/v1/artifacts/${rubygems_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat: RubyGems status CLEAN after release" "CLEAN" "$rubygems_after_release"
+        if [ -n "$release_pid" ]; then
+            local rubygems_rel
+            rubygems_rel=$(e2e_release "${rubygems_id_enc}" "$release_pid")
+            if [ -n "$rubygems_rel" ]; then
+                log_pass "Typosquat: RubyGems per-project release accepted"
+            else
+                log_fail "Typosquat: RubyGems per-project release failed"
+            fi
+            local rubygems_after_release
+            rubygems_after_release=$(api_jq "/api/v1/artifacts/${rubygems_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
+            assert_eq "Typosquat: RubyGems shared status stays QUARANTINED after per-project release" "QUARANTINED" "$rubygems_after_release"
+        else
+            log_skip "Typosquat: RubyGems per-project release needs proxy auth"
+        fi
     else
         log_skip "Typosquat: RubyGems 'railz' returned HTTP $rubygems_typo_status"
     fi
@@ -346,10 +377,20 @@ test_typosquat() {
         gomod_status_persist=$(api_jq "/api/v1/artifacts/${gomod_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
         assert_eq "Typosquat: gomod synthetic row persisted as QUARANTINED" \
             "QUARANTINED" "$gomod_status_persist"
-        admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/artifacts/${gomod_id_enc}/release" >/dev/null 2>&1 || true
-        local gomod_after_release
-        gomod_after_release=$(api_jq "/api/v1/artifacts/${gomod_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat: gomod status CLEAN after release" "CLEAN" "$gomod_after_release"
+        if [ -n "$release_pid" ]; then
+            local gomod_rel
+            gomod_rel=$(e2e_release "${gomod_id_enc}" "$release_pid")
+            if [ -n "$gomod_rel" ]; then
+                log_pass "Typosquat: gomod per-project release accepted"
+            else
+                log_fail "Typosquat: gomod per-project release failed"
+            fi
+            local gomod_after_release
+            gomod_after_release=$(api_jq "/api/v1/artifacts/${gomod_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
+            assert_eq "Typosquat: gomod shared status stays QUARANTINED after per-project release" "QUARANTINED" "$gomod_after_release"
+        else
+            log_skip "Typosquat: gomod per-project release needs proxy auth"
+        fi
     else
         log_skip "Typosquat: gomod 'github.com/spf13/vipper' returned HTTP $gomod_typo_status"
     fi
@@ -380,10 +421,20 @@ test_typosquat() {
         docker_status_persist=$(api_jq "/api/v1/artifacts/${docker_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
         assert_eq "Typosquat: Docker synthetic row persisted as QUARANTINED" \
             "QUARANTINED" "$docker_status_persist"
-        admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/artifacts/${docker_id_enc}/release" >/dev/null 2>&1 || true
-        local docker_after_release
-        docker_after_release=$(api_jq "/api/v1/artifacts/${docker_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
-        assert_eq "Typosquat: Docker status CLEAN after release" "CLEAN" "$docker_after_release"
+        if [ -n "$release_pid" ]; then
+            local docker_rel
+            docker_rel=$(e2e_release "${docker_id_enc}" "$release_pid")
+            if [ -n "$docker_rel" ]; then
+                log_pass "Typosquat: Docker per-project release accepted"
+            else
+                log_fail "Typosquat: Docker per-project release failed"
+            fi
+            local docker_after_release
+            docker_after_release=$(api_jq "/api/v1/artifacts/${docker_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
+            assert_eq "Typosquat: Docker shared status stays QUARANTINED after per-project release" "QUARANTINED" "$docker_after_release"
+        else
+            log_skip "Typosquat: Docker per-project release needs proxy auth"
+        fi
     else
         log_skip "Typosquat: Docker 'library/nginxx' returned HTTP $docker_typo_status"
     fi

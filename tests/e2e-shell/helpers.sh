@@ -257,3 +257,32 @@ db_exec() {
 db_available() {
     [ "${SGW_DATABASE_BACKEND:-sqlite}" = "postgres" ] && db_exec "SELECT 1" >/dev/null 2>&1
 }
+
+# ---------------------------------------------------------------------------
+# Project helpers (ADR-023: overrides are per project)
+# ---------------------------------------------------------------------------
+# e2e_project_id label — prints the numeric id of the project with this label.
+# Creates the project through the admin API when it does not exist yet.
+# Prints nothing when the project registry is not reachable.
+e2e_project_id() {
+    local label="$1" pid
+    pid=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/projects" 2>/dev/null \
+        | jq -r --arg l "$label" '.projects[]? | select(.label == $l) | .id' | head -n1)
+    if [ -z "$pid" ] || [ "$pid" = "null" ]; then
+        pid=$(admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/projects" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg l "$label" '{label:$l, display_name:$l, description:"e2e"}')" 2>/dev/null \
+            | jq -r '.id // empty')
+    fi
+    [ "$pid" = "null" ] && pid=""
+    echo "$pid"
+}
+
+# e2e_release artifact_id_urlencoded project_id — per-project release of a
+# quarantined artifact. Prints the response body; empty on HTTP error.
+e2e_release() {
+    local id_enc="$1" pid="$2"
+    admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/artifacts/${id_enc}/release" \
+        -H "Content-Type: application/json" \
+        -d "{\"project_id\":${pid}}" 2>/dev/null || echo ""
+}
