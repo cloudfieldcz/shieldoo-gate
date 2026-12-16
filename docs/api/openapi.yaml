@@ -1372,6 +1372,17 @@ paths:
 
         Backs the **Project license overrides** panel on Project Detail (see
         [ADR-008](../adr/ADR-008-license-overrides-per-project.md)).
+
+        `auto_added=true` returns only rows that migration 041 copied into this
+        project (their `reason` ends with
+        `(auto-added to this project by migration 041)`), so an owner can
+        review and revoke copies the project does not need.
+      parameters:
+        - in: query
+          name: auto_added
+          required: false
+          schema: { type: boolean }
+          description: When `true`, return only rows auto-added by migration 041.
       responses:
         "200":
           description: Active + revoked per-project overrides

@@ -381,3 +381,32 @@ func doJSON(t *testing.T, srv *api.Server, method, path string, body any) *httpt
 	require.NoError(t, err)
 	return doRequest(t, srv, method, path, encoded)
 }
+
+func TestListProjectOverrides_AutoAddedFilter_ReturnsOnlyMigrationCopies(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	a := seedProject(t, svc, "acme")
+
+	resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", a),
+		map[string]string{"ecosystem": "npm", "name": "own-pkg", "scope": "package", "kind": "allow", "reason": "own"})
+	require.Equal(t, http.StatusCreated, resp.Code)
+	// A copy written by migration 041 (reason carries the marker).
+	_, err := db.Exec(
+		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
+		 VALUES ('npm', 'copied-pkg', '', 'package', ?, 'allow', ?, 'alice', ?, FALSE)`,
+		a, "manual release"+api.AutoAddedOverrideReasonMarker, time.Now().UTC())
+	require.NoError(t, err)
+
+	var got struct {
+		Items []map[string]any `json:"items"`
+	}
+	resp = doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides?auto_added=true", a), nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &got))
+	require.Len(t, got.Items, 1)
+	assert.Equal(t, "copied-pkg", got.Items[0]["name"])
+	assert.Equal(t, "alice", got.Items[0]["created_by"])
+
+	resp = doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides", a), nil)
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &got))
+	assert.Len(t, got.Items, 2, "no filter returns everything")
+}
