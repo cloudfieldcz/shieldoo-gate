@@ -127,6 +127,30 @@ func TestDockerAdapter_StrictProjectLicense_DoesNotBlockOtherProjects(t *testing
 	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodGet, f.projB), "B stays blocked on a cache hit")
 }
 
+// TestDockerAdapter_StrictProjectLicense_HeadOnCacheHit_Returns403 pins that a
+// manifest HEAD applies the requesting project's license policy on a cache
+// hit exactly like GET does (security invariant 1: every serve path, HEAD or
+// GET). The shared status is CLEAN, so only the project decision blocks B.
+func TestDockerAdapter_StrictProjectLicense_HeadOnCacheHit_Returns403(t *testing.T) {
+	f := setupLicenseDocker(t, nil, nil, strp(`["`+gpl+`"]`))
+
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projA), "A pulls and caches the image")
+	f.seedLicenses(t)
+	var status string
+	require.NoError(t, f.db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = ?`, f.artifact).Scan(&status))
+	require.Equal(t, string(model.StatusClean), status)
+
+	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodGet, f.projB), "GET applies B's license policy")
+	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodHead, f.projB), "HEAD must apply B's license policy like GET")
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodHead, f.projA), "A's HEAD is unaffected")
+
+	var n int
+	require.NoError(t, f.db.QueryRow(
+		`SELECT COUNT(*) FROM audit_log WHERE artifact_id = ? AND event_type = ? AND project_id = ?`,
+		f.artifact, string(model.EventLicenseBlocked), f.projB.ID).Scan(&n))
+	assert.GreaterOrEqual(t, n, 2, "GET and HEAD both write a LICENSE_BLOCKED row for B")
+}
+
 // TestDockerAdapter_GlobalLicenseQuarantine_PermissiveProjectServed pins that
 // a soft license quarantine from the global policy is re-evaluated against the
 // requesting project's own license policy on HEAD and GET.

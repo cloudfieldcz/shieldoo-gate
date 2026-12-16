@@ -1627,6 +1627,13 @@ func (a *DockerAdapter) handleManifestHead(w http.ResponseWriter, r *http.Reques
 
 	// Cache hit: synthesize headers from the stored manifest body.
 	if cachedPath, cacheErr := a.cache.Get(r.Context(), artifactID); cacheErr == nil {
+		// Same project license decision as the GET cache-hit path (security
+		// invariant 1: HEAD and GET must agree). A cache miss is proxied
+		// upstream; the following GET runs the scan pipeline, which applies
+		// the license policy to the fresh SBOM.
+		if adapter.CheckCacheHitLicensePolicy(w, r.Context(), a.policyEng, a.db, artifactID) {
+			return
+		}
 		manifestBytes, readErr := os.ReadFile(cachedPath)
 		if readErr == nil {
 			sum := sha256.Sum256(manifestBytes)

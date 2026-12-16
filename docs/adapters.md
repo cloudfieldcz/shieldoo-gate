@@ -450,7 +450,7 @@ explicitly in config would be the fix, and needs an ADR (it changes the pull pat
 |---|---|---|
 | `GET` | `/v2/` | Version check — responds locally with `Docker-Distribution-API-Version: registry/2.0` |
 | `GET` | `/v2/{name}/manifests/{reference}` | Pull manifest (by tag or digest) — triggers scan pipeline |
-| `HEAD` | `/v2/{name}/manifests/{reference}` | Manifest discovery — required by docker daemon before GET. Cached: returns derived headers (digest, content-type, length) with no body; uncached: proxies HEAD upstream. The follow-up GET runs the scan pipeline. Honors quarantine. |
+| `HEAD` | `/v2/{name}/manifests/{reference}` | Manifest discovery — required by docker daemon before GET. Cached: returns derived headers (digest, content-type, length) with no body; uncached: proxies HEAD upstream. The follow-up GET runs the scan pipeline. Honors quarantine, a project DENY override and, on a cache hit, the project license policy (same 403 as GET). |
 | `GET` | `/v2/{name}/blobs/{digest}` | Pull layer blob — proxied to resolved upstream |
 | `GET` | `/v2/{name}/tags/list` | List a repository's tags — names only, no manifest or blob is served. Internally-pushed namespaces answer from `docker_tags`; every other name is proxied to the resolved upstream. Supports `?n=`/`?last=` paging. |
 | `POST` | `/v2/{name}/blobs/uploads/` | Initiate blob upload (push) — returns 202 with Location header |

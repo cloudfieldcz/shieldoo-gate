@@ -211,7 +211,7 @@ Override names are stored and matched in the ecosystem's canonical form (`scanne
    - soft license quarantine → the project's ALLOW/DENY override decides, otherwise the project's own license policy;
    - other soft quarantine, or `PENDING_SCAN` with a reason → served only with the project's ALLOW override (no DENY);
    - `CLEAN`, or `PENDING_SCAN` without a reason (rescan of a clean artifact) → served (DENY override and project license policy still apply).
-   The Docker manifest HEAD handler also applies a project DENY override.
+   The Docker manifest HEAD handler also applies a project DENY override and, on a cache hit, the same project license decision as GET (`adapter.CheckCacheHitLicensePolicy`, writes `LICENSE_BLOCKED`), so HEAD and GET agree for every project. A cache miss is proxied upstream; the follow-up GET applies the license policy after the scan.
 3. **Hard quarantines hold on a cache miss too.** After the artifact lock and before the upstream fetch, every adapter calls `adapter.RefuseHardQuarantine`. The status upsert never overwrites a hard quarantine.
 4. **Serving through an override is audited.** A serve of a soft-quarantined (or unscanned) artifact through an ALLOW override writes a `SERVED_UNDER_OVERRIDE` audit row with `override_id`, `project_id` and the shared reason. A fresh-scan serve always writes the row. Cache hits write it at most once per hour for each (artifact, project, override), so hot packages and manifests do not add a row per build; the debounce is in memory, per gate replica, and resets on restart.
 
