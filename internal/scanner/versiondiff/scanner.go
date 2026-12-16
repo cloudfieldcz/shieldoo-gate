@@ -43,6 +43,9 @@ const (
 	defaultCircuitBreakerThreshold         = 5
 	defaultCircuitBreakerCooldown          = 60 * time.Second
 	defaultScannerTimeout                  = 55 * time.Second
+	// persistTimeout bounds the idempotency-row INSERT, which runs detached
+	// from the caller's context (see recordVerdict).
+	persistTimeout = 5 * time.Second
 )
 
 type VersionDiffScanner struct {
@@ -62,6 +65,9 @@ type VersionDiffScanner struct {
 	// beforeFlight is a test seam invoked after the idempotency-cache miss and
 	// just before entering flightGroup.Do. nil in production.
 	beforeFlight func()
+	// afterBridge is a test seam invoked inside the flight right after the
+	// bridge call succeeded, before the verdict is recorded. nil in production.
+	afterBridge func()
 }
 
 func NewVersionDiffScanner(db *config.GateDB, cs cache.CacheStore, cfg config.VersionDiffConfig) (*VersionDiffScanner, error) {
@@ -288,6 +294,9 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 		if resp == nil {
 			return nil, fmt.Errorf("unexpected nil response")
 		}
+		if s.afterBridge != nil {
+			s.afterBridge()
+		}
 		mapping := s.mapVerdict(resp)
 		if mapping.scanErr == nil {
 			s.recordVerdict(scanCtx, artifact, prevID, prevVersion, resp, mapping)
@@ -381,9 +390,15 @@ func (s *VersionDiffScanner) recordVerdict(
 	// Persist (skip on SUSPICIOUS→CLEAN downgrade so a future prompt
 	// improvement can re-evaluate without being shadowed by a cached
 	// "downgraded CLEAN" row).
+	// The LLM call is already paid for, so the INSERT must not die with the
+	// leader's request context (client disconnect, scan timeout): otherwise
+	// the next scan of the pair pays for the same call again. Detach from
+	// cancellation but keep a short bound of its own.
 	persisted := false
 	if mapping.persistRow {
-		persisted = s.persistRow(ctx, artifact, prevID, prevVersion, resp, mapping)
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+		persisted = s.persistRow(persistCtx, artifact, prevID, prevVersion, resp, mapping)
+		cancel()
 	}
 
 	// Audit on downgrade only if this flight actually inserted the row (an ON

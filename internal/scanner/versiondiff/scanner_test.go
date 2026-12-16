@@ -829,6 +829,51 @@ func TestScan_LateFollowerAfterFlight_NoSecondBridgeCall(t *testing.T) {
 	assert.Equal(t, scanner.VerdictClean, res.Verdict)
 }
 
+// TestScan_LeaderCtxCancelledAfterBridge_RowStillPersisted: once the bridge
+// (LLM) call has returned, a cancelled leader context (client disconnect)
+// must not drop the idempotency row — otherwise the next scan pays again.
+func TestScan_LeaderCtxCancelledAfterBridge_RowStillPersisted(t *testing.T) {
+	prevContent := []byte("p")
+	prevSHA := sha256Hex(prevContent)
+	mb := &mockBridge{
+		scanFn: func(_ context.Context, _ *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
+			return &pb.DiffScanResponse{
+				Verdict: "CLEAN", Confidence: 0.6,
+				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+			}, nil
+		},
+	}
+	sock := startMockBridge(t, mb)
+	db := newTestDB(t)
+	cs := newFakeCache(t, map[string][]byte{"pypi:x:0.9": prevContent})
+	seedArtifactPair(t, db, "pypi", "x",
+		"pypi:x:1.0", "1.0", "n",
+		"pypi:x:0.9", "0.9", prevSHA, true)
+
+	s, _ := NewVersionDiffScanner(db, cs, defaultCfg(sock))
+	defer s.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.afterBridge = cancel // leader's client disconnects right after the LLM answered
+
+	art := scanner.Artifact{
+		ID: "pypi:x:1.0", Ecosystem: scanner.EcosystemPyPI, Name: "x", Version: "1.0", SHA256: "n",
+	}
+	_, _ = s.Scan(ctx, art)
+
+	var n int
+	require.NoError(t, db.Get(&n,
+		"SELECT COUNT(*) FROM version_diff_results WHERE artifact_id = ?", "pypi:x:1.0"))
+	assert.Equal(t, 1, n, "row must be persisted despite cancelled leader ctx")
+
+	// And the next scan is a cache hit — no second bridge call.
+	s.afterBridge = nil
+	_, err := s.Scan(context.Background(), art)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), mb.calls.Load())
+}
+
 // --- Shadow mode ----------------------------------------------------------
 
 func TestScan_ShadowMode_VerdictForcedClean(t *testing.T) {
