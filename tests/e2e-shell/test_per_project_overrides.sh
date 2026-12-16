@@ -7,7 +7,10 @@
 #                 artifact) does not unblock A — also on the Docker HEAD probe.
 #
 # The ALLOW cases use typosquat names, because the e2e rig has no upstream
-# artifact that the scanners block deterministically. The scanner-verdict path
+# artifact that the scanners block deterministically. Such a name may not
+# exist upstream, so "A passes" means the gate let the request through
+# (2xx, or an upstream 401/404); a gate 403 fails, and a timeout, 5xx or
+# upstream 403 also fails because it does not show the gate decision. The scanner-verdict path
 # (shared QUARANTINED status) is covered in-process by
 # internal/adapter/{docker,pypi}/per_project_override_test.go.
 #
@@ -31,23 +34,39 @@ _ppo_status() {
         -u "${label}:${SGW_PROXY_TOKEN}" "$@" "$url"
 }
 
-_ppo_gate_blocked() {
-    # _ppo_gate_blocked label method url [extra curl args...] → "yes" when the
-    # gate itself refused the request (403 with a gate error body). An
-    # upstream 4xx for a name that does not exist upstream prints "no".
+_ppo_gate_outcome() {
+    # _ppo_gate_outcome label method url [extra curl args...] → one of:
+    #   gate_403     the gate refused the request (403 with a gate error body,
+    #                or any 403 on HEAD, which has no body)
+    #   passed_<c>   the request got past the gate; <c> is the final status.
+    #                404/401 mean the name does not exist (or needs auth)
+    #                upstream — the gate let it through, which is what the
+    #                ALLOW cases check.
+    #   error_<c>    no usable answer (000 timeout, 5xx, upstream 403); the
+    #                gate decision is unknown.
     local label="$1" method="$2" url="$3" body code
     shift 3
     body=$(mktemp)
     code=$(curl -s -o "$body" -w "%{http_code}" --max-time 300 -X "$method" \
         -u "${label}:${SGW_PROXY_TOKEN}" "$@" "$url")
-    if [ "$code" = "403" ] && jq -e '.error == "blocked" or .error == "quarantined"' <"$body" >/dev/null 2>&1; then
-        echo "yes"
-    elif [ "$method" = "HEAD" ] && [ "$code" = "403" ]; then
-        echo "yes"
+    if [ "$code" = "403" ] && { [ "$method" = "HEAD" ] || jq -e '.error == "blocked" or .error == "quarantined"' <"$body" >/dev/null 2>&1; }; then
+        echo "gate_403"
+    elif [[ "$code" =~ ^(2..|3..|401|404)$ ]]; then
+        echo "passed_${code}"
     else
-        echo "no"
+        echo "error_${code}"
     fi
     rm -f "$body"
+}
+
+_ppo_assert_passed() {
+    # _ppo_assert_passed name outcome → pass only when the gate let the
+    # request through (see _ppo_gate_outcome).
+    local name="$1" outcome="$2"
+    case "$outcome" in
+        passed_*) log_pass "${name} (${outcome})" ;;
+        *) log_fail "${name}: expected the gate to pass, got ${outcome}" ;;
+    esac
 }
 
 test_per_project_overrides() {
@@ -85,14 +104,14 @@ test_per_project_overrides() {
     if [ -n "$id" ]; then
         created_ids+=("$id")
         local pb_code
-        pb_code=$(_ppo_status "$label_b" GET "$pypi_typo_url")
-        if [ "$pb_code" != "403" ]; then
-            log_skip "PyPI allow: typosquat pre-scan did not block B (HTTP ${pb_code}); scanner off?"
+        pb_code=$(_ppo_gate_outcome "$label_b" GET "$pypi_typo_url")
+        if [ "$pb_code" != "gate_403" ]; then
+            log_skip "PyPI allow: typosquat pre-scan did not block B (${pb_code}); scanner off?"
         else
-            log_pass "PyPI allow: B is blocked"
-            assert_eq "PyPI allow: A passes the gate" "no" "$(_ppo_gate_blocked "$label_a" GET "$pypi_typo_url")"
-            assert_eq "PyPI allow: B still blocked after A's request" "403" "$(_ppo_status "$label_b" GET "$pypi_typo_url")"
-            assert_eq "PyPI allow: A keeps access after B was blocked" "no" "$(_ppo_gate_blocked "$label_a" GET "$pypi_typo_url")"
+            log_pass "PyPI allow: B is blocked by the gate"
+            _ppo_assert_passed "PyPI allow: A passes the gate" "$(_ppo_gate_outcome "$label_a" GET "$pypi_typo_url")"
+            assert_eq "PyPI allow: B still blocked after A's request" "gate_403" "$(_ppo_gate_outcome "$label_b" GET "$pypi_typo_url")"
+            _ppo_assert_passed "PyPI allow: A keeps access after B was blocked" "$(_ppo_gate_outcome "$label_a" GET "$pypi_typo_url")"
         fi
     else
         log_fail "PyPI allow: override create failed"
@@ -129,14 +148,14 @@ test_per_project_overrides() {
     if [ -n "$id" ]; then
         created_ids+=("$id")
         local db_code
-        db_code=$(_ppo_status "$label_b" GET "$nginxx_url")
-        if [ "$db_code" != "403" ]; then
-            log_skip "Docker allow: typosquat pre-scan did not block B (HTTP ${db_code}); scanner off?"
+        db_code=$(_ppo_gate_outcome "$label_b" GET "$nginxx_url")
+        if [ "$db_code" != "gate_403" ]; then
+            log_skip "Docker allow: typosquat pre-scan did not block B (${db_code}); scanner off?"
         else
-            log_pass "Docker allow: B is blocked"
-            assert_eq "Docker allow: A passes the gate" "no" "$(_ppo_gate_blocked "$label_a" GET "$nginxx_url")"
-            assert_eq "Docker allow: B still blocked after A's request" "403" "$(_ppo_status "$label_b" GET "$nginxx_url")"
-            assert_eq "Docker allow: A keeps access after B was blocked (#383)" "no" "$(_ppo_gate_blocked "$label_a" GET "$nginxx_url")"
+            log_pass "Docker allow: B is blocked by the gate"
+            _ppo_assert_passed "Docker allow: A passes the gate" "$(_ppo_gate_outcome "$label_a" GET "$nginxx_url")"
+            assert_eq "Docker allow: B still blocked after A's request" "gate_403" "$(_ppo_gate_outcome "$label_b" GET "$nginxx_url")"
+            _ppo_assert_passed "Docker allow: A keeps access after B was blocked (#383)" "$(_ppo_gate_outcome "$label_a" GET "$nginxx_url")"
         fi
     else
         log_fail "Docker allow: override create failed"
