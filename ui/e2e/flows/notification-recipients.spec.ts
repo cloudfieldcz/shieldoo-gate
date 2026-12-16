@@ -1,9 +1,11 @@
 import { test, expect, type Page } from '@playwright/test'
 
 // Per-project notification recipients on /projects/:id (Vulnerabilities tab). The
-// project and recipient endpoints are mocked with page.route so the spec covers the
-// UI side only (what it shows and what it sends); validation and persistence are
-// covered by the Go tests in internal/api and internal/notification.
+// endpoints are mocked with page.route: the deterministic test gate has no SMTP, so
+// delivery_enabled=true is unreachable there, and mutating the shared default project
+// would leak into other specs. The spec covers the UI side only (what it shows and
+// what it sends); validation and persistence are covered by the Go tests in
+// internal/api and internal/notification.
 
 const PROJECT = {
   id: 42,
