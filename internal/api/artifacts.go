@@ -468,6 +468,22 @@ func (s *Server) handleRescanArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
+	// A later scan must not overwrite a hard quarantine (ADR-023).
+	var curStatus, curReason sql.NullString
+	err := s.db.QueryRowContext(r.Context(),
+		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
+	).Scan(&curStatus, &curReason)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusServiceUnavailable, "failed to read artifact status")
+		return
+	}
+	if curStatus.String == string(model.StatusQuarantined) && model.IsHardQuarantine(curReason.String) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  "hard_quarantine",
+			"reason": curReason.String,
+		})
+		return
+	}
 
 	tx, err := s.db.BeginTxx(r.Context(), nil)
 	if err != nil {
@@ -531,6 +547,22 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	}
 	if count == 0 {
 		writeError(w, http.StatusNotFound, "artifact not found")
+		return
+	}
+	// A later scan must not overwrite a hard quarantine (ADR-023).
+	var curStatus, curReason sql.NullString
+	err := s.db.QueryRowContext(r.Context(),
+		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
+	).Scan(&curStatus, &curReason)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusServiceUnavailable, "failed to read artifact status")
+		return
+	}
+	if curStatus.String == string(model.StatusQuarantined) && model.IsHardQuarantine(curReason.String) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  "hard_quarantine",
+			"reason": curReason.String,
+		})
 		return
 	}
 
@@ -629,15 +661,19 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		curStatus  sql.NullString
 		quarReason sql.NullString
 	)
-	_ = s.db.QueryRowContext(r.Context(),
+	err = s.db.QueryRowContext(r.Context(),
 		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
 	).Scan(&curStatus, &quarReason)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusServiceUnavailable, "failed to read artifact status")
+		return
+	}
 	if curStatus.String == string(model.StatusQuarantined) && model.IsHardQuarantine(quarReason.String) {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":  "hard_quarantine",
 			"reason": quarReason.String,
 			"next_action": map[string]string{
-				"hint": "a hard quarantine blocks every project; rescan the artifact (POST /api/v1/artifacts/{id}/rescan) or delete it",
+				"hint": "a hard quarantine blocks every project and cannot be released or rescanned; delete the artifact to re-fetch it",
 			},
 		})
 		return

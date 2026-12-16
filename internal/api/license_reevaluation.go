@@ -23,7 +23,7 @@ var licenseReEvalMu sync.Mutex
 // rows with this prefix are eligible for automatic release when the policy
 // changes back to allow the license. Scanner-originated quarantines MUST NOT
 // be released by license policy changes.
-const licenseQuarantineReasonPrefix = "license policy:"
+const licenseQuarantineReasonPrefix = model.SoftLicenseQuarantinePrefix
 
 // triggerLicenseReEvaluation asynchronously re-evaluates all CLEAN artifacts
 // with SBOM metadata against the current license policy. Artifacts with

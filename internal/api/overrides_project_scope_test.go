@@ -68,7 +68,7 @@ func TestHandleCreateOverride_WithProject_CreatesProjectRowAndKeepsStatus(t *tes
 	srv, db := newTestServer(t)
 	pid := insertProjectRow(t, db, "team-a")
 	insertTestArtifact(t, db, "pypi:requests:2.32.3", "pypi", "requests", "2.32.3")
-	insertQuarantinedStatus(t, db, "pypi:requests:2.32.3", "verdict MALICIOUS meets block threshold")
+	insertQuarantinedStatus(t, db, "pypi:requests:2.32.3", "soft quarantine: verdict MALICIOUS meets block threshold")
 
 	resp := doJSON(t, srv, http.MethodPost, "/api/v1/overrides", map[string]any{
 		"project_id": pid, "ecosystem": "pypi", "name": "requests", "version": "2.32.3", "scope": "version", "reason": "fp",
@@ -140,7 +140,7 @@ func TestHandleCreateArtifactOverride_WithProject_KeepsSharedStatus(t *testing.T
 	srv, db := newTestServer(t)
 	pid := insertProjectRow(t, db, "team-a")
 	insertTestArtifact(t, db, "pypi:requests:2.32.3", "pypi", "requests", "2.32.3")
-	insertQuarantinedStatus(t, db, "pypi:requests:2.32.3", "verdict MALICIOUS meets block threshold")
+	insertQuarantinedStatus(t, db, "pypi:requests:2.32.3", "soft quarantine: verdict MALICIOUS meets block threshold")
 
 	resp := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/pypi:requests:2.32.3/override", map[string]any{
 		"project_id": pid, "reason": "fp", "scope": "version",
@@ -156,7 +156,7 @@ func TestHandleCreateArtifactOverride_WithProject_KeepsSharedStatus(t *testing.T
 func TestHandleReleaseArtifact_MissingProject_Returns400(t *testing.T) {
 	srv, db := newTestServer(t)
 	insertTestArtifact(t, db, "pypi:evil:0.1.0", "pypi", "evil", "0.1.0")
-	insertQuarantinedStatus(t, db, "pypi:evil:0.1.0", "verdict MALICIOUS meets block threshold")
+	insertQuarantinedStatus(t, db, "pypi:evil:0.1.0", "soft quarantine: verdict MALICIOUS meets block threshold")
 
 	resp := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/pypi:evil:0.1.0/release", nil)
 	assert.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
@@ -168,7 +168,7 @@ func TestHandleReleaseArtifact_SoftQuarantine_CreatesProjectOverrideKeepsStatus(
 	srv, db := newTestServer(t)
 	pid := insertProjectRow(t, db, "team-a")
 	insertTestArtifact(t, db, "pypi:evil:0.1.0", "pypi", "evil", "0.1.0")
-	insertQuarantinedStatus(t, db, "pypi:evil:0.1.0", "verdict MALICIOUS meets block threshold")
+	insertQuarantinedStatus(t, db, "pypi:evil:0.1.0", "soft quarantine: verdict MALICIOUS meets block threshold")
 
 	resp := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/pypi:evil:0.1.0/release", map[string]any{"project_id": pid})
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
@@ -215,7 +215,7 @@ func TestHandleReleaseArtifact_HardQuarantine_Returns409(t *testing.T) {
 func TestHandleQuarantineArtifact_OverwritesReasonWithManualMarker(t *testing.T) {
 	srv, db := newTestServer(t)
 	insertTestArtifact(t, db, "pypi:evil:0.1.0", "pypi", "evil", "0.1.0")
-	insertQuarantinedStatus(t, db, "pypi:evil:0.1.0", "verdict MALICIOUS meets block threshold")
+	insertQuarantinedStatus(t, db, "pypi:evil:0.1.0", "soft quarantine: verdict MALICIOUS meets block threshold")
 
 	resp := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/pypi:evil:0.1.0/quarantine", nil)
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())

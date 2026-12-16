@@ -8,7 +8,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
-// handleRescanQuarantined moves all QUARANTINED artifacts to PENDING_SCAN.
+// handleRescanQuarantined moves all soft-quarantined artifacts to PENDING_SCAN.
 // POST /api/v1/admin/rescan-quarantined
 func (s *Server) handleRescanQuarantined(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
@@ -16,7 +16,8 @@ func (s *Server) handleRescanQuarantined(w http.ResponseWriter, r *http.Request)
 	// Count quarantined artifacts first.
 	var count int
 	if err := s.db.QueryRowContext(r.Context(),
-		`SELECT COUNT(*) FROM artifact_status WHERE status = 'QUARANTINED'`,
+		`SELECT COUNT(*) FROM artifact_status WHERE status = 'QUARANTINED' AND quarantine_reason LIKE ?`,
+		model.SQLSoftQuarantineLike,
 	).Scan(&count); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to count quarantined artifacts")
 		return
@@ -30,10 +31,11 @@ func (s *Server) handleRescanQuarantined(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Update all QUARANTINED to PENDING_SCAN.
+	// Queue soft quarantines only: a later scan must not overwrite a hard
+	// quarantine (ADR-023).
 	_, err := s.db.ExecContext(r.Context(),
-		`UPDATE artifact_status SET status = 'PENDING_SCAN', rescan_due_at = ? WHERE status = 'QUARANTINED'`,
-		now)
+		`UPDATE artifact_status SET status = 'PENDING_SCAN', rescan_due_at = ? WHERE status = 'QUARANTINED' AND quarantine_reason LIKE ?`,
+		now, model.SQLSoftQuarantineLike)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to queue rescans")
 		return

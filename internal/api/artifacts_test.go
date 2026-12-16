@@ -129,7 +129,7 @@ func TestHandleRelease_ScopedNpmPackage_OverrideUsesOriginalName(t *testing.T) {
 
 	router := srv.Routes()
 
-	insertQuarantinedStatus(t, db, "npm:remix-run_router:1.16.1", "typosquat: suspicious name")
+	insertQuarantinedStatus(t, db, "npm:remix-run_router:1.16.1", "soft quarantine: typosquat: suspicious name")
 	pid := insertProjectRow(t, db, "team-a")
 
 	// Release — this should create override with original name "@remix-run/router"
@@ -154,7 +154,7 @@ func TestHandleRelease_TyposquatPlaceholder_CreatesPackageScopeOverride(t *testi
 	// Synthetic typosquat-block artifact: version="*" indicates a name-only block.
 	insertTestArtifact(t, db, "npm:lodsah:*", "npm", "lodsah", "*")
 
-	insertQuarantinedStatus(t, db, "npm:lodsah:*", "typosquat: suspicious name")
+	insertQuarantinedStatus(t, db, "npm:lodsah:*", "soft quarantine: typosquat: suspicious name")
 	pid := insertProjectRow(t, db, "team-a")
 	router := srv.Routes()
 
@@ -193,7 +193,7 @@ func TestHandleRelease_4SegmentMavenID_OK(t *testing.T) {
 
 	router := srv.Routes()
 
-	insertQuarantinedStatus(t, db, "maven:com.google.guava:guave:*", "typosquat: suspicious name")
+	insertQuarantinedStatus(t, db, "maven:com.google.guava:guave:*", "soft quarantine: typosquat: suspicious name")
 	pid := insertProjectRow(t, db, "team-a")
 
 	// Release: must round-trip the encoded ID and create a package-scoped
@@ -229,7 +229,7 @@ func TestHandleRelease_GoModSlashID_OK(t *testing.T) {
 	// Encoded form: go:github.com%2Fspf13%2Fvipper:%2A
 	encodedID := "go:github.com%2Fspf13%2Fvipper:%2A"
 
-	insertQuarantinedStatus(t, db, "go:github.com/spf13/vipper:*", "typosquat: suspicious name")
+	insertQuarantinedStatus(t, db, "go:github.com/spf13/vipper:*", "soft quarantine: typosquat: suspicious name")
 	pid := insertProjectRow(t, db, "team-a")
 
 	relReq := releaseRequest(t, "/api/v1/artifacts/"+encodedID+"/release", pid)
@@ -538,7 +538,7 @@ func TestHandleListArtifacts_OrderByName_ReturnsAlphabetical(t *testing.T) {
 func TestHandleReleaseArtifact_LicenseBlocked_ReleasesPerProject(t *testing.T) {
 	srv, db := newTestServer(t)
 	insertTestArtifact(t, db, "npm:gpltool:1.0", "npm", "gpltool", "1.0")
-	insertQuarantinedStatus(t, db, "npm:gpltool:1.0", "license policy: GPL-3.0-only blocked")
+	insertQuarantinedStatus(t, db, "npm:gpltool:1.0", "soft quarantine: license policy: GPL-3.0-only blocked")
 	pid := insertProjectRow(t, db, "team-a")
 
 	rec := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/npm:gpltool:1.0/release", map[string]any{"project_id": pid})
