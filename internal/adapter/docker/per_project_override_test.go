@@ -195,3 +195,24 @@ func TestDockerAdapter_CachedScanPending_Returns503WithRetryAfter(t *testing.T) 
 	}
 	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA), "the ALLOW override owner is served")
 }
+
+// TestDockerAdapter_CachedScanPending_DenyReturns403 pins that a project DENY
+// override on a scan-pending manifest answers 403 on HEAD and GET, not 503.
+func TestDockerAdapter_CachedScanPending_DenyReturns403(t *testing.T) {
+	f := setupTwoProjectDockerWith(t, scanner.VerdictClean, policy.OverrideKindAllow)
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA))
+	_, err := f.db.Exec(`UPDATE artifact_status SET status = ?, quarantine_reason = ? WHERE artifact_id = ?`,
+		string(model.StatusPendingScan), model.ScanUnavailableReason, f.artifact)
+	require.NoError(t, err)
+	_, err = f.db.Exec(`UPDATE policy_overrides SET kind = 'deny'`)
+	require.NoError(t, err)
+
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		req := httptest.NewRequest(method, "/v2/library/flagged/manifests/1.0", nil)
+		req = req.WithContext(project.WithContext(req.Context(), f.projectA))
+		w := httptest.NewRecorder()
+		f.adapter.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, method)
+		assert.Empty(t, w.Header().Get("Retry-After"), method)
+	}
+}

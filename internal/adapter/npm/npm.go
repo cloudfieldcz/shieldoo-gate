@@ -276,7 +276,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			adapter.WriteQuarantineRefusal(w, a.policyEngine, artifactID, status)
+			adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification — FAIL-CLOSED.
@@ -337,7 +337,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			adapter.WriteQuarantineRefusal(w, a.policyEngine, artifactID, status)
+			adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.

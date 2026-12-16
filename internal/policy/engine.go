@@ -362,6 +362,13 @@ func (e *Engine) HasOverride(ctx context.Context, ecosystem scanner.Ecosystem, n
 	return id, true
 }
 
+// OnScanError returns the configured policy.on_scan_error mode. Thread-safe.
+func (e *Engine) OnScanError() ScanErrorMode {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg.OnScanError
+}
+
 // RetryAfter returns the configured Retry-After hint for pull-path 503
 // responses. Thread-safe.
 func (e *Engine) RetryAfter() time.Duration {

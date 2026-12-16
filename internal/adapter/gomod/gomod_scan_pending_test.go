@@ -41,7 +41,7 @@ func (c *oneEntryCache) Stats(context.Context) (cache.CacheStats, error) {
 
 // cachedGoModule returns a go adapter whose cache already holds
 // example.com/m@v1.0.0 with the given shared status.
-func cachedGoModule(t *testing.T, status model.Status, reason string) *gomod.GoModAdapter {
+func cachedGoModule(t *testing.T, status model.Status, reason string, mode policy.ScanErrorMode) *gomod.GoModAdapter {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("a cache hit must not reach upstream")
@@ -62,12 +62,12 @@ func cachedGoModule(t *testing.T, status model.Status, reason string) *gomod.GoM
 	_, err = db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason) VALUES (?, ?, ?)`, id, string(status), reason)
 	require.NoError(t, err)
 
-	eng := policy.NewEngine(policy.EngineConfig{RetryAfter: 30 * time.Second}, db)
+	eng := policy.NewEngine(policy.EngineConfig{RetryAfter: 30 * time.Second, OnScanError: mode}, db)
 	return gomod.NewGoModAdapter(db, cacheStore, scanner.NewEngine(nil, time.Second, 0), eng, config.UpstreamSet{Default: upstream.URL})
 }
 
 func TestGoModAdapter_CachedScanPending_Returns503WithRetryAfter(t *testing.T) {
-	a := cachedGoModule(t, model.StatusPendingScan, model.ScanUnavailableReason)
+	a := cachedGoModule(t, model.StatusPendingScan, model.ScanUnavailableReason, policy.ScanErrorModeQuarantine)
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/v1.0.0.zip", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
@@ -75,7 +75,17 @@ func TestGoModAdapter_CachedScanPending_Returns503WithRetryAfter(t *testing.T) {
 }
 
 func TestGoModAdapter_CachedSoftQuarantine_Returns410(t *testing.T) {
-	a := cachedGoModule(t, model.StatusQuarantined, model.SoftReason("verdict MALICIOUS meets block threshold"))
+	a := cachedGoModule(t, model.StatusQuarantined, model.SoftReason("verdict MALICIOUS meets block threshold"), policy.ScanErrorModeQuarantine)
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/v1.0.0.zip", nil))
+	assert.Equal(t, http.StatusGone, w.Code)
+	assert.Empty(t, w.Header().Get("Retry-After"))
+}
+
+// Under on_scan_error=block a fresh pull of an unscannable module is a block,
+// so the cache hit on a scan-pending row answers the Go block status too.
+func TestGoModAdapter_CachedScanPendingBlockMode_Returns410(t *testing.T) {
+	a := cachedGoModule(t, model.StatusPendingScan, model.ScanUnavailableReason, policy.ScanErrorModeBlock)
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/example.com/m/@v/v1.0.0.zip", nil))
 	assert.Equal(t, http.StatusGone, w.Code)
