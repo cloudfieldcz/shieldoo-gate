@@ -40,9 +40,9 @@ func TestPackageRefFromPURL_UnsupportedOrInvalid_ReturnsFalse(t *testing.T) {
 		"not-a-purl",
 		"pkg:deb/debian/openssl@3.0.11",
 		"pkg:oci/alpine@sha256%3Aabc",
-		"pkg:pypi/requests",       // no version
+		"pkg:pypi/requests",         // no version
 		"pkg:maven/commons-lang3@1", // no namespace
-		"pkg:npm/%zz@1",           // bad escape
+		"pkg:npm/%zz@1",             // bad escape
 	} {
 		_, ok := component.PackageRefFromPURL(p)
 		assert.False(t, ok, p)

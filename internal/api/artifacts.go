@@ -16,6 +16,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
@@ -80,6 +81,9 @@ type artifactResponse struct {
 	IsAttestation  *bool                  `json:"is_attestation,omitempty"`
 	MediaType      string                 `json:"media_type,omitempty"`
 	LayerCount     *int                   `json:"layer_count,omitempty"`
+	// Components whose latest SBOM scan lists this exact package version.
+	// Informational; empty for projects without vulnerability scans.
+	Components []component.ComponentRef `json:"components,omitempty"`
 }
 
 // artifactID extracts and URL-decodes the {id} route parameter.
@@ -153,7 +157,8 @@ func escapeLike(s string) string {
 }
 
 // handleListArtifacts handles GET /api/v1/artifacts.
-// Supports filtering by ecosystem, status, name (substring), version (substring).
+// Supports filtering by ecosystem, status, name (substring), version (substring)
+// and component_id (artifacts listed in that component's latest SBOM).
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	page, perPage := parsePagination(r.URL.Query())
 	offset := (page - 1) * perPage
@@ -177,6 +182,20 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	// Build dynamic WHERE clause.
 	conditions := []string{}
 	args := []any{}
+
+	if raw := r.URL.Query().Get("component_id"); raw != "" {
+		componentID, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || componentID <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid component_id")
+			return
+		}
+		// Same match key as component.NormalizePackageRef: artifacts.name is
+		// stored PEP 503-canonical for pypi, so LOWER() is sufficient here.
+		conditions = append(conditions, `EXISTS (SELECT 1 FROM component_packages cp
+			WHERE cp.component_id = ? AND cp.ecosystem = a.ecosystem
+			  AND cp.name = LOWER(a.name) AND cp.version = a.version)`)
+		args = append(args, componentID)
+	}
 
 	if ecosystem != "" {
 		conditions = append(conditions, "a.ecosystem = ?")
@@ -307,6 +326,21 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 					items[i].Licenses = lics
 				}
 			}
+		}
+	}
+
+	// Batch-load owning components for the visible page (one query).
+	if len(items) > 0 {
+		refs := make([]component.PackageRef, len(items))
+		for i := range items {
+			refs[i] = component.NormalizePackageRef(items[i].Ecosystem, items[i].Name, items[i].Version)
+		}
+		byRef, cErr := component.NewStore(s.db).ComponentsForPackages(r.Context(), refs)
+		if cErr != nil {
+			log.Warn().Err(cErr).Msg("artifacts: component lookup failed")
+		}
+		for i := range items {
+			items[i].Components = byRef[refs[i]]
 		}
 	}
 
