@@ -15,6 +15,8 @@ import { test, expect, request as playwrightRequest, type APIRequestContext, typ
 //
 // Environment:
 //   SGW_UI_E2E_PROXY          any value enables the spec
+//   SGW_UI_E2E_PROXY_AUTH     any value: proxy_auth MUST be on (run-proxy.sh
+//                             sets it), so the proxy checks cannot be skipped
 //   PLAYWRIGHT_BASE_URL       admin UI/API (also the page baseURL)
 //   PLAYWRIGHT_ADMIN_URL      admin API override (default: PLAYWRIGHT_BASE_URL)
 //   PLAYWRIGHT_NPM_PROXY_URL  npm proxy port (default http://localhost:4873)
@@ -125,6 +127,9 @@ test.beforeAll(async () => {
   const anon = await playwrightRequest.newContext()
   proxyAuthOn = (await anon.get(`${NPM_PROXY}/${TYPO_NAME}`)).status() === 401
   await anon.dispose()
+  if (process.env.SGW_UI_E2E_PROXY_AUTH) {
+    expect(proxyAuthOn, 'SGW_UI_E2E_PROXY_AUTH is set, so the proxy must answer an anonymous request with 401').toBe(true)
+  }
 
   projectA = await createProject(LABEL_A)
   projectB = await createProject(LABEL_B)
@@ -230,8 +235,7 @@ test('release dialog allows the typosquat for one project only', async ({ page }
     return
   }
   const a = await proxyFetch(LABEL_A, TYPO_NAME)
-  expect(a.gateBlock, `project A should pass after its release, got HTTP ${a.status}`).toBe(false)
-  expect(a.status, 'project A must authenticate').not.toBe(401)
+  expect(a.status, `project A should be served after its release (gate block: ${a.gateBlock})`).toBe(200)
   const b = await proxyFetch(LABEL_B, TYPO_NAME)
   expect(b.gateBlock, `project B must stay blocked, got HTTP ${b.status}`).toBe(true)
 })
@@ -279,7 +283,7 @@ test('a deny override in the project refuses the release with 409', async ({ pag
 
   if (!proxyAuthOn) return
   expect((await proxyFetch(LABEL_B, TYPO_NAME)).gateBlock, 'B is denied').toBe(true)
-  expect((await proxyFetch(LABEL_A, TYPO_NAME)).gateBlock, "B's deny does not touch A").toBe(false)
+  expect((await proxyFetch(LABEL_A, TYPO_NAME)).status, "B's deny does not touch A: A is served").toBe(200)
 })
 
 test('a hard quarantine cannot be released', async ({ page }) => {

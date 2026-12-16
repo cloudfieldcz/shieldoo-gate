@@ -58,6 +58,7 @@ docker run --rm \
   -e PLAYWRIGHT_PROXY_TOKEN="${SGW_PROXY_TOKEN}" \
   -e PLAYWRIGHT_ADMIN_TOKEN="${SGW_PROXY_TOKEN}" \
   -e SGW_UI_E2E_PROXY=1 \
+  -e SGW_UI_E2E_PROXY_AUTH=1 \
   -e CI=1 \
   "${PW_IMAGE}" \
   bash -lc "npm ci && npx playwright test e2e/typosquat-override.spec.ts"
