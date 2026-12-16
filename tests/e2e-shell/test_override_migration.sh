@@ -71,7 +71,7 @@ test_override_migration() {
     local n1="axois" n2="expresss" n4="chalkk" n7="momnet"
     local sfx
     sfx=$(date +%s)
-    local n3="e2e-mig-n3-${sfx}" n5="e2e-mig-n5-${sfx}" n6="e2e-mig-n6-${sfx}"
+    local n3="e2e-mig-n3-${sfx}" n5="e2e-mig-n5-${sfx}" n6="e2e-mig-n6-${sfx}" n8="e2e-mig-n8-${sfx}"
     local n
     for n in "$n1" "$n2" "$n4" "$n7"; do
         if [ "$(e2e_gate_outcome "$l1" GET "${E2E_NPM_URL}/${n}")" != "gate_block" ]; then
@@ -91,6 +91,8 @@ test_override_migration() {
     _mig_seed_override NULL "$n6" deny NULL FALSE "global deny" >/dev/null
     _mig_seed_override NULL "$n7" allow NULL FALSE "global allow n7" >/dev/null
     _mig_seed_override "$p3" "$n7" deny NULL FALSE "p3 deny n7" >/dev/null
+    _mig_seed_override NULL "$n8" allow NULL FALSE "global allow n8" >/dev/null
+    _mig_seed_override "$p1" "$n8" allow "NOW() - INTERVAL '1 hour'" FALSE "p1 allow n8 expired" >/dev/null
 
     # Before the migration a global row matches nothing (ADR-023).
     e2e_assert_blocked "Migration 041: before: a global ALLOW does not apply to P1" \
@@ -124,6 +126,13 @@ test_override_migration() {
         "$(db_exec "SELECT COUNT(*) FROM policy_overrides WHERE project_id = ${p2} AND name = '${n3}' AND revoked = TRUE AND reason LIKE '%(revoked by migration 041: expires before the copied override)'")"
     assert_eq "Migration 041: P2 holds the 2-day copy of '${n3}'" "1" \
         "$(db_exec "SELECT COUNT(*) FROM policy_overrides WHERE project_id = ${p2} AND name = '${n3}' AND revoked = FALSE AND expires_at > NOW() + INTERVAL '1 day'")"
+
+    # N8 — own ALLOW that expired but was never revoked still holds the
+    # unique active slot; it is revoked so the global copy can take its place.
+    assert_eq "Migration 041: P1's expired own ALLOW '${n8}' revoked with the reason suffix" "1" \
+        "$(db_exec "SELECT COUNT(*) FROM policy_overrides WHERE project_id = ${p1} AND name = '${n8}' AND revoked = TRUE AND reason = 'p1 allow n8 expired (revoked by migration 041: expired, replaced by copy)'")"
+    assert_eq "Migration 041: P1 holds an active non-expiring copy of '${n8}'" "1" \
+        "$(db_exec "SELECT COUNT(*) FROM policy_overrides WHERE project_id = ${p1} AND name = '${n8}' AND revoked = FALSE AND expires_at IS NULL AND reason = 'global allow n8 ${_MIG_MARKER}'")"
 
     # N4/N5/N6 — revoked, expired and DENY rows are never copied.
     assert_eq "Migration 041: revoked global ALLOW '${n4}' not copied" "0" \
