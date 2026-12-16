@@ -555,7 +555,11 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
+		if err := a.commitPushedManifest(repo.ID, ref, artifactID, manifestDigest, body, scanArtifact, pushStatus, pushReason, pushAt, scanResults); err != nil {
+			log.Error().Err(err).Str("artifact", artifactID).Msg("docker push: failed to commit manifest")
+			http.Error(w, "failed to record manifest", http.StatusInternalServerError)
+			return
+		}
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -563,8 +567,6 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 			UserAgent:  r.UserAgent(),
 			Reason:     policyResult.Reason,
 		})
-		_ = UpsertTag(a.db, repo.ID, ref, manifestDigest, artifactID)
-		a.recordManifestBlobRefs(repo.ID, artifactID, manifestDigest, body)
 
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
 		w.Header().Set("Docker-Content-Digest", manifestDigest)
@@ -573,14 +575,50 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Allow — persist artifact as clean and create/update tag.
-	_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
-	_ = UpsertTag(a.db, repo.ID, ref, manifestDigest, artifactID)
-	a.recordManifestBlobRefs(repo.ID, artifactID, manifestDigest, body)
+	// Allow — record refs, status and tag (commitPushedManifest).
+	if err := a.commitPushedManifest(repo.ID, ref, artifactID, manifestDigest, body, scanArtifact, pushStatus, pushReason, pushAt, scanResults); err != nil {
+		log.Error().Err(err).Str("artifact", artifactID).Msg("docker push: failed to commit manifest")
+		http.Error(w, "failed to record manifest", http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Docker-Content-Digest", manifestDigest)
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/manifests/%s", name, ref))
 	w.WriteHeader(http.StatusCreated)
+}
+
+// commitPushedManifest records an allowed pushed manifest: its layer refs, its
+// artifact + shared status, then the tag. Any failure aborts the push (the
+// caller answers 500) and every intermediate state fails closed:
+//   - A clean shared status: refs are replaced first. Until the status is
+//     written they sit under the previous status of the tag's artifact id;
+//     when that was blocking, the new layers stay blocked. The old
+//     manifest's layers leave the ref set before the status can turn clean
+//     (#414).
+//   - A non-clean shared status (served to the pushing project through an
+//     ALLOW override): the blocking status is written first, so the new refs
+//     never sit under a previous clean status.
+//
+// The tag moves last, so a failure leaves it on the old manifest.
+func (a *DockerAdapter) commitPushedManifest(repoID int64, ref, artifactID, manifestDigest string, body []byte, sa scanner.Artifact, status model.Status, reason string, at *time.Time, scanResults []scanner.ScanResult) error {
+	refs := append(parseManifestBlobDigests(body), manifestDigest)
+	persist := func() error {
+		return a.persistArtifact(artifactID, sa, sa.SHA256, body, status, reason, at, scanResults)
+	}
+	recordRefs := func() error { return RecordBlobRefs(a.db, repoID, artifactID, refs) }
+	steps := []func() error{recordRefs, persist}
+	if status != model.StatusClean {
+		steps = []func() error{persist, recordRefs}
+	}
+	for _, step := range steps {
+		if err := step(); err != nil {
+			return fmt.Errorf("docker push: committing %s: %w", artifactID, err)
+		}
+	}
+	if err := UpsertTag(a.db, repoID, ref, manifestDigest, artifactID); err != nil {
+		return fmt.Errorf("docker push: tagging %s: %w", artifactID, err)
+	}
+	return nil
 }
 
 // writeManifestBlobUnknown answers a manifest PUT that references a blob not

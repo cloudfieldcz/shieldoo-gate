@@ -112,3 +112,40 @@ func TestDockerPushBlobHead_InvalidName_Returns400(t *testing.T) {
 	w := f.serve(t, http.MethodHead, "/v2/myteam/My..App/blobs/"+f.layer, nil, nil)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
+
+// Round 1, important 1: when recording the new manifest's layer refs fails,
+// the push fails and nothing moves — the old (soft-quarantined) manifest's
+// layers must not end up under a CLEAN status.
+func TestDockerPushTagMove_RecordRefsFails_Returns500AndOldLayersStayBlocked(t *testing.T) {
+	f := setupPushedImage(t)
+	f.setStatus(t, model.StatusQuarantined, model.SoftReason("flagged"))
+	newLayer := f.uploadBlob(t, "myteam/myapp", []byte("replacement layer"))
+	_, err := f.db.Exec(`CREATE TRIGGER fail_blob_refs BEFORE INSERT ON docker_blob_refs BEGIN SELECT RAISE(ABORT, 'injected'); END`)
+	require.NoError(t, err)
+
+	w := f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/v1.0", nil, imageManifest(newLayer))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+
+	var status, digest string
+	require.NoError(t, f.db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = ?`, f.artifact).Scan(&status))
+	assert.Equal(t, string(model.StatusQuarantined), status, "status must not turn CLEAN when the refs are not replaced")
+	require.NoError(t, f.db.QueryRow(`SELECT manifest_digest FROM docker_tags WHERE tag = 'v1.0'`).Scan(&digest))
+	assert.Equal(t, f.digest, digest, "tag must not move")
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+f.layer, f.projectB, nil).Code)
+}
+
+// The refs are replaced before the new status is written: when the status
+// write fails after the refs moved, the new layers sit under the old
+// (blocking) status — fail closed.
+func TestDockerPushTagMove_StatusWriteFails_Returns500AndFailsClosed(t *testing.T) {
+	f := setupPushedImage(t)
+	f.setStatus(t, model.StatusQuarantined, model.SoftReason("flagged"))
+	newLayer := f.uploadBlob(t, "myteam/myapp", []byte("replacement layer"))
+	_, err := f.db.Exec(`CREATE TRIGGER fail_status BEFORE UPDATE ON artifact_status BEGIN SELECT RAISE(ABORT, 'injected'); END`)
+	require.NoError(t, err)
+
+	w := f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/v1.0", nil, imageManifest(newLayer))
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+f.layer, f.projectB, nil).Code)
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+newLayer, f.projectB, nil).Code)
+}

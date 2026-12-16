@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/rs/zerolog/log"
-
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
@@ -84,18 +82,6 @@ func MissingRepoBlobs(ctx context.Context, db *config.GateDB, repoID int64, dige
 	return missing, nil
 }
 
-// recordManifestBlobRefs parses the manifest body for config/layer/sub-manifest
-// digests, appends the manifest's own digest, and records the references so layer
-// serving can be gated by quarantine status. Non-fatal: a failure means serving
-// falls back to deny for the unrecorded layers.
-func (a *DockerAdapter) recordManifestBlobRefs(repoID int64, manifestArtifactID, manifestDigest string, body []byte) {
-	refDigests := parseManifestBlobDigests(body)
-	refDigests = append(refDigests, manifestDigest)
-	if err := RecordBlobRefs(a.db, repoID, manifestArtifactID, refDigests); err != nil {
-		log.Error().Err(err).Str("artifact", manifestArtifactID).Msg("docker push: failed to record blob refs")
-	}
-}
-
 // BlobServable reports whether blobDigest is referenced by at least one manifest
 // in repoID that the requesting project (from ctx) may pull: its status passes
 // adapter.QuarantineBlocks (hard/soft quarantine, PENDING_SCAN, project
@@ -134,7 +120,7 @@ func BlobServable(ctx context.Context, db *config.GateDB, eng *policy.Engine, re
 // child's layers are gated by that child's quarantine status.
 func parseManifestBlobDigests(manifestBytes []byte) []string {
 	var m struct {
-		Config    struct {
+		Config struct {
 			Digest string `json:"digest"`
 		} `json:"config"`
 		Layers []struct {
