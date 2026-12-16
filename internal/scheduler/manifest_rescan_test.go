@@ -150,3 +150,15 @@ func TestManifestRescan_ShortTimeout_KeepsTheFifteenMinuteFloor(t *testing.T) {
 	assert.Contains(t, out, `"stuck":true`)
 	assert.Contains(t, out, `"level":"warn"`)
 }
+
+func TestManifestRescan_RunOnce_AfterCycleHookCalledOnce(t *testing.T) {
+	db := reaperTestDB(t)
+	seedReaperComponent(t, db, "gate")
+
+	calls := 0
+	s := scheduler.NewManifestRescanScheduler(scheduler.ManifestRescanConfig{}, db, nil, nil).
+		WithAfterCycle(func(context.Context) { calls++ })
+	s.RunOnce(context.Background())
+
+	assert.Equal(t, 1, calls, "the hook runs after every sweep, also when nothing was rescanned")
+}
