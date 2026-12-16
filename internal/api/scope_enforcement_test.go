@@ -55,11 +55,15 @@ func doBearer(handler http.Handler, method, path, token string) int {
 }
 
 func doBearerBody(handler http.Handler, method, path, token, body string) int {
+	return doBearerRecorder(handler, method, path, token, body).Code
+}
+
+func doBearerRecorder(handler http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	return rec.Code
+	return rec
 }
 
 func TestAdminAPI_ProxyFetchToken_ForbiddenOnEverything(t *testing.T) {
@@ -191,4 +195,57 @@ func TestAPIKeysPatch_BothScopes_Returns200(t *testing.T) {
 	code, name := patchOwnKeyWith(t, "admin:write,keys:manage")
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "renamed", name)
+}
+
+// regenerateByPAT mints a caller PAT with callerScopes plus a sibling key of the same
+// owner, and asks for the sibling's regeneration through the full router.
+func regenerateByPAT(t *testing.T, callerScopes, siblingScopes string) (http.Handler, *config.GateDB, *httptest.ResponseRecorder) {
+	t.Helper()
+	handler, mint, db := newAPIKeysScopeTestServer(t)
+	tok := mint(callerScopes)
+	id, err := db.CreateAPIKeyWithScopes(sha256Hex(testOldToken), "sibling", "op@example.com", siblingScopes)
+	require.NoError(t, err)
+	return handler, db, doBearerRecorder(handler, "POST", "/api/v1/api-keys/"+itoa(id)+"/regenerate", tok, "")
+}
+
+func TestAPIKeysRegenerate_AdminWriteWithoutKeysManage_Returns403(t *testing.T) {
+	_, db, rec := regenerateByPAT(t, "proxy:fetch,admin:write", "proxy:fetch")
+	assertNotRegenerated(t, db, rec, http.StatusForbidden)
+}
+
+func TestAPIKeysRegenerate_KeysManageWithoutAdminWrite_Returns403(t *testing.T) {
+	_, db, rec := regenerateByPAT(t, "proxy:fetch,keys:manage", "proxy:fetch")
+	assertNotRegenerated(t, db, rec, http.StatusForbidden)
+}
+
+func TestAPIKeysRegenerate_SiblingByPAT_OldBearer401NewBearerRecognised(t *testing.T) {
+	handler, db, rec := regenerateByPAT(t, "proxy:fetch,admin:write,keys:manage", "proxy:fetch")
+	resp := decodeRegenerated(t, rec)
+
+	assert.Equal(t, http.StatusUnauthorized, doBearer(handler, "GET", "/api/v1/artifacts", testOldToken))
+	// 403 rather than 401: the new token is recognised, it only lacks admin:read.
+	assert.Equal(t, http.StatusForbidden, doBearer(handler, "GET", "/api/v1/artifacts", resp.Token))
+
+	rows := apiKeyAuditRows(t, db)
+	require.Len(t, rows, 1)
+	assert.Contains(t, rows[0].MetadataJSON, `"self":false`)
+}
+
+// Also guards the coupling between the handler's self detection and the rate-limit key
+// set by the Bearer PAT middleware.
+func TestAPIKeysRegenerate_SelfByPAT_OldBearer401NewBearer200(t *testing.T) {
+	handler, mint, db := newAPIKeysScopeTestServer(t)
+	oldToken := mint("admin:write,keys:manage")
+	keys, err := db.ListAPIKeys()
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+
+	resp := decodeRegenerated(t, doBearerRecorder(handler, "POST", "/api/v1/api-keys/"+itoa(keys[0].ID)+"/regenerate", oldToken, ""))
+
+	assert.Equal(t, http.StatusUnauthorized, doBearer(handler, "GET", "/api/v1/api-keys", oldToken))
+	assert.Equal(t, http.StatusOK, doBearer(handler, "GET", "/api/v1/api-keys", resp.Token))
+
+	rows := apiKeyAuditRows(t, db)
+	require.Len(t, rows, 1)
+	assert.Contains(t, rows[0].MetadataJSON, `"self":true`)
 }

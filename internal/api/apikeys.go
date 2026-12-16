@@ -48,7 +48,8 @@ type apiKeyUpdateRequest struct {
 	ExpectedScopes *[]string `json:"expected_scopes"`
 }
 
-// apiKeyCreateResponse is the JSON response for POST /api/v1/api-keys.
+// apiKeyCreateResponse is the JSON response for POST /api/v1/api-keys and
+// POST /api/v1/api-keys/{id}/regenerate.
 // The Token field contains the plaintext key — shown only once.
 type apiKeyCreateResponse struct {
 	ID         int64     `json:"id"`
@@ -124,7 +125,14 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		Scopes:     scopes,
 		Token:      plaintext,
 	}
-	writeJSON(w, http.StatusCreated, resp)
+	writeTokenResponse(w, http.StatusCreated, resp)
+}
+
+// writeTokenResponse writes a response that carries a plaintext token and keeps it out
+// of HTTP caches.
+func writeTokenResponse(w http.ResponseWriter, status int, resp apiKeyCreateResponse) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, status, resp)
 }
 
 // normalizeAPIKeyName trims the name and rejects a result that is empty, over-long or
@@ -419,6 +427,121 @@ func apiKeyUpdateAuditEntry(r *http.Request, actor string, upd config.APIKeyUpda
 		MetadataJSON: string(metadata),
 		UserEmail:    actor,
 		APIKeyID:     &upd.ID,
+	}, nil
+}
+
+// handleRegenerateAPIKey replaces the secret of an active key owned by the caller and
+// returns the new token once. Name, scopes and id stay; the old token stops working on
+// its next request.
+func (s *Server) handleRegenerateAPIKey(w http.ResponseWriter, r *http.Request) {
+	user := auth.UserFromContext(r.Context())
+	if user == nil || user.Email == "" {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid key id")
+		return
+	}
+
+	key, err := s.db.GetAPIKey(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "key not found")
+		return
+	}
+	if err != nil {
+		log.Error().Err(err).Int64("key_id", id).Msg("api: failed to load api key")
+		writeError(w, http.StatusInternalServerError, "failed to regenerate key")
+		return
+	}
+	if key.OwnerEmail != user.Email {
+		writeError(w, http.StatusForbidden, "you can only regenerate your own keys")
+		return
+	}
+	if !key.Enabled {
+		writeError(w, http.StatusConflict, "revoked keys cannot be regenerated")
+		return
+	}
+
+	// Unlike an edit, this hands out a working secret, so the caller must hold every
+	// scope of the key, as when creating one.
+	scopes := model.ScopeList(key.Scopes)
+	if missing := firstScopeNotHeld(auth.ScopesFromContext(r.Context()), scopes); missing != "" {
+		writeError(w, http.StatusForbidden, "cannot regenerate a key with a scope you do not hold: "+missing)
+		return
+	}
+
+	plaintext, err := generateAPIKey()
+	if err != nil {
+		log.Error().Err(err).Int64("key_id", id).Msg("api: failed to generate api key")
+		writeError(w, http.StatusInternalServerError, "failed to generate key")
+		return
+	}
+
+	// The Bearer PAT middleware identifies a caller for rate limiting as "pat:<key hash>"
+	// (internal/auth/pat_bearer.go). Comparing with it tells whether the key regenerates
+	// itself; TestAPIKeysRegenerate_SelfByPAT guards this coupling.
+	self := auth.ScopeKeyFromContext(r.Context()) == "pat:"+key.KeyHash
+
+	entry, err := apiKeyRegenerateAuditEntry(r, user.Email, key, scopes, self)
+	if err != nil {
+		log.Error().Err(err).Int64("key_id", id).Msg("api: failed to build api key audit entry")
+		writeError(w, http.StatusInternalServerError, "failed to regenerate key")
+		return
+	}
+	err = s.db.RegenerateAPIKeyWithAudit(r.Context(), config.APIKeyRegeneration{
+		ID: id, OwnerEmail: user.Email,
+		OldKeyHash: key.KeyHash, OldScopes: key.Scopes,
+		NewKeyHash: sha256Hex(plaintext),
+	}, entry)
+	if errors.Is(err, config.ErrAPIKeyNotEditable) {
+		writeError(w, http.StatusConflict, "key was revoked, regenerated or changed in the meantime; reload and try again")
+		return
+	}
+	if err != nil {
+		log.Error().Err(err).Int64("key_id", id).Msg("api: failed to regenerate api key")
+		// After a failed commit the outcome can be unknown, so do not promise either way.
+		writeError(w, http.StatusInternalServerError,
+			"failed to regenerate key; if the old token stopped working, regenerate again")
+		return
+	}
+	adapter.DispatchAlert(entry)
+
+	writeTokenResponse(w, http.StatusOK, apiKeyCreateResponse{
+		ID:         key.ID,
+		Name:       key.Name,
+		OwnerEmail: key.OwnerEmail,
+		Enabled:    true,
+		CreatedAt:  key.CreatedAt,
+		Scopes:     scopes,
+		Token:      plaintext,
+	})
+}
+
+// apiKeyRegenerateAuditEntry builds the audit row for a regenerated key. It never
+// contains the old or new token, nor their hashes.
+func apiKeyRegenerateAuditEntry(r *http.Request, actor string, key *model.APIKey, scopes []string, self bool) (model.AuditEntry, error) {
+	metadata, err := json.Marshal(map[string]any{
+		"api_key_id":  key.ID,
+		"owner_email": key.OwnerEmail,
+		"name":        key.Name,
+		"scopes":      scopes,
+		"self":        self,
+	})
+	if err != nil {
+		return model.AuditEntry{}, fmt.Errorf("api: encoding api key audit metadata: %w", err)
+	}
+	return model.AuditEntry{
+		Timestamp:    time.Now().UTC(),
+		EventType:    model.EventAPIKeyRegenerated,
+		ClientIP:     r.RemoteAddr,
+		UserAgent:    r.UserAgent(),
+		Reason:       fmt.Sprintf("api key %d %q: token regenerated", key.ID, key.Name),
+		MetadataJSON: string(metadata),
+		UserEmail:    actor,
+		APIKeyID:     &key.ID,
 	}, nil
 }
 

@@ -1,14 +1,20 @@
 package api
 
 import (
+	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -692,4 +698,217 @@ func TestFirstScopeNotHeld_HeldAndMissing_ReturnsFirstMissing(t *testing.T) {
 func TestScopesNotIn_Lists_ReturnsDifferenceInOrder(t *testing.T) {
 	assert.Equal(t, []string{"a", "c"}, scopesNotIn([]string{"a", "b", "c"}, []string{"b"}))
 	assert.Equal(t, []string{}, scopesNotIn([]string{"a"}, []string{"a"}))
+}
+
+const testOldToken = "sgw_test_old_token"
+
+// regenerateAPIKey sends POST .../regenerate through a chi router as the given user.
+func regenerateAPIKey(s *Server, id, email string, scopes ...string) *httptest.ResponseRecorder {
+	r := chi.NewRouter()
+	r.Post("/api/v1/api-keys/{id}/regenerate", s.handleRegenerateAPIKey)
+	req := httptest.NewRequest("POST", "/api/v1/api-keys/"+id+"/regenerate", nil)
+	req.Header.Set("User-Agent", "test-agent")
+	if email != "" {
+		req = withUser(req, email, "User")
+	}
+	req = withScopes(req, scopes...)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
+
+// decodeRegenerated expects a 200 and returns the response body.
+func decodeRegenerated(t *testing.T, rec *httptest.ResponseRecorder) apiKeyCreateResponse {
+	t.Helper()
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp apiKeyCreateResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.True(t, strings.HasPrefix(resp.Token, "sgw_"))
+	return resp
+}
+
+// assertNotRegenerated checks that a refused request returned no token, kept the old one
+// working and wrote no audit row.
+func assertNotRegenerated(t *testing.T, db *config.GateDB, rec *httptest.ResponseRecorder, wantStatus int) {
+	t.Helper()
+	assert.Equal(t, wantStatus, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "sgw_")
+	_, err := db.GetAPIKeyByHash(sha256Hex(testOldToken))
+	assert.NoError(t, err, "the old token must keep working")
+	assert.Empty(t, apiKeyAuditRows(t, db))
+}
+
+func TestRegenerateAPIKey_ActiveKey_ReturnsNewTokenAndInvalidatesOld(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch,keys:manage")
+	_, err := db.Exec("UPDATE api_keys SET created_at = ? WHERE id = ?", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), id)
+	require.NoError(t, err)
+
+	rec := regenerateAPIKey(s, itoa(id), "alice@example.com", "*")
+	resp := decodeRegenerated(t, rec)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	assert.Equal(t, id, resp.ID)
+	assert.Equal(t, "ci", resp.Name)
+	assert.Equal(t, "alice@example.com", resp.OwnerEmail)
+	assert.True(t, resp.Enabled)
+	assert.Equal(t, []string{"proxy:fetch", "keys:manage"}, resp.Scopes)
+	assert.True(t, resp.CreatedAt.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)), "created_at must come from the row")
+	assert.NotContains(t, rec.Body.String(), sha256Hex(resp.Token))
+
+	_, err = db.GetAPIKeyByHash(sha256Hex(testOldToken))
+	assert.ErrorIs(t, err, sql.ErrNoRows)
+	key, err := db.GetAPIKeyByHash(sha256Hex(resp.Token))
+	require.NoError(t, err)
+	assert.Equal(t, id, key.ID)
+	assert.Equal(t, "proxy:fetch,keys:manage", key.Scopes)
+	keys, err := db.ListAPIKeys()
+	require.NoError(t, err)
+	assert.Len(t, keys, 1, "no additional key may be created")
+}
+
+func TestRegenerateAPIKey_LegacyEmptyScopes_ReturnsProxyFetchAndLeavesColumnEmpty(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "")
+
+	// The empty column still means proxy:fetch for the subset rule.
+	rec := regenerateAPIKey(s, itoa(id), "alice@example.com", model.ScopeAdminWrite, model.ScopeKeysManage)
+	assertNotRegenerated(t, db, rec, http.StatusForbidden)
+
+	resp := decodeRegenerated(t, regenerateAPIKey(s, itoa(id), "alice@example.com", model.ScopeProxyFetch))
+	assert.Equal(t, []string{"proxy:fetch"}, resp.Scopes)
+	key, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+	assert.Equal(t, "", key.Scopes)
+}
+
+func TestRegenerateAPIKey_KeyWithScopeNotHeld_Returns403AndKeepsOldToken(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch,scan:upload")
+	rec := regenerateAPIKey(s, itoa(id), "alice@example.com",
+		model.ScopeProxyFetch, model.ScopeAdminWrite, model.ScopeKeysManage)
+	assertNotRegenerated(t, db, rec, http.StatusForbidden)
+	assert.Contains(t, rec.Body.String(), "cannot regenerate a key with a scope you do not hold: scan:upload")
+}
+
+func TestRegenerateAPIKey_CallerHoldsAllScopes_Returns200(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch,admin:read")
+	// admin:write implies admin:read.
+	decodeRegenerated(t, regenerateAPIKey(s, itoa(id), "alice@example.com",
+		model.ScopeProxyFetch, model.ScopeAdminWrite, model.ScopeKeysManage))
+}
+
+func TestRegenerateAPIKey_TwiceInARow_SecondTokenReplacesFirst(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch")
+	first := decodeRegenerated(t, regenerateAPIKey(s, itoa(id), "alice@example.com", "*"))
+	second := decodeRegenerated(t, regenerateAPIKey(s, itoa(id), "alice@example.com", "*"))
+
+	assert.False(t, first.Token == second.Token, "tokens must differ")
+	_, err := db.GetAPIKeyByHash(sha256Hex(first.Token))
+	assert.ErrorIs(t, err, sql.ErrNoRows)
+	_, err = db.GetAPIKeyByHash(sha256Hex(second.Token))
+	assert.NoError(t, err)
+	assert.Len(t, apiKeyAuditRows(t, db), 2)
+}
+
+func TestRegenerateAPIKey_NoEmail_Returns401(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch")
+	assertNotRegenerated(t, db, regenerateAPIKey(s, itoa(id), "", "*"), http.StatusUnauthorized)
+}
+
+func TestRegenerateAPIKey_InvalidID_Returns400(t *testing.T) {
+	s, _ := setupTestServer(t)
+	assert.Equal(t, http.StatusBadRequest, regenerateAPIKey(s, "abc", "alice@example.com", "*").Code)
+}
+
+func TestRegenerateAPIKey_NonOwner_Returns403(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch")
+	assertNotRegenerated(t, db, regenerateAPIKey(s, itoa(id), "bob@example.com", "*"), http.StatusForbidden)
+}
+
+func TestRegenerateAPIKey_NotFound_Returns404(t *testing.T) {
+	s, _ := setupTestServer(t)
+	assert.Equal(t, http.StatusNotFound, regenerateAPIKey(s, "999", "alice@example.com", "*").Code)
+}
+
+func TestRegenerateAPIKey_RevokedKey_Returns409(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch")
+	require.NoError(t, db.RevokeAPIKey(id))
+	rec := regenerateAPIKey(s, itoa(id), "alice@example.com", "*")
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	key, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+	assert.False(t, key.Enabled, "regeneration must never re-enable a key")
+	assert.Equal(t, sha256Hex(testOldToken), key.KeyHash)
+	assert.Empty(t, apiKeyAuditRows(t, db))
+}
+
+func TestRegenerateAPIKey_DatabaseError_Returns500(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch")
+	require.NoError(t, db.Close())
+	assert.Equal(t, http.StatusInternalServerError, regenerateAPIKey(s, itoa(id), "alice@example.com", "*").Code)
+}
+
+// hexHash matches anything that looks like a SHA-256 in hex.
+var hexHash = regexp.MustCompile(`[0-9a-fA-F]{64}`)
+
+// The failure happens after the new token was generated, so this covers the error body
+// and the log line.
+func TestRegenerateAPIKey_AuditInsertFails_Returns500WithoutLeakingSecrets(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch")
+	_, err := db.Exec("ALTER TABLE audit_log RENAME TO audit_log_unavailable")
+	require.NoError(t, err)
+
+	var logs bytes.Buffer
+	original := log.Logger
+	log.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { log.Logger = original })
+
+	rec := regenerateAPIKey(s, itoa(id), "alice@example.com", "*")
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, logs.String(), "failed to regenerate api key")
+	for _, out := range []string{rec.Body.String(), logs.String()} {
+		assert.NotContains(t, out, "sgw_")
+		assert.NotRegexp(t, hexHash, out)
+	}
+	_, err = db.GetAPIKeyByHash(sha256Hex(testOldToken))
+	assert.NoError(t, err, "the old token must keep working")
+}
+
+func TestRegenerateAPIKey_Audit_OmitsTokenAndHashes(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, sha256Hex(testOldToken), "ci", "proxy:fetch,scan:upload")
+	resp := decodeRegenerated(t, regenerateAPIKey(s, itoa(id), "alice@example.com", "*"))
+
+	rows := apiKeyAuditRows(t, db)
+	require.Len(t, rows, 1)
+	row := rows[0]
+	assert.Equal(t, model.EventAPIKeyRegenerated, row.EventType)
+	assert.Equal(t, "alice@example.com", row.UserEmail)
+	assert.Equal(t, "test-agent", row.UserAgent)
+	assert.NotEmpty(t, row.ClientIP)
+	require.NotNil(t, row.APIKeyID)
+	assert.Equal(t, id, *row.APIKeyID)
+	assert.Equal(t, fmt.Sprintf(`api key %d "ci": token regenerated`, id), row.Reason)
+	assert.JSONEq(t, fmt.Sprintf(`{"api_key_id":%d,"owner_email":"alice@example.com","name":"ci",
+		"scopes":["proxy:fetch","scan:upload"],"self":false}`, id), row.MetadataJSON)
+	for _, secret := range []string{testOldToken, resp.Token, sha256Hex(testOldToken), sha256Hex(resp.Token)} {
+		assert.False(t, strings.Contains(row.Reason+row.MetadataJSON, secret), "audit row contains a secret or its hash")
+	}
+}
+
+func TestCreateAPIKey_Response_SetsNoStore(t *testing.T) {
+	s, _ := setupTestServer(t)
+	req := httptest.NewRequest("POST", "/api/v1/api-keys", strings.NewReader(`{"name":"ci"}`))
+	req = withScopes(withUser(req, "alice@example.com", "Alice"), "*")
+	rec := httptest.NewRecorder()
+	s.handleCreateAPIKey(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 }
