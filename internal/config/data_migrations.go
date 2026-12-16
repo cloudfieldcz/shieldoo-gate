@@ -31,9 +31,12 @@ var dataMigrations = []dataMigration{
 	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
 }
 
-// runDataMigrations applies any pending Go-level data migrations. Tracked in
-// the `data_migrations` table independently of `schema_migrations` so the
-// numbering aligns with SQL migration version numbers.
+// runDataMigrations applies any pending Go-level data migrations in slice
+// order. They are tracked by name in the `data_migrations` table, independently
+// of `schema_migrations`. A new data migration takes the next number after the
+// latest SQL migration file at the time it is written (so the prefix tells
+// roughly which schema it expects), but the number is only part of the name:
+// execution order is the order of the dataMigrations slice.
 func runDataMigrations(db *sqlx.DB) error {
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS data_migrations (
 		name        TEXT PRIMARY KEY,
@@ -385,6 +388,8 @@ func canonicalizeOverrideNames(ctx context.Context, tx *sqlx.Tx, migration strin
 		WHERE id = ? AND revoked = FALSE`)
 	// One OVERRIDE_REVOKED audit row per revoked override, in the same
 	// transaction (audit_log is append-only: INSERT only, security invariant 5).
+	// user_email is "migration:<n>". Written with a plain INSERT, not
+	// adapter.WriteAuditLog, so it does not trigger alerts.
 	auditSQL := tx.Rebind(`INSERT INTO audit_log (ts, event_type, artifact_id, reason, metadata_json, user_email, project_id)
 		VALUES (?, 'OVERRIDE_REVOKED', '', ?, ?, ?, ?)`)
 	now := time.Now().UTC()
