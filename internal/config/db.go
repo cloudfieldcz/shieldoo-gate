@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"net"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -370,6 +372,14 @@ const (
 // holder's pid every postgresMigrationLockLogEvery. On timeout startup fails
 // with an error naming the holder. The lock is released when fn returns or
 // the connection closes. SQLite is single-node and needs no lock.
+//
+// Waiting is bounded by timeout even on a half-open lock connection: the
+// polling queries run with a context carrying the overall deadline, and the
+// socket itself carries that deadline as a read/write deadline until the lock
+// is acquired (lib/pq only sends a CancelRequest on context expiry and keeps
+// waiting for the server's answer, which never arrives on a dead socket).
+// Once the lock is held the socket deadline is cleared, so long migrations
+// keep the lock connection alive.
 func withPostgresMigrationLock(dsn string, timeout time.Duration, fn func() error) error {
 	// pq.NewConnector + sql.OpenDB, not sql.Open: only a driver.Connector
 	// passes the context to the dial, so the connect timeout below applies.
@@ -378,6 +388,10 @@ func withPostgresMigrationLock(dsn string, timeout time.Duration, fn func() erro
 		// The pq parse error can quote DSN fragments (credentials): not wrapped.
 		return fmt.Errorf("config: parsing migration lock DSN failed")
 	}
+	start := time.Now()
+	deadline := start.Add(timeout)
+	dialer := &migrationLockDialer{deadline: deadline}
+	connector.Dialer(dialer)
 	lockDB := sql.OpenDB(connector)
 	defer lockDB.Close()
 	lockDB.SetMaxOpenConns(1)
@@ -390,13 +404,15 @@ func withPostgresMigrationLock(dsn string, timeout time.Duration, fn func() erro
 	}
 	defer conn.Close()
 
-	ctx := context.Background()
-	start := time.Now()
-	deadline := start.Add(timeout)
+	ctx, cancelPoll := context.WithDeadline(context.Background(), deadline)
+	defer cancelPoll()
 	var lastLog time.Time
 	for {
 		var got bool
 		if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, postgresMigrationLockKey).Scan(&got); err != nil {
+			if !time.Now().Before(deadline) {
+				return fmt.Errorf("config: timed out after %s waiting for the database migration lock (lock connection unresponsive): %w", timeout, err)
+			}
 			return fmt.Errorf("config: acquiring migration lock: %w", err)
 		}
 		if got {
@@ -417,8 +433,59 @@ func withPostgresMigrationLock(dsn string, timeout time.Duration, fn func() erro
 		}
 		time.Sleep(wait)
 	}
+	// Lock held: the lock connection must now outlive any migration.
+	dialer.clearDeadline()
 	defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, postgresMigrationLockKey) //nolint:errcheck
 	return fn()
+}
+
+// migrationLockDialer is the pq.Dialer of the migration lock connection. It
+// sets deadline as the read/write deadline of every connection it dials, so a
+// half-open socket cannot block the lock wait past it, until clearDeadline.
+type migrationLockDialer struct {
+	deadline time.Time
+	mu       sync.Mutex
+	conns    []net.Conn
+	cleared  bool
+}
+
+func (d *migrationLockDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+func (d *migrationLockDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return d.DialContext(ctx, network, address)
+}
+
+func (d *migrationLockDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	var nd net.Dialer
+	c, err := nd.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.cleared {
+		if err := c.SetDeadline(d.deadline); err != nil {
+			c.Close()
+			return nil, err
+		}
+		d.conns = append(d.conns, c)
+	}
+	return c, nil
+}
+
+// clearDeadline removes the deadline from every dialled connection.
+func (d *migrationLockDialer) clearDeadline() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cleared = true
+	for _, c := range d.conns {
+		_ = c.SetDeadline(time.Time{})
+	}
+	d.conns = nil
 }
 
 // migrationLockHolder returns the backend pid holding the migration lock, or
