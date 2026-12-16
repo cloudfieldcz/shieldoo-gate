@@ -261,11 +261,12 @@ Below the artifacts table, the **Project license overrides** panel lists every a
 The release that makes override resolution strictly per project (epic #382) ships data migration 041. On upgrade it:
 
 - copies every active global ALLOW override and every active ALLOW override of another project into each existing project that lacks an equal active row; the copy keeps the original author, creation time and expiry, and its reason ends with `(auto-added to this project by migration 041)`;
+- revokes a project's own ALLOW row when it has expired or expires before the copied one, and copies the longest-lived source in its place, so no project's allow window gets shorter (the revoked row's reason says why);
 - does **not** copy DENY overrides (a global DENY never applied, another project's DENY never applied to yours);
 - restores the original author on rows that migration 036 copied (`created_by='migration:036'`) when the global source row still exists;
 - revokes (does not delete) all remaining global overrides; their reason ends with `(revoked by migration 041: overrides are per project now)`.
 
-Every project keeps the exceptions it had. It may also gain ALLOW rows that another project created. Review them with `GET /api/v1/projects/{id}/overrides?auto_added=true` and revoke what the project does not need. Full details: [data model, migration 041](data-model.md#overrides-become-per-project-migration-041).
+Every project keeps the exceptions it had. It may also gain ALLOW rows that another project created. The migration can add up to (active ALLOW overrides × projects) rows: 200 active overrides across 50 projects can mean close to 10,000 new rows, so on a large database plan the review before upgrading. Review them with `GET /api/v1/projects/{id}/overrides?auto_added=true` and revoke what the project does not need. Full details: [data model, migration 041](data-model.md#overrides-become-per-project-migration-041).
 
 ## Example Scenarios
 

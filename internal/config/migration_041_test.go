@@ -153,11 +153,93 @@ func TestMigration041_ExpiredOwnRowOnSameTuple_RevokedSoReplicaLands(t *testing.
 
 	runMigration041(t, db)
 
-	var revoked int
-	require.NoError(t, db.Get(&revoked,
-		`SELECT revoked FROM policy_overrides
+	var own struct {
+		Revoked bool   `db:"revoked"`
+		Reason  string `db:"reason"`
+	}
+	require.NoError(t, db.Get(&own,
+		`SELECT revoked, reason FROM policy_overrides
 		  WHERE project_id = 1 AND name = 'g-scope' AND created_by = 'ivan'`))
-	assert.Equal(t, 1, revoked, "expired own row must be revoked to free the unique slot")
+	assert.True(t, own.Revoked, "expired own row must be revoked to free the unique slot")
+	assert.Equal(t, "old own (revoked by migration 041: expired, replaced by copy)", own.Reason)
+}
+
+// insertOverride041 writes one override row for the expiry tests.
+func insertOverride041(t *testing.T, db *GateDB, projectID any, reason, createdBy string, createdAt time.Time, expiresAt any) {
+	t.Helper()
+	_, err := db.Exec(
+		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, expires_at, revoked)
+		 VALUES ('npm', 'exp', '1.0', 'version', ?, 'allow', ?, ?, ?, ?, 0)`,
+		projectID, reason, createdBy, createdAt, expiresAt)
+	require.NoError(t, err)
+}
+
+// A project's own allow that expires before the global one used to fall back
+// to the global at its expiry. With globals revoked that fallback is gone, so
+// the own row is replaced by a copy that lasts as long as the source.
+func TestMigration041_OwnAllowExpiresBeforeSource_ReplacedByLongerCopy(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC().Truncate(time.Second)
+	insertOverride041(t, db, 1, "short own", "owner", now, now.Add(time.Hour))
+	insertOverride041(t, db, nil, "global", "admin", now.Add(-time.Hour), nil)
+
+	runMigration041(t, db)
+
+	active := activeRows(t, db, 1, "npm", "exp", "allow")
+	require.Len(t, active, 1)
+	assert.Equal(t, "admin", active[0].CreatedBy)
+	assert.Equal(t, "global"+autoAddedMarker041, active[0].Reason)
+	assert.False(t, active[0].ExpiresAt.Valid, "copy keeps the source's open-ended window")
+
+	var reason string
+	require.NoError(t, db.Get(&reason,
+		`SELECT reason FROM policy_overrides WHERE project_id = 1 AND created_by = 'owner' AND revoked = 1`))
+	assert.Equal(t, "short own (revoked by migration 041: expires before the copied override)", reason)
+
+	// At the own row's former expiry the project still resolves the allow.
+	later := now.Add(2 * time.Hour)
+	assert.Equal(t, "allow", resolveOverride(t, db, 1, "npm", "exp", "1.0", false, later))
+}
+
+// An own allow that lasts at least as long as every source stays untouched.
+func TestMigration041_OwnAllowOutlastsSource_Kept(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC().Truncate(time.Second)
+	insertOverride041(t, db, 1, "long own", "owner", now, now.Add(48*time.Hour))
+	insertOverride041(t, db, nil, "global", "admin", now, now.Add(time.Hour))
+
+	runMigration041(t, db)
+
+	active := activeRows(t, db, 1, "npm", "exp", "allow")
+	require.Len(t, active, 1)
+	assert.Equal(t, "owner", active[0].CreatedBy)
+	assert.Equal(t, "long own", active[0].Reason)
+}
+
+// Among sources the one with the longest window is copied, so a project never
+// gets a shorter allow than the best one it could have resolved.
+func TestMigration041_SeveralSources_LongestWindowWins(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC().Truncate(time.Second)
+	_, err = db.Exec(
+		`INSERT INTO projects (id, label, display_name, created_at, created_via, enabled)
+		 VALUES (101, 'p1', 'P1', ?, 'seed', 1)`, now)
+	require.NoError(t, err)
+	insertOverride041(t, db, nil, "global", "admin", now, now.Add(time.Hour))
+	insertOverride041(t, db, 101, "forever", "p101", now.Add(-time.Hour), nil)
+
+	runMigration041(t, db)
+
+	active := activeRows(t, db, 1, "npm", "exp", "allow")
+	require.Len(t, active, 1)
+	assert.Equal(t, "p101", active[0].CreatedBy)
+	assert.False(t, active[0].ExpiresAt.Valid)
 }
 
 func TestMigration041_OtherProjectAllow_ReplicatedButDenyNot(t *testing.T) {

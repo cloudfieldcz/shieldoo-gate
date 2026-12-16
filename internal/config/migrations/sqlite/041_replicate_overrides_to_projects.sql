@@ -15,7 +15,8 @@
 --     project's DENY never applied, so copying either would newly block.
 -- Copies keep created_by, created_at and expires_at of the source and append
 -- the marker " (auto-added to this project by migration 041)" to reason.
--- When several sources share a tuple, the global row wins, then the newest.
+-- When several sources share a tuple, the longest expiry window wins, then
+-- the global row, then the newest.
 --
 -- All statements are idempotent: re-running changes nothing.
 
@@ -49,12 +50,15 @@ UPDATE policy_overrides
               AND g.scope      = policy_overrides.scope
               AND g.created_at = policy_overrides.created_at);
 
--- Step 2: an expired but never revoked own ALLOW row still occupies the unique
+-- Step 2: make room for a copy whose window is longer than the project's own
+-- ALLOW row. Revoked rows keep their history; the reason suffix says why.
+-- 2a: an expired but never revoked own ALLOW row still occupies the unique
 -- partial index slot (WHERE revoked = 0) and would make the copy below hit
 -- ON CONFLICT DO NOTHING, leaving the project without the exception it had.
--- Revoke such rows, but only where a copy is about to land.
 UPDATE policy_overrides
-   SET revoked = 1, revoked_at = CURRENT_TIMESTAMP
+   SET revoked = 1,
+       revoked_at = CURRENT_TIMESTAMP,
+       reason = reason || ' (revoked by migration 041: expired, replaced by copy)'
  WHERE project_id IS NOT NULL
    AND kind = 'allow'
    AND revoked = 0
@@ -70,6 +74,32 @@ UPDATE policy_overrides
               AND s.name      = policy_overrides.name
               AND s.version   = policy_overrides.version
               AND s.scope     = policy_overrides.scope);
+
+-- 2b: an active own ALLOW row that expires before a source does. Before this
+-- release the project fell back to the global ALLOW when its own row expired;
+-- with globals revoked that fallback is gone. The own row is revoked (not
+-- extended: its author chose that expiry) and step 3 copies the longest-lived
+-- source in its place, so the effective allow window is preserved.
+UPDATE policy_overrides
+   SET revoked = 1,
+       revoked_at = CURRENT_TIMESTAMP,
+       reason = reason || ' (revoked by migration 041: expires before the copied override)'
+ WHERE project_id IS NOT NULL
+   AND kind = 'allow'
+   AND revoked = 0
+   AND expires_at IS NOT NULL
+   AND expires_at > CURRENT_TIMESTAMP
+   AND EXISTS (
+           SELECT 1 FROM policy_overrides s
+            WHERE s.kind      = 'allow'
+              AND s.revoked   = 0
+              AND (s.expires_at IS NULL OR s.expires_at > CURRENT_TIMESTAMP)
+              AND (s.project_id IS NULL OR s.project_id <> policy_overrides.project_id)
+              AND s.ecosystem = policy_overrides.ecosystem
+              AND s.name      = policy_overrides.name
+              AND s.version   = policy_overrides.version
+              AND s.scope     = policy_overrides.scope
+              AND (s.expires_at IS NULL OR s.expires_at > policy_overrides.expires_at));
 
 -- Step 3: copy active ALLOW rows into every project that does not hold an
 -- equal active ALLOW row yet.
@@ -103,7 +133,8 @@ WHERE s.kind = 'allow'
          AND t.kind       = 'allow'
          AND t.revoked    = 0)
   AND NOT EXISTS (
-      -- a better source for the same (project, tuple): global first, then newest
+      -- a better source for the same (project, tuple): longest window first
+      -- (no expiry, then latest expires_at), then global, then newest
       SELECT 1 FROM policy_overrides b
        WHERE b.id <> s.id
          AND b.kind = 'allow'
@@ -114,11 +145,14 @@ WHERE s.kind = 'allow'
          AND b.name      = s.name
          AND b.version   = s.version
          AND b.scope     = s.scope
-         AND (   (b.project_id IS NULL AND s.project_id IS NOT NULL)
-              OR (    (CASE WHEN b.project_id IS NULL THEN 1 ELSE 0 END)
-                    = (CASE WHEN s.project_id IS NULL THEN 1 ELSE 0 END)
-                  AND (   b.created_at > s.created_at
-                       OR (b.created_at = s.created_at AND b.id > s.id)))))
+         AND (   (b.expires_at IS NULL AND s.expires_at IS NOT NULL)
+              OR (b.expires_at > s.expires_at)
+              OR (    (b.expires_at = s.expires_at OR (b.expires_at IS NULL AND s.expires_at IS NULL))
+                  AND (   (b.project_id IS NULL AND s.project_id IS NOT NULL)
+                       OR (    (CASE WHEN b.project_id IS NULL THEN 1 ELSE 0 END)
+                             = (CASE WHEN s.project_id IS NULL THEN 1 ELSE 0 END)
+                           AND (   b.created_at > s.created_at
+                                OR (b.created_at = s.created_at AND b.id > s.id)))))))
 ON CONFLICT DO NOTHING;
 
 -- Step 4: global rows no longer match anything. Revoke (never delete) every
