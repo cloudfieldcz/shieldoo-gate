@@ -47,6 +47,15 @@ type VulnScanConfig struct {
 	Scanners                VulnScannersConfig       `mapstructure:"scanners"`
 	Alerts                  VulnAlertsConfig         `mapstructure:"alerts"`
 	RateLimit               VulnRateLimitConfig      `mapstructure:"rate_limit"`
+	Notifications           VulnNotificationsConfig  `mapstructure:"notifications"`
+}
+
+// VulnNotificationsConfig controls per-project e-mail about new CRITICAL findings from
+// the scheduled rescan. SMTP connection settings come from alerts.email (host, port,
+// from, credentials, TLS); alerts.email.enabled does not have to be on.
+type VulnNotificationsConfig struct {
+	Enabled   bool   `mapstructure:"enabled"`
+	UIBaseURL string `mapstructure:"ui_base_url"` // admin UI origin for links, e.g. https://gate.example.com
 }
 
 type VulnRescanConfig struct {
@@ -227,6 +236,9 @@ var knownEventTypes = map[string]bool{
 	"api_key_scope_changed": true,
 	"api_key_renamed":       true,
 	"api_key_regenerated":   true,
+	// Per-project vulnerability notifications.
+	"vuln_notification_sent":          true,
+	"notification_recipients_changed": true,
 }
 
 type ServerConfig struct {
@@ -780,6 +792,10 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if err := c.validateVulnNotifications(); err != nil {
+		return err
+	}
+
 	if err := c.validateRescan(); err != nil {
 		return err
 	}
@@ -1283,6 +1299,24 @@ func (c *Config) validateAlerts() error {
 	}
 	warnUnknownEvents("alerts.email.on", em.On)
 
+	return nil
+}
+
+// validateVulnNotifications checks the SMTP settings and UI link base the per-project
+// notifier needs. Skipped when notifications are disabled.
+func (c *Config) validateVulnNotifications() error {
+	n := c.VulnScan.Notifications
+	if !n.Enabled {
+		return nil
+	}
+	em := c.Alerts.Email
+	if em.Host == "" || em.From == "" {
+		return fmt.Errorf("config: vuln_scan.notifications requires alerts.email.host and alerts.email.from")
+	}
+	u, err := url.Parse(n.UIBaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("config: vuln_scan.notifications.ui_base_url must be an absolute http(s) URL, got %q", n.UIBaseURL)
+	}
 	return nil
 }
 

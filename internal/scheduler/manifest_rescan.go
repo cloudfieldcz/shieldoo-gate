@@ -43,6 +43,7 @@ type ManifestRescanScheduler struct {
 	stop        chan struct{}
 	doneC       chan struct{}
 	running     atomic.Bool
+	afterCycle  func(context.Context)
 }
 
 // NewManifestRescanScheduler constructs the scheduler.
@@ -55,6 +56,13 @@ func NewManifestRescanScheduler(cfg ManifestRescanConfig, db *config.GateDB, sto
 		stop:        make(chan struct{}),
 		doneC:       make(chan struct{}),
 	}
+}
+
+// WithAfterCycle registers a hook that runs after each sweep finishes (e.g. the
+// per-project new-CRITICAL notifier). It is not called for a skipped overlapping cycle.
+func (s *ManifestRescanScheduler) WithAfterCycle(fn func(context.Context)) *ManifestRescanScheduler {
+	s.afterCycle = fn
+	return s
 }
 
 // Start runs the scheduler loop until Stop is called.
@@ -138,6 +146,14 @@ func (s *ManifestRescanScheduler) RunOnce(ctx context.Context) {
 	}
 	defer s.running.Store(false)
 
+	s.sweep(ctx)
+	if s.afterCycle != nil {
+		s.afterCycle(ctx)
+	}
+}
+
+// sweep rescans every eligible component and waits for all of them.
+func (s *ManifestRescanScheduler) sweep(ctx context.Context) {
 	s.logInFlightSkips(ctx)
 
 	var components []RescanEligibleComponent

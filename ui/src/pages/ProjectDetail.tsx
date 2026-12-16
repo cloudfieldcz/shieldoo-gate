@@ -16,6 +16,7 @@ import LicensePolicyEditor, {
 } from '../components/LicensePolicyEditor'
 import OverrideModal from '../components/OverrideModal'
 import ProjectLicenseOverridesPanel from '../components/ProjectLicenseOverridesPanel'
+import ProjectNotificationRecipientsPanel from '../components/ProjectNotificationRecipientsPanel'
 import { formatDate, truncateSha256 } from '../utils/format'
 
 type Tab = 'artifacts' | 'policy' | 'vulns'
@@ -93,7 +94,12 @@ export default function ProjectDetail() {
 
           {tab === 'artifacts' && <ArtifactsTab projectId={projectId} />}
           {tab === 'policy' && <PolicyTab projectId={projectId} />}
-          {tab === 'vulns' && <VulnerabilitiesTab projectLabel={projectQ.data.label} />}
+          {tab === 'vulns' && (
+            <>
+              <ProjectNotificationRecipientsPanel projectId={projectId} />
+              <VulnerabilitiesTab projectLabel={projectQ.data.label} />
+            </>
+          )}
         </>
       )}
     </div>

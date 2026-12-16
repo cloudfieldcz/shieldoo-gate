@@ -556,6 +556,11 @@ vuln_scan:
     ignores_per_hour: 30
     ignores_global_per_hour: 200
     rescans_per_hour: 6
+  # Per-project e-mail on new CRITICAL findings from the scheduled rescan
+  # (docs/vuln-notifications.md). Uses the alerts.email SMTP settings.
+  notifications:
+    enabled: false
+    ui_base_url: ""   # e.g. https://gate.example.com — required when enabled
 
 # AI-assisted surfaces (anomaly detection, fix-path insights, ignore-reason drafting).
 # Default OFF for production. Enable per deployment after providing Azure OpenAI creds.

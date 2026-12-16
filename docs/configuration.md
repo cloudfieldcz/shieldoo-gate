@@ -349,7 +349,8 @@ alerts:
     # Valid event types: SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED,
     #   SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED,
     #   ALLOWED_WITH_WARNING, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
-    #   PROJECT_NOT_FOUND, SBOM_GENERATED, api_key_scope_changed, api_key_renamed, api_key_regenerated
+    #   PROJECT_NOT_FOUND, SBOM_GENERATED, api_key_scope_changed, api_key_renamed, api_key_regenerated,
+    #   vuln_notification_sent, notification_recipients_changed
 
   slack:
     enabled: false
@@ -369,6 +370,8 @@ alerts:
     tls_skip_verify: false                       # Skip certificate validation (dev only)
     batch_interval: "30s"                        # Accumulate events before sending digest
     on: ["BLOCKED", "QUARANTINED"]               # Event filter
+    # host/port/from/credentials/TLS are also used by vuln_scan.notifications
+    # (per-project new-CRITICAL e-mail), even when enabled is false.
 
 # ─── Public URLs ──────────────────────────────────────────────────
 # Public-facing URLs for each ecosystem proxy. Displayed in the admin
@@ -455,6 +458,9 @@ vuln_scan:
     ignores_per_hour: 30                # Per (token, component)
     ignores_global_per_hour: 200
     rescans_per_hour: 6                 # Per (token, component)
+  notifications:                        # Per-project e-mail on new CRITICAL findings (docs/vuln-notifications.md)
+    enabled: false                      # Needs alerts.email.host + from (SMTP); alerts.email.enabled may stay false
+    ui_base_url: ""                     # Admin UI origin for links, e.g. https://gate.example.com (required when enabled)
 
 # ─── AI Features (master flag, default OFF) ───────────────────────
 # Optional AI surfaces for the vulnerability-scan feature. Independent of the
@@ -624,8 +630,9 @@ The configuration is deserialized into Go structs defined in `internal/config/co
 | `ProxyAuthConfig` | `proxy_auth` | `Enabled`, `GlobalTokenEnv` |
 | `ProjectsConfig` | `projects` | `Mode`, `DefaultLabel`, `LabelRegex`, `MaxCount`, `LazyCreateRate`, `CacheSize`, `CacheTTL`, `UsageFlushPeriod`, `BootstrapLabels` |
 | `SBOMConfig` | `sbom` | `Enabled`, `Format`, `AsyncWrite`, `TTL` |
-| `VulnScanConfig` | `vuln_scan` | `Enabled`, `MaxSBOMBytes`, `MaxComponents`, `MaxComponentsPerProject`, `MaxConcurrentScans`, `StaleThreshold`, `Rescan`, `Retention`, `StaleRunReaper`, `Scanners`, `Alerts`, `RateLimit` |
+| `VulnScanConfig` | `vuln_scan` | `Enabled`, `MaxSBOMBytes`, `MaxComponents`, `MaxComponentsPerProject`, `MaxConcurrentScans`, `StaleThreshold`, `Rescan`, `Retention`, `StaleRunReaper`, `Scanners`, `Alerts`, `RateLimit`, `Notifications` |
 | `VulnStaleRunReaperConfig` | `vuln_scan.stale_run_reaper` | `Interval`, `Threshold` |
+| `VulnNotificationsConfig` | `vuln_scan.notifications` | `Enabled`, `UIBaseURL` |
 | `AIFeaturesConfig` | `ai_features` | `Enabled`, `IgnoreReasonDrafter`, `AnomalyDetection`, `AzureOpenAI` |
 | `AlertsConfig` | `alerts` | `Webhook`, `Slack`, `Email` |
 | `WebhookAlertConfig` | `alerts.webhook` | `Enabled`, `URL`, `SecretEnv`, `AllowInsecure`, `On` |
@@ -646,6 +653,7 @@ The configuration is deserialized into Go structs defined in `internal/config/co
 - Unknown `database.backend` values are rejected
 - When `rescan.enabled` is `true`: `rescan.interval` must be a valid Go duration, `rescan.batch_size` >= 0, `rescan.max_concurrent` >= 0
 - When `auth.enabled` is `true`: `auth.issuer_url` and `auth.client_id` must be non-empty
+- When `vuln_scan.notifications.enabled` is `true`: `alerts.email.host` and `alerts.email.from` must be set (`alerts.email.enabled` may stay `false`), and `vuln_scan.notifications.ui_base_url` must be an absolute `http(s)` URL
 - When `proxy_auth.enabled` is `true`: at least one auth method must be available — either `global_token_env` references a set env var, or `auth.enabled` is `true` (for PAT support via admin API). If neither is available, startup fails. When both `auth` and `proxy_auth` are enabled, users can generate Personal Access Tokens (PATs) from the **Profile** page in the admin UI (`/profile`).
 - When `auth.enabled` is `true`: `auth.redirect_url`, if set, must use `https://` unless `auth.cookie_insecure=true` (local-HTTP-dev opt-out) — the session cookie is a credential and must not traverse cleartext. `auth.session_ttl`, if set, must be a valid Go duration. `auth.session_max_lifetime`, if set, must be a positive Go duration not shorter than `auth.session_ttl` (default `15m`).
 - **Admin API auth fails closed.** Scope enforcement is active whenever `auth` **or** `proxy_auth` is enabled; the admin API is open only in the fully unauthenticated dev mode (neither enabled). In proxy-auth-only mode, administer via the global token as `Authorization: Bearer <token>` (scope `*`). See [ADR-011](adr/ADR-011-auth-surface-hardening.md).
@@ -872,6 +880,8 @@ Key knobs (defaults in `config.example.yaml`):
 | `scanners.osv.chunk_size` | `1000` | Components per `/v1/querybatch` call. |
 | `scanners.trivy.binary_path` | `trivy` | Path to `trivy` binary; resolved against `PATH`. |
 | `rate_limit.uploads_per_hour` | `60` | Per-PAT rate cap on `POST .../scans`. |
+| `notifications.enabled` | `false` | E-mail each project's recipients about new CRITICAL findings after every scheduled rescan sweep. SMTP settings come from `alerts.email`. See [New-CRITICAL notifications](vuln-notifications.md). |
+| `notifications.ui_base_url` | — | Admin UI origin used for links in the message. Required (absolute `http(s)` URL) when notifications are enabled. |
 
 ### AI features
 

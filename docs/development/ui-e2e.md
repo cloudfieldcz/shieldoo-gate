@@ -75,7 +75,10 @@ run is token-less (empty-state visual + flow coverage only).
 The gate under test runs without auth, so endpoints that need OIDC are not
 registered. [`flows/api-keys.spec.ts`](../../ui/e2e/flows/api-keys.spec.ts) covers the
 API-key edit and token regeneration dialogs anyway by mocking `/api/v1/api-keys` with Playwright's `page.route`
-and asserting on the requests the page sends. Mocked tokens must be obviously fake, because
+and asserting on the requests the page sends. [`flows/notification-recipients.spec.ts`](../../ui/e2e/flows/notification-recipients.spec.ts)
+mocks the project and `/notification-recipients` endpoints the same way, because the test
+gate has no SMTP configured (so `delivery_enabled: true` is unreachable) and the spec must
+not leave recipients on the shared default project. Mocked tokens must be obviously fake, because
 CI uploads the traces of failed runs. Use this pattern only when the real
 endpoint is unreachable here, and cover the server side with Go tests: a mock does not
 notice when the API contract changes.

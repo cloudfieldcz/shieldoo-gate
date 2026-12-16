@@ -12,6 +12,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component/ai"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/notification"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/guarddog"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/manifest"
@@ -154,6 +155,23 @@ func setupVulnScan(ctx context.Context, cfg *config.Config, db *config.GateDB, b
 		Timeout:       parseDurationOr(cfg.VulnScan.Rescan.Timeout, 5*time.Minute),
 	}
 	rescanScheduler := scheduler.NewManifestRescanScheduler(rescanCfg, db, store, scanSvc)
+	notifier := newCriticalNotifier(cfg, db, store, auditWriter)
+	if cfg.VulnScan.Notifications.Enabled {
+		rescanScheduler.WithAfterCycle(func(ctx context.Context) {
+			// RunCycle logs per-project failures itself and retries them next cycle.
+			_ = notifier.RunCycle(ctx)
+		})
+		apiServer.SetNotificationsEnabled(true)
+		log.Info().Msg("vuln scan: per-project new-critical e-mail notifications enabled")
+	} else {
+		// Delivery off: still mark each cycle's runs handled, so enabling delivery
+		// later does not mail findings from the time it was off.
+		rescanScheduler.WithAfterCycle(func(ctx context.Context) {
+			if _, err := notifier.MarkPendingHandled(ctx); err != nil {
+				log.Warn().Err(err).Msg("notification: marking runs handled while delivery is disabled")
+			}
+		})
+	}
 	rescanScheduler.Start(ctx)
 
 	// Stale scan-run reaper. Without it a single scan_runs row wedged in
@@ -217,6 +235,27 @@ func setupVulnScan(ctx context.Context, cfg *config.Config, db *config.GateDB, b
 
 	log.Info().Msg("vuln scan pipeline enabled")
 	_ = os.Stdin // silence unused import linter complaints in some build configurations
+}
+
+// newCriticalNotifier builds the per-project notifier on the alerts.email SMTP settings.
+func newCriticalNotifier(cfg *config.Config, db *config.GateDB, store *component.Store, audit *auth.AuditWriter) *notification.CriticalNotifier {
+	em := cfg.Alerts.Email
+	port := em.Port
+	if port == 0 {
+		port = 587
+	}
+	mailer := alert.NewSMTPTransport(alert.SMTPConfig{
+		Host:          em.Host,
+		Port:          port,
+		From:          em.From,
+		Username:      os.Getenv(em.UsernameEnv),
+		Password:      os.Getenv(em.PasswordEnv),
+		UseTLS:        em.UseTLS,
+		TLSSkipVerify: em.TLSSkipVerify,
+	})
+	return notification.NewCriticalNotifier(
+		notification.CriticalNotifierConfig{UIBaseURL: cfg.VulnScan.Notifications.UIBaseURL},
+		db, store, notification.NewRecipientStore(db), mailer, audit)
 }
 
 // anomalyEvaluatorAdapter implements component.AnomalyEvaluator over *ai.AnomalyDetector.

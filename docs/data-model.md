@@ -48,6 +48,7 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 - `037_docker_blob_refs.sql` — Maps a pushed blob digest → referencing manifest artifact so blob serving is gated against manifest quarantine status (not an enforced FK on `artifact_id`)
 - `038_sessions.sql` — Server-side admin UI `sessions` table (opaque session ID, not raw ID token; ADR-011)
 - `039_sessions_id_token.sql` — Adds `id_token` to `sessions` for RP-initiated logout `id_token_hint` (ADR-016); table-recreation pattern for idempotency
+- `042_project_notification_recipients.sql` — Per-project e-mail recipients (`project_notification_recipients`) and the notifier's idempotency marker `scan_run_notifications`; backfills existing runs with new criticals as handled (see [New-CRITICAL notifications](vuln-notifications.md))
 - `043_component_packages.sql` — Vuln-scan `component_packages` inventory (packages of each component's latest SBOM) for the artifact list Components column/filter
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
@@ -847,6 +848,30 @@ independently.
 
 PRIMARY KEY `(anomaly_id, user_email)` keeps acknowledgements idempotent.
 
+### `project_notification_recipients` + `scan_run_notifications` (vuln-scan)
+
+Per-project recipients for [new-CRITICAL notifications](vuln-notifications.md) and the
+marker that makes the notifier send at most one message per scan run.
+
+| `project_notification_recipients` column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Row ID |
+| `project_id` | INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE | Owning project |
+| `email` | TEXT NOT NULL | Validated, lower-cased address |
+| `created_at` | TIMESTAMPTZ NOT NULL | When the address was added |
+| `created_by` | TEXT NOT NULL | Editor e-mail (empty in no-auth mode) |
+
+**Indexes:** UNIQUE `(project_id, email)`.
+
+| `scan_run_notifications` column | Type | Description |
+|---|---|---|
+| `scan_run_id` | INTEGER PK REFERENCES scan_runs(id) ON DELETE CASCADE | Run whose new CRITICAL findings were handled |
+| `handled_at` | TIMESTAMPTZ NOT NULL | Claim time (mailed, or skipped for lack of recipients) |
+
+A separate table rather than a `scan_runs` column: SQLite has no `ADD COLUMN IF NOT
+EXISTS`, and rebuilding `scan_runs` would cascade-delete `scan_findings`. A failed SMTP
+send deletes the claim so the next cycle retries.
+
 ### `audit_log` (vuln-scan extensions)
 
 Migration 035 adds four nullable columns — `component_id`, `scan_run_id`,
@@ -871,6 +896,8 @@ The new event types written by the vuln-scan pipeline:
 | `super_token_used` | Global-token usage (both PAT and Basic-auth paths) |
 | `repo_url_changed` | PATCH on component metadata |
 | `sbom_integrity_violation` | SBOM SHA-256 mismatch on read |
+| `vuln_notification_sent` | A per-project new-CRITICAL e-mail was sent. `project_id` is set; `metadata_json` holds `recipient_count`, `finding_count`, `scan_run_ids`, `component_ids` — never the addresses |
+| `notification_recipients_changed` | A project's notification recipient list changed. `metadata_json` holds `added`, `removed`, `total` counts |
 | `scan.new_critical` / `scan.new_high` / `scan.anomaly_detected` / `ignore.expired` | Alert events (audit-only today; channel dispatch is a follow-up) |
 
 ### `schema_migrations`

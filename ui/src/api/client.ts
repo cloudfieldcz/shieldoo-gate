@@ -34,7 +34,7 @@ import type {
 // cross-site fetches cannot set custom headers without a CORS preflight we never allow).
 const csrfHeaders = { 'X-Shieldoo-CSRF': '1' }
 
-const api = axios.create({
+export const api = axios.create({
   baseURL: '/api/v1',
   headers: csrfHeaders,
 })

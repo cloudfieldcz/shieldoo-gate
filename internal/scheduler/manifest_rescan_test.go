@@ -3,6 +3,8 @@ package scheduler_test
 import (
 	"bytes"
 	"context"
+	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scheduler"
 )
 
@@ -149,4 +152,62 @@ func TestManifestRescan_ShortTimeout_KeepsTheFifteenMinuteFloor(t *testing.T) {
 	assert.Contains(t, out, `"grace":"15m0s"`)
 	assert.Contains(t, out, `"stuck":true`)
 	assert.Contains(t, out, `"level":"warn"`)
+}
+
+// orderingScanService records the sweep's Run calls; embedding the interface leaves the
+// methods the sweep does not use unimplemented.
+type orderingScanService struct {
+	component.ScanService
+	mu     sync.Mutex
+	events *[]string
+}
+
+func (o *orderingScanService) GetSBOM(context.Context, int64) ([]byte, error) {
+	return []byte(`{}`), nil
+}
+
+func (o *orderingScanService) Submit(context.Context, int64, io.Reader, int64, string, string, string) (*component.ScanRun, error) {
+	return &component.ScanRun{ID: 99}, nil
+}
+
+func (o *orderingScanService) Run(context.Context, int64) error {
+	time.Sleep(20 * time.Millisecond) // a slow scan: the hook must still come after it
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	*o.events = append(*o.events, "run")
+	return nil
+}
+
+func TestManifestRescan_RunOnce_AfterCycleHookRunsAfterSweep(t *testing.T) {
+	db := reaperTestDB(t)
+	for _, name := range []string{"a", "b"} {
+		id := seedReaperComponent(t, db, name)
+		_, err := db.Exec(`UPDATE components SET last_scan_id = 1 WHERE id = ?`, id)
+		require.NoError(t, err)
+	}
+
+	var events []string
+	svc := &orderingScanService{events: &events}
+	s := scheduler.NewManifestRescanScheduler(scheduler.ManifestRescanConfig{}, db, nil, svc).
+		WithAfterCycle(func(context.Context) {
+			svc.mu.Lock()
+			defer svc.mu.Unlock()
+			events = append(events, "hook")
+		})
+	s.RunOnce(context.Background())
+
+	assert.Equal(t, []string{"run", "run", "hook"}, events,
+		"the hook runs once, after every rescan of the sweep finished")
+}
+
+func TestManifestRescan_RunOnce_NothingToRescan_HookStillCalled(t *testing.T) {
+	db := reaperTestDB(t)
+	seedReaperComponent(t, db, "gate")
+
+	calls := 0
+	s := scheduler.NewManifestRescanScheduler(scheduler.ManifestRescanConfig{}, db, nil, nil).
+		WithAfterCycle(func(context.Context) { calls++ })
+	s.RunOnce(context.Background())
+
+	assert.Equal(t, 1, calls, "the hook runs after every sweep, also when nothing was rescanned")
 }
