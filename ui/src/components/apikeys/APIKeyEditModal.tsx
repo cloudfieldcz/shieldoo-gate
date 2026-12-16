@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { X, AlertTriangle } from 'lucide-react'
 import { apiKeysApi } from '../../api/client'
@@ -11,6 +11,8 @@ type Props = {
   apiKey: APIKey
   onClose: () => void
   onSaved: () => void
+  /** The server refused the edit because the key changed; the list needs a refresh. */
+  onConflict: () => void
 }
 
 /**
@@ -19,8 +21,12 @@ type Props = {
  *
  * Scopes the UI cannot grant (keys:manage) are shown read-only and stay in the
  * `scopes` state untouched, so saving another scope never strips them.
+ *
+ * `apiKey` is the baseline of the edit: pass a snapshot that was just fetched and do not
+ * replace it while the dialog is open. After a 409 that baseline is known to be outdated,
+ * so saving stays blocked until the dialog is reopened.
  */
-export default function APIKeyEditModal({ apiKey, onClose, onSaved }: Props) {
+export default function APIKeyEditModal({ apiKey, onClose, onSaved, onConflict }: Props) {
   const originalScopes = parseScopes(apiKey.scopes)
   const [name, setName] = useState(apiKey.name)
   const [scopes, setScopes] = useState<string[]>(originalScopes)
@@ -35,14 +41,38 @@ export default function APIKeyEditModal({ apiKey, onClose, onSaved }: Props) {
   const trimmedName = name.trim()
   const changes: APIKeyUpdateRequest = {}
   if (trimmedName !== apiKey.name) changes.name = trimmedName
-  if (added.length + removed.length > 0) changes.scopes = scopes
-
-  const canSave = Object.keys(changes).length > 0 && trimmedName !== '' && scopes.length > 0
+  if (added.length + removed.length > 0) {
+    changes.scopes = scopes
+    changes.expected_scopes = originalScopes
+  }
 
   const mut = useMutation({
-    mutationFn: () => apiKeysApi.update(apiKey.id, changes),
+    mutationFn: (body: APIKeyUpdateRequest) => apiKeysApi.update(apiKey.id, body),
     onSuccess: onSaved,
+    onError: (e) => {
+      if (isConflict(e)) onConflict()
+    },
   })
+  const conflict = isConflict(mut.error)
+
+  const canSave =
+    Object.keys(changes).length > 0 && trimmedName !== '' && scopes.length > 0 && !mut.isPending && !conflict
+
+  const save = () => {
+    if (canSave) mut.mutate(changes)
+  }
+
+  const clearError = () => {
+    if (mut.isError && !conflict) mut.reset()
+  }
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) onClose()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
@@ -70,7 +100,8 @@ export default function APIKeyEditModal({ apiKey, onClose, onSaved }: Props) {
               id="edit-api-key-name"
               type="text"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => { setName(e.target.value); clearError() }}
+              onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && save()}
               maxLength={255}
               autoFocus
               className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -79,7 +110,7 @@ export default function APIKeyEditModal({ apiKey, onClose, onSaved }: Props) {
 
           <div>
             <p className="block text-xs font-medium text-gray-600 mb-2">Scopes</p>
-            <ScopeCheckboxes selected={scopes} onChange={setScopes} />
+            <ScopeCheckboxes selected={scopes} onChange={(next) => { setScopes(next); clearError() }} />
             {apiOnlyScopes.map((scope) => (
               <p key={scope} className="mt-2 text-xs text-gray-500">
                 <span className="font-mono text-gray-700">{scope}</span> (managed via API only)
@@ -97,7 +128,12 @@ export default function APIKeyEditModal({ apiKey, onClose, onSaved }: Props) {
               Adding admin:write: anyone holding this token will be able to change overrides, ignores and artifacts.
             </Notice>
           )}
-          {mut.isError && <Notice tone="error">{extractError(mut.error)}</Notice>}
+          {mut.isError && (
+            <Notice tone="error">
+              {extractError(mut.error)}
+              {conflict && <span className="block mt-1">Nothing was saved. Close this dialog to see the current state of the key.</span>}
+            </Notice>
+          )}
         </div>
 
         <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-200 bg-gray-50">
@@ -105,8 +141,8 @@ export default function APIKeyEditModal({ apiKey, onClose, onSaved }: Props) {
             Cancel
           </button>
           <button
-            onClick={() => mut.mutate()}
-            disabled={mut.isPending || !canSave}
+            onClick={save}
+            disabled={!canSave}
             className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50"
           >
             {mut.isPending ? 'Saving…' : 'Save changes'}
@@ -126,6 +162,10 @@ function Notice({ tone, children }: { tone: 'warning' | 'error'; children: React
       <span>{children}</span>
     </div>
   )
+}
+
+function isConflict(e: unknown): boolean {
+  return (e as { response?: { status?: number } } | null)?.response?.status === 409
 }
 
 function extractError(e: unknown): string {

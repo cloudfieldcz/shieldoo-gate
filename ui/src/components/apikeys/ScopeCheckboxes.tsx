@@ -26,7 +26,7 @@ export default function ScopeCheckboxes({ selected, onChange }: Props) {
               onChange={() => onChange(toggleScope(selected, scope))}
               className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
             />
-            <span className="flex-1">
+            <span className="flex-1 min-w-0 break-words">
               <span className="font-mono text-xs text-gray-700">{scope}</span>
               <span className="block text-xs text-gray-500 mt-0.5">{meta.help}</span>
             </span>

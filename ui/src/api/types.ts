@@ -179,10 +179,15 @@ export interface APIKey {
   scopes?: string
 }
 
-/** PATCH /api-keys/{id}. An omitted field is left unchanged; scopes replaces the whole list. */
+/**
+ * PATCH /api-keys/{id}. An omitted field is left unchanged; scopes replaces the whole
+ * list. Send expected_scopes (the scopes the edit is based on) with it, so the server
+ * answers 409 if they were changed elsewhere instead of overwriting that change.
+ */
 export interface APIKeyUpdateRequest {
   name?: string
   scopes?: string[]
+  expected_scopes?: string[]
 }
 
 export interface PublicURLs {

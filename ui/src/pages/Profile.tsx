@@ -273,18 +273,37 @@ function KeysTable({
   queryClient: ReturnType<typeof useQueryClient>
 }) {
   const [confirmRevoke, setConfirmRevoke] = useState<APIKey | null>(null)
+  // Snapshot of the key being edited; later list refetches must not change it.
   const [editing, setEditing] = useState<APIKey | null>(null)
+  const [editError, setEditError] = useState('')
+
+  const refreshKeys = () => queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+
+  // The cached row may be outdated, so the dialog always starts from a fresh one.
+  const openEditor = useMutation({
+    mutationFn: async (key: APIKey) => {
+      const fresh = await queryClient.fetchQuery({ queryKey: ['api-keys'], queryFn: apiKeysApi.list, staleTime: 0 })
+      return fresh?.find((k) => k.id === key.id)
+    },
+    onMutate: () => setEditError(''),
+    onSuccess: (fresh, key) => {
+      if (fresh?.enabled) setEditing(fresh)
+      else setEditError(fresh ? `"${fresh.name}" has been revoked and can no longer be edited.` : `"${key.name}" no longer exists.`)
+    },
+    onError: (_, key) => setEditError(`Could not load the current state of "${key.name}". Please try again.`),
+  })
 
   const revokeMutation = useMutation({
     mutationFn: (id: number) => apiKeysApi.revoke(id),
     onSuccess: () => {
       setConfirmRevoke(null)
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+      refreshKeys()
     },
   })
 
   return (
     <>
+      {editError && <p role="alert" className="text-sm text-red-500">{editError}</p>}
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
@@ -328,15 +347,17 @@ function KeysTable({
                   {key.enabled && (
                     <>
                       <button
-                        onClick={() => setEditing(key)}
-                        className="text-gray-500 hover:text-blue-600 p-1"
+                        onClick={() => openEditor.mutate(key)}
+                        disabled={openEditor.isPending}
+                        className="text-gray-500 hover:text-blue-600 p-1 disabled:opacity-50"
                         title="Edit key"
                       >
                         <Pencil className="w-4 h-4" />
                       </button>
                       <button
                         onClick={() => setConfirmRevoke(key)}
-                        className="text-red-500 hover:text-red-700 p-1"
+                        disabled={openEditor.isPending}
+                        className="text-red-500 hover:text-red-700 p-1 disabled:opacity-50"
                         title="Revoke key"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -356,9 +377,11 @@ function KeysTable({
           apiKey={editing}
           onClose={() => setEditing(null)}
           onSaved={() => {
-            setEditing(null)
-            queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+            // A slow save may finish after this dialog was closed and another one opened.
+            setEditing((current) => (current === editing ? null : current))
+            refreshKeys()
           }}
+          onConflict={refreshKeys}
         />
       )}
 
