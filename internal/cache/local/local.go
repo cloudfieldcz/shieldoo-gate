@@ -18,8 +18,8 @@ import (
 var _ cache.CacheStore = (*LocalCacheStore)(nil)
 
 // LocalCacheStore stores cached artifacts on the local filesystem.
-// Layout: {basePath}/{seg1}/{seg2}/.../{segN}/{file}, one directory per
-// artifact ID segment, each encoded with encodeSegment (see encoding.go).
+// Layout: {basePath}/{seg1}/{seg2}/.../{segN}/artifact[.ext], one directory
+// per artifact ID segment, each encoded with encodeSegment (see encoding.go).
 type LocalCacheStore struct {
 	basePath  string
 	maxSizeGB int64
@@ -117,12 +117,54 @@ func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, err
 		return "", fmt.Errorf("local cache: reading directory %s: %w", dir, err)
 	}
 
+	// The artifact's file is "artifact[.ext]" (see finalName). Directories
+	// written before #413 hold one file with a random temp basename; a single
+	// such file is still served. Anything ambiguous (several candidates) is a
+	// miss, so the adapter re-fetches and Put leaves exactly one file.
+	var canonical, legacy []string
 	for _, e := range entries {
-		if !e.IsDir() && !isTempName(e.Name()) {
-			return filepath.Join(dir, e.Name()), nil
+		if e.IsDir() || isTempName(e.Name()) {
+			continue
+		}
+		if isFinalName(e.Name()) {
+			canonical = append(canonical, e.Name())
+		} else {
+			legacy = append(legacy, e.Name())
 		}
 	}
+	switch {
+	case len(canonical) == 1:
+		return filepath.Join(dir, canonical[0]), nil
+	case len(canonical) == 0 && len(legacy) == 1:
+		return filepath.Join(dir, legacy[0]), nil
+	}
 	return "", cache.ErrNotFound
+}
+
+// finalBase is the deterministic file name of a cached artifact inside its
+// ID directory. Re-putting an ID renames over the same name atomically.
+const finalBase = "artifact"
+
+// finalName returns finalBase plus the extension of the source file (kept so
+// http.ServeFile picks the same Content-Type as before). Extensions outside
+// [a-z0-9]{1,16} are dropped.
+func finalName(localPath string) string {
+	ext := filepath.Ext(localPath)
+	if len(ext) < 2 || len(ext) > 17 {
+		return finalBase
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return finalBase
+		}
+	}
+	return finalBase + ext
+}
+
+// isFinalName reports whether name is a name finalName can produce.
+func isFinalName(name string) bool {
+	return name == finalBase || strings.HasPrefix(name, finalBase+".")
 }
 
 // isTempName reports whether a directory entry is a temp file (".tmp-" from
@@ -181,13 +223,27 @@ func (s *LocalCacheStore) Put(_ context.Context, artifact scanner.Artifact, loca
 	}
 
 	dir := s.artifactDir(segments)
-	filename := filepath.Base(localPath)
-	if filename == "." || filename == "" {
-		filename = segments[1] + "-" + segments[2]
+	name := finalName(localPath)
+	if err := copyFile(localPath, filepath.Join(dir, name)); err != nil {
+		return err
 	}
 
-	dst := filepath.Join(dir, filename)
-	return copyFile(localPath, dst)
+	// Remove every other regular file of this ID: legacy random-named files
+	// and a final file with another extension. Temp files of concurrent
+	// writes and subdirectories of longer IDs are left alone.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("local cache: reading directory %s: %w", dir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || isTempName(e.Name()) || e.Name() == name {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("local cache: removing stale file %s: %w", filepath.Join(dir, e.Name()), err)
+		}
+	}
+	return nil
 }
 
 // Delete removes the artifact's own files. Directories of longer IDs nested
