@@ -21,6 +21,10 @@ const (
 	// EventServedUnderOverride records a soft-quarantined artifact served to a
 	// project through its ALLOW override (ADR-023).
 	EventServedUnderOverride EventType = "SERVED_UNDER_OVERRIDE"
+	// EventArtifactIDMigrated records a data migration that rewrote an
+	// artifact id (or the name of an override that keys on it); the row's
+	// artifact_id is the new id, metadata_json holds the old one (#414).
+	EventArtifactIDMigrated EventType = "ARTIFACT_ID_MIGRATED"
 )
 
 type AuditEntry struct {

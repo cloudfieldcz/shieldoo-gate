@@ -229,6 +229,7 @@ var knownEventTypes = map[string]bool{
 	"RESCAN_QUEUED":         true,
 	"ALLOWED_WITH_WARNING":  true,
 	"SERVED_UNDER_OVERRIDE": true,
+	"ARTIFACT_ID_MIGRATED":  true,
 	"LICENSE_BLOCKED":       true,
 	"LICENSE_WARNED":        true,
 	"LICENSE_CHECK_SKIPPED": true,

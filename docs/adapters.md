@@ -489,7 +489,9 @@ The `X-Shieldoo-Scanned: true` response header is set on all scanned manifest re
 
 ### Artifact ID Format
 
-Artifact IDs use safe names: `docker:{safe_name}:{ref}` where `safe_name` replaces dots and slashes with underscores. For example, `ghcr.io/org/image:latest` becomes `docker:ghcr_io_org_image:latest`.
+<a id="docker-artifact-ids"></a>Artifact IDs use safe names: `docker:{safe_name}:{ref}`. For upstream images `safe_name` replaces dots and slashes with underscores. For example, `ghcr.io/org/image:latest` becomes `docker:ghcr_io_org_image:latest`.
+
+Internal (pushed) images use an injective escaping (`model.DockerInternalSafeName`, #414): prefix `_push_`, characters `[a-z0-9.-]` kept, every other character escaped with `_` and a code (`_` → `_u`, `/` → `_s`, `:` → `_c`, `@` → `_a`, uppercase `X` → `_xx`, anything else → `_h` + 6 hex digits). `myteam/myapp:v1` becomes `docker:_push_myteam_smyapp:v1`. Two repositories therefore never share an artifact id or an `artifact_status` row: with the old `_internal_` scheme `team_a/app` and `team/a_app` mapped to the same id, so a clean push to one overwrote the other's quarantine. Data migration `050_docker_internal_artifact_ids` rewrites existing ids; overrides on pushed images use the new name.
 
 ### Image Size Surfacing
 

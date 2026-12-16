@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter/docker"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
@@ -148,4 +149,24 @@ func TestDockerPushTagMove_StatusWriteFails_Returns500AndFailsClosed(t *testing.
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+f.layer, f.projectB, nil).Code)
 	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+newLayer, f.projectB, nil).Code)
+}
+
+// Round 1, important 2: two internal repositories whose names collided under
+// the legacy safe-name scheme (team_a/app and team/a_app) must not share an
+// artifact status. A clean push to one must not lift the other's quarantine.
+func TestDockerPushSafeNameCollision_CleanPushDoesNotLiftOtherRepoQuarantine(t *testing.T) {
+	f := setupPushedImage(t)
+	l1 := f.uploadBlob(t, "team_a/app", []byte("team a layer"))
+	require.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/team_a/app/manifests/1.0", nil, imageManifest(l1)).Code)
+	_, err := f.db.Exec(`UPDATE artifact_status SET status = 'QUARANTINED', quarantine_reason = ? WHERE artifact_id = ?`,
+		model.SoftReason("flagged"), "docker:"+docker.MakeSafeName("", "team_a/app")+":1.0")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, f.serve(t, http.MethodGet, "/v2/team_a/app/manifests/1.0", f.projectB, nil).Code)
+
+	l2 := f.uploadBlob(t, "team/a_app", []byte("attacker layer"))
+	require.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/team/a_app/manifests/1.0", nil, imageManifest(l2)).Code)
+
+	assert.Equal(t, http.StatusForbidden, f.serve(t, http.MethodGet, "/v2/team_a/app/manifests/1.0", f.projectB, nil).Code, "team_a/app stays quarantined")
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/team_a/app/blobs/"+l1, f.projectB, nil).Code)
+	assert.Equal(t, http.StatusOK, f.serve(t, http.MethodGet, "/v2/team/a_app/manifests/1.0", f.projectB, nil).Code)
 }
