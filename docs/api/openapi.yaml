@@ -514,7 +514,7 @@ paths:
           description: Filter by event type
           schema:
             type: string
-            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, SERVED_UNDER_OVERRIDE, INTEGRITY_VIOLATION, ARTIFACT_DELETED, api_key_scope_changed, api_key_renamed, api_key_regenerated]
+            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
       responses:
         "200":
           description: Paginated list of audit log entries
@@ -1941,10 +1941,16 @@ paths:
 
   /api/v1/vulnerabilities/components/{id}/ignores:
     get:
-      summary: List CVE ignore records for a component (active + revoked + expired)
+      summary: List CVE ignore records for a component (active; `include=expired` adds recently revoked/expired)
       operationId: listComponentIgnores
       tags: [vuln-scan]
-      parameters: [{ name: id, in: path, required: true, schema: { type: integer, format: int64 } }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+        - name: include
+          in: query
+          required: false
+          description: "`expired` adds `expired`: ignores revoked (manually or by the expiry sweep) in the last 60 days."
+          schema: { type: string, enum: [expired] }
       responses:
         "200":
           description: Ignore list
@@ -1955,6 +1961,11 @@ paths:
                 properties:
                   items:
                     type: array
+                    description: Active ignores (not revoked, not past `expires_at`).
+                    items: { $ref: "#/components/schemas/Ignore" }
+                  expired:
+                    type: array
+                    description: Present only with `include=expired`.
                     items: { $ref: "#/components/schemas/Ignore" }
 
     post:
@@ -2696,7 +2707,7 @@ components:
           format: date-time
         event_type:
           type: string
-          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, SERVED_UNDER_OVERRIDE, api_key_scope_changed, api_key_renamed, api_key_regenerated]
+          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
         artifact_id:
           type: string
         client_ip:
@@ -2909,7 +2920,7 @@ components:
           items: { $ref: "#/components/schemas/ProjectOverride" }
         cve_ignores:
           type: array
-          description: Active (not revoked) CVE ignores of every component of the project (disabled components included, flagged by `component_enabled`), ordered by component name and CVE id.
+          description: Active (not revoked, not past `expires_at`) CVE ignores of every component of the project (disabled components included, flagged by `component_enabled`), ordered by component name and CVE id.
           items: { $ref: "#/components/schemas/ProjectCVEIgnore" }
 
     PolicyOverridePage:

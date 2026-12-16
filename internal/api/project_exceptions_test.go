@@ -1,7 +1,6 @@
 package api_test
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -24,7 +23,7 @@ func seedProjectComponent(t *testing.T, db *config.GateDB, projectID int64, name
 	require.NoError(t, err)
 	id, err := res.LastInsertId()
 	require.NoError(t, err)
-	require.NoError(t, component.NewStore(db).ReplaceComponentPackages(context.Background(), id, pkgs))
+	publishInventory(t, db, id, pkgs)
 	return id
 }
 
@@ -166,6 +165,24 @@ func TestHandleGetProjectExceptions_ReturnsActiveOverridesAndIgnores(t *testing.
 	assert.Equal(t, "2.32.3", ig.PackageVersion)
 	assert.Equal(t, "bob@example.com", ig.CreatedByEmail)
 	assert.True(t, ig.ComponentEnabled)
+}
+
+func TestHandleGetProjectExceptions_ExpiredIgnore_Hidden(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	pid := seedProject(t, svc, "acme")
+	web := seedProjectComponent(t, db, pid, "web")
+	insertCVEIgnore(t, db, web, "CVE-2024-0001", "requests", "", false)
+	insertCVEIgnore(t, db, web, "CVE-2024-0002", "requests", "", false)
+	_, err := db.Exec(`UPDATE cve_ignores SET expires_at = ? WHERE cve_id = 'CVE-2024-0002'`,
+		time.Now().UTC().Add(-time.Minute))
+	require.NoError(t, err)
+
+	rec := doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/exceptions", pid), nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body exceptionsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Len(t, body.CVEIgnores, 1)
+	assert.Equal(t, "CVE-2024-0001", body.CVEIgnores[0].CVEID)
 }
 
 func TestHandleGetProjectExceptions_DisabledComponent_IgnoreMarkedNotHidden(t *testing.T) {

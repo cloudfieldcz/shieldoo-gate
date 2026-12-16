@@ -62,14 +62,24 @@ In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
 - `045_override_unique_index_canonical_name` — re-runs the `025` canonicalisation (idempotent; catches rows written since), then rebuilds `idx_policy_overrides_unique_active` with a case-insensitive NuGet name expression. A Go data migration rather than an SQL file because SQL migrations run before data migrations, and the new index would fail on a legacy NuGet `Foo` + `foo` pair that `025` has not yet merged. Runs inside `runDataMigrations` (db-only).
+- `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
-SQLite PRAGMAs applied at startup:
+SQLite PRAGMAs applied to **every pooled connection**:
 ```sql
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 ```
+
+`foreign_keys` and `busy_timeout` are per-connection settings. `database/sql` keeps a pool of connections, so running them once at startup would configure only one connection. `initSQLite` therefore opens the database through its own driver name, `sqlite3_gate`. That driver is `mattn/go-sqlite3` with a `ConnectHook` that runs the three PRAGMAs on each new connection.
+
+- The hook works with any `database.sqlite.path` form: a plain path, a `file:` URI with query parameters, or `:memory:`.
+- The hook runs after the driver's DSN parameters, so `?_foreign_keys=off` cannot turn enforcement off.
+- `journal_mode=WAL` persists in the database file. Repeating it per connection is a no-op.
+- The `audit_log` extension columns stay without foreign keys (see [`audit_log` (vuln-scan extensions)](#audit_log-vuln-scan-extensions)).
+- Regression tests: `internal/config/db_sqlite_pragmas_test.go`.
+- Upgrading an existing SQLite deployment: see [Upgrade notes](deployment.md#upgrade-notes).
 
 ## Entity Relationship Diagram
 
@@ -334,6 +344,27 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
 | `PROJECT_NOT_FOUND` | Strict-mode request referenced an unknown project label |
 | `SBOM_GENERATED` | Per-project CycloneDX 1.5 SBOM exported via `GET /api/v1/projects/{id}/sbom` (`metadata_json`: `project_label`, `size_bytes`, `format`) |
+| `INTEGRITY_VIOLATION` | Cached or upstream artifact bytes no longer match the recorded SHA-256 |
+| `ARTIFACT_DELETED` | Artifact removed from cache and store via the admin API |
+| `SCANNER_VERDICT_DOWNGRADED` | version-diff downgraded a scanner verdict (`metadata_json`: scanner, original/downgraded verdict, AI confidence) |
+| `sbom_uploaded` | SBOM uploaded for a project |
+| `scan_run_failed` | A vulnerability scan run failed |
+| `scan_run_reaped` | Stale-run reaper aged out a scan run stuck in `pending`/`running` (janitorial, not a failure) |
+| `rescan_triggered` | Vulnerability rescan triggered |
+| `ignore_created` / `ignore_revoked` / `ignore_expired` | Vulnerability ignore rule lifecycle |
+| `ai_draft_called` / `ai_draft_accepted` | AI-drafted ignore justification requested / accepted |
+| `anomaly_acknowledged` | Scan anomaly acknowledged by an admin |
+| `api_key_scope_changed` | API key scopes edited (`metadata_json`: old/new scopes, added/removed) |
+| `api_key_renamed` | API key renamed (no scope change) |
+| `api_key_regenerated` | API key got a new secret; the old one stopped working |
+| `super_token_used` | Global super-token authenticated a request |
+| `repo_url_changed` | Project repository URL edited |
+| `sbom_integrity_violation` | Stored SBOM SHA-256 mismatch detected on read |
+| `vuln_notification_sent` | Per-project e-mail about new CRITICAL findings sent (recipient addresses are not stored) |
+| `notification_recipients_changed` | Project notification recipient list edited |
+| `scan.new_critical` / `scan.new_high` / `scan.anomaly_detected` / `ignore.expired` | Vulnerability scan alert events consumed by the alerter (opt-in) |
+
+The `event_type` enums in `docs/api/openapi.yaml` (`AuditEntry` and the `listAudit` filter) must list every `model.EventType` constant; `TestAuditEventTypes_OpenAPIEnums_ContainEveryConstant` in `internal/model` fails when one is missing.
 
 **Go struct:** `model.AuditEntry` (`internal/model/audit.go`)
 
@@ -816,9 +847,14 @@ in 100-row VALUES batches.
 
 ### `component_packages` (vuln-scan)
 
-Package inventory of each component's latest successful SBOM scan. Fully
-replaced by `ScanService.Run` (after `last_scan_id` moves) from the already
-SHA-256-verified SBOM body, so readers never touch SBOM blobs. Informational
+Package inventory of each component's latest successful SBOM scan. Converged
+by `ScanService.Run` (after `last_scan_id` moves) from the already
+SHA-256-verified SBOM body, so readers never touch SBOM blobs. Only the run that
+is still `components.last_scan_id` writes it (an older run finishing late is
+skipped), and the diff is applied in short transactions of at most 500 rows.
+The write is not atomic: after a failed chunk, or a superseding run that never
+writes, the inventory stays partly updated until the component's next
+successful scan. Informational
 only — see [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping).
 
 | Column | Type | Description |
@@ -845,11 +881,11 @@ matching scope is per-package or per-version depending on `package_version` — 
 | `package_version` | TEXT (nullable) | **Selects the matching scope.** NULL or `''` → per-package (every version of the package, the historical behaviour). Non-empty → per-version: only findings at exactly that version are suppressed |
 | `reason` | TEXT NOT NULL | Operator-supplied explanation |
 | `ai_draft_accepted` | BOOLEAN NOT NULL DEFAULT FALSE | True when reason came verbatim from the AI drafter |
-| `expires_at` | TIMESTAMPTZ | Optional expiry; the ignore-expiry watcher revokes after this time |
+| `expires_at` | TIMESTAMPTZ | Optional expiry. Active means `revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now)`, so an expired ignore stops suppressing new scans and notifications at once; the ignore-expiry watcher revokes it within the hour. Always stored in UTC (data migration `046_cve_ignore_expiry_utc` normalised older SQLite rows); see [Ignore expiry](vulnerability-scan.md#ignore-expiry) |
 | `created_against_run_id` | INTEGER | The scan run that surfaced the CVE |
 | `created_by_email` | TEXT NOT NULL | Operator email (from OIDC or PAT owner) |
 | `created_at` | TIMESTAMPTZ NOT NULL | Creation timestamp |
-| `revoked_at` / `revoked_by_email` | TIMESTAMPTZ / TEXT | Set on manual revoke or expiry |
+| `revoked_at` / `revoked_by_email` | TIMESTAMPTZ / TEXT | Set on manual revoke or expiry (`revoked_by_email = system:ignore-expiry`) |
 
 **Indexes:** UNIQUE `(component_id, cve_id, package_name) WHERE revoked_at IS NULL` (partial — many revoked rows are allowed).
 

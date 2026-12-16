@@ -346,7 +346,7 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 		for i := range items {
 			refs[i] = component.NormalizePackageRef(items[i].Ecosystem, items[i].Name, items[i].Version)
 		}
-		byRef, cErr := component.NewStore(s.db).ComponentsForPackages(r.Context(), refs)
+		byRef, cErr := component.NewStore(s.db).ComponentsForPackages(r.Context(), refs, nil) // global list: every project
 		if cErr != nil {
 			log.Warn().Err(cErr).Msg("artifacts: component lookup failed")
 		}

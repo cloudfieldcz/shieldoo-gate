@@ -26,7 +26,9 @@ type dataMigration struct {
 var dataMigrations = []dataMigration{
 	{name: "024_pypi_canonical_names", fn: migratePyPICanonicalNames},
 	{name: "025_override_canonical_names", fn: migrateOverrideCanonicalNames},
+	// Must stay after 025: it relies on 025 having merged legacy duplicates.
 	{name: "045_override_unique_index_canonical_name", fn: migrateOverrideUniqueIndexCanonicalName},
+	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
 }
 
 // runDataMigrations applies any pending Go-level data migrations. Tracked in
@@ -300,12 +302,24 @@ func canonicalizePopularPackagesPyPI(ctx context.Context, db *sqlx.DB) error {
 // row. ALLOW and DENY never collide (kind is part of the key). Runs in one
 // transaction; idempotent.
 func migrateOverrideCanonicalNames(ctx context.Context, db *sqlx.DB) error {
-	return canonicalizeOverrideNames(ctx, db, "025")
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := canonicalizeOverrideNames(ctx, tx, "025"); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
 }
 
-// canonicalizeOverrideNames is the body of migrateOverrideCanonicalNames;
-// migration labels the revocation reason ("revoked by migration <label>").
-func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration string) error {
+// canonicalizeOverrideNames is the body of migrateOverrideCanonicalNames,
+// run inside the caller's transaction (the caller commits). migration labels
+// the revocation reason ("revoked by migration <label>") and the audit rows.
+func canonicalizeOverrideNames(ctx context.Context, tx *sqlx.Tx, migration string) error {
 	type row struct {
 		ID        int64         `db:"id"`
 		Ecosystem string        `db:"ecosystem"`
@@ -317,12 +331,6 @@ func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration strin
 		Revoked   bool          `db:"revoked"`
 		ExpiresAt sql.NullTime  `db:"expires_at"`
 	}
-
-	tx, err := db.BeginTxx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck
 
 	var all []row
 	if err := tx.SelectContext(ctx, &all,
@@ -420,9 +428,6 @@ func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration strin
 			return fmt.Errorf("renaming override %d: %w", r.ID, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
 	renamedIDs := make([]int64, len(renames))
 	for i, r := range renames {
 		renamedIDs[i] = r.ID
@@ -430,17 +435,18 @@ func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration strin
 	log.Info().Str("migration", migration).
 		Int("renamed", len(renames)).Ints64("renamed_ids", renamedIDs).
 		Int("revoked_duplicates", len(revokedIDs)).Ints64("revoked_ids", revokedIDs).
-		Msg("policy override canonical-name migration done")
+		Msg("policy override canonical-name migration staged (committed by the caller)")
 	return nil
 }
 
-// overrideUniqueActiveIndexSQL is the partial unique index on active
-// overrides. The name column is compared case-insensitively for NuGet
-// (`nuget` and `nuget__<index>`), matching policy.OverrideNameColumn, so a
-// legacy `Contoso.Lib` and a new `contoso.lib` cannot both be active. PyPI
-// names are canonicalised on every write path (PEP 503 is not expressible in
-// portable SQL), all other ecosystems are case-sensitive. Valid in SQLite
-// (3.23+) and PostgreSQL alike.
+// overrideUniqueActiveIndexSQL is the canonical definition of the partial
+// unique index on active overrides (migration 026 created an older, case-exact
+// form; docs/data-model.md quotes this one). The name column is compared
+// case-insensitively for NuGet (`nuget` and `nuget__<index>`), matching
+// policy.OverrideNameColumn, so a legacy `Contoso.Lib` and a new
+// `contoso.lib` cannot both be active. PyPI names are canonicalised on every
+// write path (PEP 503 is not expressible in portable SQL), all other
+// ecosystems are case-sensitive. Valid in SQLite (3.23+) and PostgreSQL alike.
 const overrideUniqueActiveIndexSQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_overrides_unique_active
 	ON policy_overrides (
 		ecosystem,
@@ -455,15 +461,17 @@ const overrideUniqueActiveIndexSQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_poli
 // migrations; building the index first would fail on a legacy `Foo` + `foo`
 // pair). It re-runs the idempotent name canonicalisation first so rows
 // written between 025 and this migration cannot block the index either.
+// Canonicalisation and the index rebuild share one transaction: a replica
+// that dies in between leaves nothing half-done for the next rollout step.
 func migrateOverrideUniqueIndexCanonicalName(ctx context.Context, db *sqlx.DB) error {
-	if err := canonicalizeOverrideNames(ctx, db, "045"); err != nil {
-		return err
-	}
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if err := canonicalizeOverrideNames(ctx, tx, "045"); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS idx_policy_overrides_unique_active`); err != nil {
 		return fmt.Errorf("dropping unique index: %w", err)
 	}
@@ -472,6 +480,50 @@ func migrateOverrideUniqueIndexCanonicalName(ctx context.Context, db *sqlx.DB) e
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// migrateCVEIgnoreExpiryUTC rewrites cve_ignores.expires_at to UTC on SQLite.
+// Before issue #394 the API stored the client's RFC3339 offset verbatim
+// ("... +14:00"), and SQLite compares the TEXT column lexically against a UTC
+// "now", so such an ignore stayed active for up to 14 h past its real expiry
+// (or expired early with a negative offset). The instant is preserved; only
+// the representation changes. PostgreSQL stores TIMESTAMPTZ and compares
+// instants, so this is a no-op there. Idempotent.
+func migrateCVEIgnoreExpiryUTC(ctx context.Context, db *sqlx.DB) error {
+	if db.DriverName() == "postgres" {
+		return nil
+	}
+	type row struct {
+		ID        int64        `db:"id"`
+		ExpiresAt sql.NullTime `db:"expires_at"`
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var rows []row
+	if err := tx.SelectContext(ctx, &rows,
+		`SELECT id, expires_at FROM cve_ignores WHERE expires_at IS NOT NULL`); err != nil {
+		return fmt.Errorf("listing cve_ignores: %w", err)
+	}
+	for _, r := range rows {
+		if !r.ExpiresAt.Valid {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE cve_ignores SET expires_at = ? WHERE id = ?`,
+			r.ExpiresAt.Time.UTC(), r.ID); err != nil {
+			return fmt.Errorf("rewriting cve_ignores %d expires_at: %w", r.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	if len(rows) > 0 {
+		log.Info().Int("rows", len(rows)).Msg("data migration 046: cve_ignores.expires_at normalised to UTC")
 	}
 	return nil
 }

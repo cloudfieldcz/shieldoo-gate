@@ -22,7 +22,7 @@ func seedComponentInventory(t *testing.T, db *config.GateDB, name string, pkgs .
 	require.NoError(t, err)
 	id, err := res.LastInsertId()
 	require.NoError(t, err)
-	require.NoError(t, component.NewStore(db).ReplaceComponentPackages(context.Background(), id, pkgs))
+	publishInventory(t, db, id, pkgs)
 	return id
 }
 
@@ -128,4 +128,21 @@ func TestHandleListArtifacts_FilterByDisabledComponent_ReturnsEmpty(t *testing.T
 	require.Equal(t, http.StatusOK, code)
 	assert.Equal(t, 0, total)
 	assert.Empty(t, items)
+}
+
+// publishInventory stores pkgs as the inventory of a fresh finished scan run of
+// componentID, the way ScanService.Run does on success.
+func publishInventory(t *testing.T, db *config.GateDB, componentID int64, pkgs []component.PackageRef) {
+	t.Helper()
+	ctx := context.Background()
+	res, err := db.Exec(`INSERT INTO scan_runs (component_id, trigger, status, sbom_blob_path, sbom_size_bytes, sbom_sha256)
+	                     VALUES (?, 'upload', 'done', 'sboms/x.json', 1, 'abc')`, componentID)
+	require.NoError(t, err)
+	runID, err := res.LastInsertId()
+	require.NoError(t, err)
+	store := component.NewStore(db)
+	require.NoError(t, store.SetLastScanID(ctx, componentID, runID))
+	applied, err := store.ReplaceComponentPackages(ctx, componentID, runID, pkgs)
+	require.NoError(t, err)
+	require.True(t, applied)
 }

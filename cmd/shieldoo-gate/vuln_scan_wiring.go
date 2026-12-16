@@ -167,8 +167,13 @@ func setupVulnScan(ctx context.Context, cfg *config.Config, db *config.GateDB, b
 		// Delivery off: still mark each cycle's runs handled, so enabling delivery
 		// later does not mail findings from the time it was off.
 		rescanScheduler.WithAfterCycle(func(ctx context.Context) {
-			if _, err := notifier.MarkPendingHandled(ctx); err != nil {
-				log.Warn().Err(err).Msg("notification: marking runs handled while delivery is disabled")
+			marked, err := notifier.MarkPendingHandled(ctx)
+			if err != nil {
+				log.Warn().Err(err).Int("marked", marked).Msg("notification: marking runs handled while delivery is disabled")
+				return
+			}
+			if marked > 0 {
+				log.Debug().Int("marked", marked).Msg("notification: delivery disabled, rescan runs marked handled without mail")
 			}
 		})
 	}
@@ -202,7 +207,7 @@ func setupVulnScan(ctx context.Context, cfg *config.Config, db *config.GateDB, b
 	retention := scheduler.NewScanRunRetentionReaper(retentionCfg, db, blobStore)
 	retention.Start(ctx)
 
-	expiryWatcher := scheduler.NewIgnoreExpiryWatcher(scheduler.IgnoreExpiryConfig{Interval: time.Hour}, db, ignoreSvc, auditWriter)
+	expiryWatcher := scheduler.NewIgnoreExpiryWatcher(scheduler.IgnoreExpiryConfig{Interval: time.Hour}, ignoreSvc)
 	expiryWatcher.Start(ctx)
 
 	orphan := scheduler.NewOrphanBlobSweeper(db, blobStore, "sboms/components/")

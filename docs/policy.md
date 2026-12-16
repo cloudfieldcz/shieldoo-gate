@@ -329,7 +329,7 @@ Every endpoint that creates an override requires a project. No endpoint writes a
 | `POST` | `/api/v1/artifacts/{id}/override` | Create a project ALLOW override from an artifact. Body: `project_id` (required), `scope`, `reason`. |
 | `POST` | `/api/v1/artifacts/{id}/release` | Release an artifact for one project. Body: `project_id` (required), `reason` (optional). Creates a version-scoped project ALLOW override (package-scoped if the artifact's `version` is `*`). The shared status stays unchanged. **Returns 409 `hard_quarantine`** for a hard quarantine and **409 `project_deny_override`** when the project has an active DENY override for the artifact (DENY wins, so the release would not take effect; revoke the DENY first), 503 when the status or override read fails. |
 | `GET`  | `/api/v1/projects/{id}/overrides` | List per-project overrides (active + revoked), each with `components` |
-| `GET`  | `/api/v1/projects/{id}/exceptions` | Every active exception of the project: non-revoked overrides (with `components`) and the active CVE ignores of its components — feeds the **Overrides** tab on Project Detail |
+| `GET`  | `/api/v1/projects/{id}/exceptions` | Every active exception of the project: non-revoked overrides (with `components`) and the active (not revoked, not expired) CVE ignores of its components — feeds the **Overrides** tab on Project Detail |
 | `POST` | `/api/v1/projects/{id}/overrides` | Create per-project override (`kind` = `allow` or `deny`, `scope` = `package` or `version`, `reason` mandatory). |
 | `POST` | `/api/v1/projects/{id}/overrides/{overrideId}/revoke` | Revoke a per-project override (idempotent) |
 | `GET`  | `/api/v1/projects/{id}/artifacts` | Project artifacts pane data — merged list of pulled artifacts, license-block events, and active overrides with a `decision` field per row |
@@ -344,7 +344,7 @@ Override list responses carry `components`: the enabled components **of the over
 
 - overrides stay per project, not per component — a new component with the same dependency uses the project override automatically;
 - it is empty when the project has no vulnerability scan, for docker packages (SBOM purls never map to proxied docker artifacts) and for legacy global rows;
-- it comes from the `component_packages` inventory (migration 043) via one batch lookup per response, so a page of overrides costs one extra query.
+- it comes from the `component_packages` inventory (migration 043) via one batch lookup per response, so a page of overrides costs one extra query. The lookup is filtered in SQL to the projects of the overrides on the page (`components.project_id IN (...)`), so components of other projects are never loaded.
 
 ### Admin UI: Overrides page, project Overrides tab and release dialog
 

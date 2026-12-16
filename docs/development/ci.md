@@ -22,8 +22,9 @@ Three jobs, all `permissions: contents: read`:
   (`go test -race`). CGO is on (go-sqlite3 + `-race` require it); gcc is present on
   `ubuntu-latest`. The job also sets up Node, because `make lint` shells out to the
   pinned Redocly CLI. Go tests run on SQLite; the few PostgreSQL-only
-  regression tests (e.g. `TestCreateProjectOverride_Postgres_ReturnsRowID`,
-  lib/pq has no `LastInsertId`; `TestGateTx_QueryMethods_Postgres_RebindPlaceholders`
+  regression tests (e.g. `TestCreateProjectOverride_Postgres_ReturnsRowID` and
+  `TestAnomalyDetectorEvaluate_Postgres_ReturnsPersistedID`, lib/pq has no
+  `LastInsertId`, so production inserts use `INSERT ... RETURNING id`; `TestGateTx_QueryMethods_Postgres_RebindPlaceholders`
   and `TestHandleReleaseArtifact_Postgres_*`, a `?` placeholder that skipped the
   rebind inside a transaction) skip unless `SGW_TEST_POSTGRES_DSN` points at a
   scratch database — set it locally to run them; PostgreSQL behaviour in CI is

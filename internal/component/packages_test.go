@@ -88,14 +88,13 @@ func seedComponent(t *testing.T, db *config.GateDB, name string, enabled bool) i
 func TestStoreReplaceComponentPackages_SecondCall_ReplacesInventory(t *testing.T) {
 	db := newTestDB(t)
 	store := component.NewStore(db)
-	ctx := context.Background()
 	cid := seedComponent(t, db, "api", true)
 
-	require.NoError(t, store.ReplaceComponentPackages(ctx, cid, []component.PackageRef{
+	require.NoError(t, replaceInventory(t, db, store, cid, []component.PackageRef{
 		{Ecosystem: "pypi", Name: "requests", Version: "2.31.0"},
 		{Ecosystem: "pypi", Name: "flask", Version: "3.0.0"},
 	}))
-	require.NoError(t, store.ReplaceComponentPackages(ctx, cid, []component.PackageRef{
+	require.NoError(t, replaceInventory(t, db, store, cid, []component.PackageRef{
 		{Ecosystem: "pypi", Name: "requests", Version: "2.32.0"},
 	}))
 
@@ -114,13 +113,13 @@ func TestStoreComponentsForPackages_ExactAndAnyVersion_ReturnsOwningComponents(t
 
 	requests231 := component.PackageRef{Ecosystem: "pypi", Name: "requests", Version: "2.31.0"}
 	requests232 := component.PackageRef{Ecosystem: "pypi", Name: "requests", Version: "2.32.0"}
-	require.NoError(t, store.ReplaceComponentPackages(ctx, api, []component.PackageRef{requests231}))
-	require.NoError(t, store.ReplaceComponentPackages(ctx, worker, []component.PackageRef{requests231, requests232}))
-	require.NoError(t, store.ReplaceComponentPackages(ctx, retired, []component.PackageRef{requests231}))
+	require.NoError(t, replaceInventory(t, db, store, api, []component.PackageRef{requests231}))
+	require.NoError(t, replaceInventory(t, db, store, worker, []component.PackageRef{requests231, requests232}))
+	require.NoError(t, replaceInventory(t, db, store, retired, []component.PackageRef{requests231}))
 
 	anyVersion := component.PackageRef{Ecosystem: "pypi", Name: "requests"}
 	npmRequests := component.PackageRef{Ecosystem: "npm", Name: "requests", Version: "2.31.0"}
-	got, err := store.ComponentsForPackages(ctx, []component.PackageRef{requests231, requests232, anyVersion, npmRequests})
+	got, err := store.ComponentsForPackages(ctx, []component.PackageRef{requests231, requests232, anyVersion, npmRequests}, nil)
 	require.NoError(t, err)
 
 	names := func(refs []component.ComponentRef) []string {
@@ -138,7 +137,7 @@ func TestStoreComponentsForPackages_ExactAndAnyVersion_ReturnsOwningComponents(t
 }
 
 func TestStoreComponentsForPackages_EmptyInput_ReturnsEmptyMap(t *testing.T) {
-	got, err := component.NewStore(newTestDB(t)).ComponentsForPackages(context.Background(), nil)
+	got, err := component.NewStore(newTestDB(t)).ComponentsForPackages(context.Background(), nil, nil)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
@@ -164,8 +163,78 @@ func TestScanServiceRun_SBOMWithPackages_PersistsInventory(t *testing.T) {
 	require.NoError(t, svc.Run(ctx, runID))
 
 	ref := component.PackageRef{Ecosystem: "pypi", Name: "requests", Version: "2.31.0"}
-	got, err := store.ComponentsForPackages(ctx, []component.PackageRef{ref})
+	got, err := store.ComponentsForPackages(ctx, []component.PackageRef{ref}, nil)
 	require.NoError(t, err)
 	require.Len(t, got[ref], 1)
 	assert.Equal(t, cid, got[ref][0].ID)
+}
+
+// seedProjectComponent inserts an enabled component under a fresh project and
+// returns the project and component ids.
+func seedProjectComponent(t *testing.T, db *config.GateDB, label, name string) (projectID, componentID int64) {
+	t.Helper()
+	res, err := db.Exec(`INSERT INTO projects (label, display_name, created_via, created_at, enabled)
+	                     VALUES (?, ?, 'api', CURRENT_TIMESTAMP, 1)`, label, label)
+	require.NoError(t, err)
+	projectID, err = res.LastInsertId()
+	require.NoError(t, err)
+	res, err = db.Exec(`INSERT INTO components (project_id, name, ecosystem, enabled) VALUES (?, ?, 'pypi', 1)`, projectID, name)
+	require.NoError(t, err)
+	componentID, err = res.LastInsertId()
+	require.NoError(t, err)
+	return projectID, componentID
+}
+
+func TestStoreComponentsForPackages_ProjectFilter_ReturnsOnlyThoseProjects(t *testing.T) {
+	db := newTestDB(t)
+	store := component.NewStore(db)
+	ctx := context.Background()
+	ref := component.PackageRef{Ecosystem: "pypi", Name: "requests", Version: "2.31.0"}
+
+	projA, compA := seedProjectComponent(t, db, "team-a", "api")
+	projB, compB := seedProjectComponent(t, db, "team-b", "api")
+	_, compC := seedProjectComponent(t, db, "team-c", "api")
+	for _, cid := range []int64{compA, compB, compC} {
+		require.NoError(t, replaceInventory(t, db, store, cid, []component.PackageRef{ref}))
+	}
+
+	ids := func(refs []component.ComponentRef) []int64 {
+		out := []int64{}
+		for _, r := range refs {
+			out = append(out, r.ID)
+		}
+		return out
+	}
+
+	got, err := store.ComponentsForPackages(ctx, []component.PackageRef{ref}, []int64{projA})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{compA}, ids(got[ref]), "only project A's component")
+
+	got, err = store.ComponentsForPackages(ctx, []component.PackageRef{ref}, []int64{projA, projB})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{compA, compB}, ids(got[ref]))
+
+	got, err = store.ComponentsForPackages(ctx, []component.PackageRef{ref}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []int64{compA, compB, compC}, ids(got[ref]), "nil filter means every project")
+
+	got, err = store.ComponentsForPackages(ctx, []component.PackageRef{ref}, []int64{})
+	require.NoError(t, err)
+	assert.Empty(t, got, "an empty, non-nil filter matches no project")
+}
+
+// replaceInventory publishes pkgs as the inventory of a fresh finished scan run
+// of componentID, the way ScanService.Run does on success.
+func replaceInventory(t *testing.T, db *config.GateDB, store *component.Store, componentID int64, pkgs []component.PackageRef) error {
+	t.Helper()
+	ctx := context.Background()
+	runID := insertDoneRun(t, db, componentID)
+	if err := store.SetLastScanID(ctx, componentID, runID); err != nil {
+		return err
+	}
+	applied, err := store.ReplaceComponentPackages(ctx, componentID, runID, pkgs)
+	if err == nil && !applied {
+		t.Fatalf("inventory of run %d was not applied", runID)
+	}
+	return err
 }
