@@ -597,35 +597,48 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 }
 
 // commitPushedManifest records an allowed pushed manifest: its layer refs, its
-// artifact + shared status, then the tag. Any failure aborts the push (the
+// tag, and its artifact + shared status. Any failure aborts the push (the
 // caller answers 500) and every intermediate state fails closed:
-//   - A clean shared status: refs are replaced first. Until the status is
-//     written they sit under the previous status of the tag's artifact id;
-//     when that was blocking, the new layers stay blocked. The old
-//     manifest's layers leave the ref set before the status can turn clean
-//     (#414).
+//   - A clean shared status on an existing artifact id (tag move, re-push):
+//     refs, then tag, then status. Until the status is
+//     written, the new manifest and its layers sit under the previous status
+//     of the tag's artifact id; when that was blocking, they stay blocked. The
+//     old manifest's layers leave the ref set, and the tag leaves the old
+//     manifest, before the status can turn clean (#414). A new artifact id
+//     (new tag) has no previous status: refs, status, tag.
 //   - A non-clean shared status (served to the pushing project through an
-//     ALLOW override): the blocking status is written first, so the new refs
-//     never sit under a previous clean status.
+//     ALLOW override): status, then refs, then tag, so neither the new refs
+//     nor the tag ever sit under a previous clean status.
 //
-// The tag moves last, so a failure leaves it on the old manifest.
+// A failed tag move leaves the tag on the old manifest.
 func (a *DockerAdapter) commitPushedManifest(repoID int64, ref, artifactID, manifestDigest string, body []byte, sa scanner.Artifact, status model.Status, reason string, at *time.Time, scanResults []scanner.ScanResult) error {
 	refs := append(parseManifestBlobDigests(body), manifestDigest)
 	persist := func() error {
 		return a.persistArtifact(artifactID, sa, sa.SHA256, body, status, reason, at, scanResults)
 	}
 	recordRefs := func() error { return RecordBlobRefs(a.db, repoID, artifactID, refs) }
-	steps := []func() error{recordRefs, persist}
-	if status != model.StatusClean {
-		steps = []func() error{persist, recordRefs}
+	tag := func() error { return UpsertTag(a.db, repoID, ref, manifestDigest, artifactID) }
+	var steps []func() error
+	switch {
+	case status != model.StatusClean:
+		steps = []func() error{persist, recordRefs, tag}
+	default:
+		// docker_tags.artifact_id references artifacts(id): a brand-new tag
+		// needs the artifact row first. It has no previous status to fail
+		// open under, so refs → status → tag is safe there.
+		var existing int
+		if err := a.db.Get(&existing, a.db.Rebind(`SELECT COUNT(*) FROM artifacts WHERE id = ?`), artifactID); err != nil {
+			return fmt.Errorf("docker push: checking %s: %w", artifactID, err)
+		}
+		steps = []func() error{recordRefs, tag, persist}
+		if existing == 0 {
+			steps = []func() error{recordRefs, persist, tag}
+		}
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {
 			return fmt.Errorf("docker push: committing %s: %w", artifactID, err)
 		}
-	}
-	if err := UpsertTag(a.db, repoID, ref, manifestDigest, artifactID); err != nil {
-		return fmt.Errorf("docker push: tagging %s: %w", artifactID, err)
 	}
 	return nil
 }

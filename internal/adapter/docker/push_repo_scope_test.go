@@ -226,3 +226,20 @@ func TestDockerPushManifest_TooManyReferences_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "MANIFEST_INVALID")
 }
+
+// Round 2, minor 1: on a clean push the tag moves before the status. If the
+// tag move fails, the status must stay on the old (soft-quarantined) manifest,
+// so its manifest JSON is not served under the new clean verdict.
+func TestDockerPushTagMove_TagWriteFails_Returns500AndOldManifestStaysRefused(t *testing.T) {
+	f := setupPushedImage(t)
+	f.setStatus(t, model.StatusQuarantined, model.SoftReason("flagged"))
+	newLayer := f.uploadBlob(t, "myteam/myapp", []byte("replacement layer"))
+	_, err := f.db.Exec(`CREATE TRIGGER fail_tag BEFORE UPDATE ON docker_tags BEGIN SELECT RAISE(ABORT, 'injected'); END`)
+	require.NoError(t, err)
+
+	assert.Equal(t, http.StatusInternalServerError, f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/v1.0", nil, imageManifest(newLayer)).Code)
+	var status string
+	require.NoError(t, f.db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = ?`, f.artifact).Scan(&status))
+	assert.Equal(t, string(model.StatusQuarantined), status)
+	assert.Equal(t, http.StatusForbidden, f.serve(t, http.MethodGet, "/v2/myteam/myapp/manifests/v1.0", f.projectB, nil).Code)
+}
