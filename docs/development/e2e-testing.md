@@ -461,7 +461,7 @@ The corresponding implementation guarantees (per-ecosystem metadata is a
 scan-bypass surface): fail closed on a foreign download host, fail closed on
 non-parseable/unexpected content, and use a **real parser** (HTML tokenizer for
 PyPI, `encoding/json` for npm/NuGet/RubyGems) — never a verbatim relay of a
-rewritable document. See [`adapters.md`](../adapters.md#multi-upstream-indexes) for
+rewritable document. See [`adapters.md`](../adapters.md#pypi-multi-upstream-indexes) for
 the per-adapter rules.
 
 ### 5.6 Why the flat-coordinate ecosystems must be `packages`-scoped
