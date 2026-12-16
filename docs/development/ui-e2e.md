@@ -135,6 +135,7 @@ button.
 | Variable | Meaning |
 |---|---|
 | `SGW_UI_E2E_PROXY` | any value enables the spec |
+| `SGW_UI_E2E_PROXY_AUTH` | any value: proxy auth must be on, otherwise `beforeAll` fails (set by `run-proxy.sh`, so the proxy isolation checks cannot silently skip) |
 | `PLAYWRIGHT_BASE_URL` / `PLAYWRIGHT_ADMIN_URL` | admin UI/API |
 | `PLAYWRIGHT_NPM_PROXY_URL` | npm proxy port (default `http://localhost:4873`) |
 | `PLAYWRIGHT_PROXY_TOKEN` | proxy Basic-auth password (the global token) |
