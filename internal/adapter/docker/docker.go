@@ -825,7 +825,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
+		if adapter.QuarantineBlocks(r.Context(), a.policyEng, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -895,7 +895,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
+		if adapter.QuarantineBlocks(r.Context(), a.policyEng, artifactID, status) {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,
@@ -1034,6 +1034,8 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 
 	// 8. Policy evaluation.
 	policyResult := a.policyEng.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -1050,8 +1052,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -1067,8 +1068,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -1084,7 +1084,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -1145,7 +1145,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			UpstreamURL: scanArtifact.UpstreamURL,
 		}
 		_ = a.cache.Put(pctx, cacheArtifact, manifestTmp)
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 	}
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
@@ -1598,7 +1598,7 @@ func (a *DockerAdapter) handleManifestHead(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return
 	}
-	if status != nil && status.Status == model.StatusQuarantined {
+	if adapter.QuarantineBlocks(r.Context(), a.policyEng, artifactID, status) {
 		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "quarantined",
 			Artifact: artifactID,

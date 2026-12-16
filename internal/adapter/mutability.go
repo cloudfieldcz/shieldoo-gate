@@ -402,7 +402,7 @@ func HandleTagMutability(
 		now := time.Now().UTC()
 		_, qErr := db.Exec(
 			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ? WHERE artifact_id = ?`,
-			model.StatusQuarantined, "tag mutability detected: upstream digest changed", now, artifactID,
+			model.StatusQuarantined, model.HardQuarantinePrefixTagMutability+": upstream digest changed", now, artifactID,
 		)
 		if qErr != nil {
 			log.Error().Err(qErr).Str("artifact", artifactID).Msg("mutability: failed to quarantine artifact")

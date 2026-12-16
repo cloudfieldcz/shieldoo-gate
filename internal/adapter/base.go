@@ -259,9 +259,9 @@ func TriggerAsyncScan(ctx context.Context, artifact scanner.Artifact, localPath 
 	s := *ptr
 	s.ScanAsync(ctx, artifact, localPath, func(result scanner.ScanResult) {
 		if result.Verdict == scanner.VerdictMalicious {
-			description := "sandbox behavioral analysis detected malicious behavior"
+			description := model.HardQuarantinePrefixSandbox + " detected malicious behavior"
 			if len(result.Findings) > 0 {
-				description = "sandbox behavioral analysis: " + result.Findings[0].Description
+				description = model.HardQuarantinePrefixSandbox + ": " + result.Findings[0].Description
 			}
 			_, _ = db.Exec(
 				"UPDATE artifact_status SET status = 'QUARANTINED', quarantine_reason = ?, quarantined_at = CURRENT_TIMESTAMP WHERE artifact_id = ?",
@@ -811,7 +811,7 @@ func VerifyCacheIntegrity(db *config.GateDB, artifactID, localPath string) error
 	}
 
 	if dbSHA256 != fileSHA256 {
-		reason := fmt.Sprintf("INTEGRITY VIOLATION: cached file SHA256 mismatch (expected=%s, got=%s)", dbSHA256, fileSHA256)
+		reason := fmt.Sprintf(model.HardQuarantinePrefixIntegrity+": cached file SHA256 mismatch (expected=%s, got=%s)", dbSHA256, fileSHA256)
 		now := time.Now().UTC()
 		if _, qErr := db.Exec(
 			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ? WHERE artifact_id = ?`,
@@ -857,7 +857,7 @@ func VerifyUpstreamIntegrity(db *config.GateDB, artifactID, newSHA256 string) er
 	}
 
 	if existingSHA256 != newSHA256 {
-		reason := fmt.Sprintf("INTEGRITY VIOLATION: upstream content changed (known=%s, downloaded=%s)", existingSHA256, newSHA256)
+		reason := fmt.Sprintf(model.HardQuarantinePrefixIntegrity+": upstream content changed (known=%s, downloaded=%s)", existingSHA256, newSHA256)
 		now := time.Now().UTC()
 		if _, qErr := db.Exec(
 			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ? WHERE artifact_id = ?`,
