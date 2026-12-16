@@ -33,6 +33,7 @@ var dataMigrations = []dataMigration{
 	{name: "048_npm_scoped_artifact_ids", fn: migrateNPMScopedArtifactIDs},
 	// 049 must stay after 045: it rebuilds the same index (with the NuGet version expression).
 	{name: "049_nuget_canonical_artifact_ids", fn: migrateNuGetCanonicalArtifactIDs},
+	{name: "050_docker_internal_artifact_ids", fn: migrateDockerInternalArtifactIDs},
 }
 
 // runDataMigrations applies any pending Go-level data migrations in slice

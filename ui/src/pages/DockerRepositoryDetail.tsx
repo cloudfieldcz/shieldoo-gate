@@ -6,16 +6,7 @@ import { artifactsApi, dockerApi } from '../api/client'
 import StatusBadge from '../components/StatusBadge'
 import { renderSizeCell } from '../components/SizeCell'
 import { formatDate } from '../utils/format'
-
-// Mirror of internal/adapter/docker.MakeSafeName — keeps the UI-derived name in
-// sync with the artifact-id slug used as `artifacts.name` in the database. We
-// need this to look up cached manifests/tags for a given repository, since
-// `artifacts.name` does not store the original `registry/path` form.
-function makeSafeName(registry: string, imagePath: string): string {
-  const prefix = registry === '' ? '_internal' : registry.replace(/[.:]/g, '_')
-  const safePath = imagePath.replace(/\//g, '_')
-  return `${prefix}_${safePath}`
-}
+import { makeSafeName } from '../utils/dockerSafeName'
 
 export default function DockerRepositoryDetail() {
   const { id } = useParams<{ id: string }>()

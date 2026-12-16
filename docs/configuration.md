@@ -351,7 +351,7 @@ alerts:
     # Valid event types: every model.EventType constant (internal/model/audit.go; unknown values warn at startup), e.g.
     #   SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED,
     #   OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION,
-    #   ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
+    #   ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
     #   PROJECT_NOT_FOUND, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, api_key_scope_changed,
     #   api_key_renamed, api_key_regenerated, super_token_used, vuln_notification_sent,
     #   notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected,

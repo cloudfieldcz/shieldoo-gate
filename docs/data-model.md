@@ -53,6 +53,7 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 - `042_project_notification_recipients.sql` — Per-project e-mail recipients (`project_notification_recipients`) and the notifier's idempotency marker `scan_run_notifications`; backfills existing runs with new criticals as handled (see [New-CRITICAL notifications](vuln-notifications.md))
 - `043_component_packages.sql` — Vuln-scan `component_packages` inventory (packages of each component's latest SBOM) for the artifact list Components column/filter
 - `044_mark_soft_quarantines.sql` — Data-only: adds the `soft quarantine: ` marker to legacy `QUARANTINED` reasons from scanner verdicts, license policy (mapped to `soft quarantine: license policy:`), typosquat and scanner outages; leaves hard sources (integrity, tag mutability, sandbox, manual, empty/NULL reason, threat feed / hash verifier MALICIOUS, and any artifact whose latest `QUARANTINED` audit event is a manual quarantine, even with a stale scanner reason) unchanged; idempotent (ADR-023)
+- `045_docker_blob_uploads.sql` — `docker_blob_uploads`: which internal repository a pushed blob (layer, config, manifest) was uploaded to; scopes blob `HEAD` and manifest references to the repository (#414). Backfilled from `docker_blob_refs`; idempotent
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
 
@@ -74,6 +75,7 @@ In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-
   - **Rolling deploys** — while old replicas still run next to migrated ones, an old replica can write a new mixed-case ID; such a row is orphaned (the new code never looks it up) and is not a bypass, because every new replica resolves every spelling to the canonical ID and its status. Single-node deployments are unaffected. Legacy rows with a non-normalised version (`1.0`, `1.0.0.0`) are canonicalised for case only and stay orphaned the same way: the adapter now refuses such versions.
   - **`audit_log` is never rewritten.** Each legacy ID that disappears gets one `ARTIFACT_DELETED` row (`user_email = migration:049`, `metadata_json = {"migration", "canonical_artifact_id", "status_kept_from", "artifact_row_kept"}`) so its history stays traceable.
   - **Cache objects** stored under a legacy ID are left as orphans (evicted by the normal cache cleanup). A request for the canonical ID either misses (re-download, re-scan, `VerifyUpstreamIntegrity` against the kept `sha256`) or — on a case-insensitive file system — hits the legacy file, which is served only after `VerifyCacheIntegrity` matches it against the canonical row's `sha256` (a mismatch is a hard `INTEGRITY VIOLATION` quarantine). SBOM blobs of dropped `sbom_metadata` rows are orphaned the same way.
+- `050_docker_internal_artifact_ids` — rewrites internal (pushed) Docker artifact ids from the legacy, non-injective safe name (`_internal_` + name with `/` → `_`, so `team_a/app` and `team/a_app` shared one id and one `artifact_status` row) to the injective `_push_` scheme (#414; see [Docker artifact ids](adapters.md#docker-artifact-ids)). A single owning repository (the only one with that legacy name, else the only one whose `docker_tags` point at the id) gets the artifact row and every dependent row (`scan_results`, `artifact_status`, `version_diff_results`, `artifact_project_usage`, `sbom_metadata`, `docker_manifest_meta`, `docker_tags`, `docker_blob_refs`) under the new id; the legacy row is deleted. An ambiguous id (tagged in several colliding repositories, or in none) is copied to every colliding repository with its `artifact_status` row, so a quarantine stays on all of them; tags and blob refs move per repository and the legacy row stays as history. Statuses are copied verbatim (a hard quarantine is never downgraded). Before the rewrite it deletes content-less internal repository rows (no tag, upload, blob ref, or untagged artifact under the repository's legacy or new name); pre-#414 gates created such rows on every manifest `GET` of a push-allowed name, and they would block pull-through now and make legacy ids look ambiguous. Active Docker overrides on a legacy name: renamed for a single repository (`OVERRIDE_RENAMED`); for a colliding name a DENY is renamed for the first and copied to every other colliding repository (`OVERRIDE_CREATED`), while an ALLOW goes only to the sole tag-based owner (the only colliding repository with a tag — with the override's tag for a version-scoped override) and is otherwise revoked (`OVERRIDE_REVOKED`), so the collision's over-grant is not carried over. `audit_log` is not rewritten; each rewritten id and deleted phantom row writes one `ARTIFACT_ID_MIGRATED` row, each override change its `OVERRIDE_*` row (`user_email = migration:050`). Idempotent.
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
 SQLite PRAGMAs applied to **every pooled connection**:
@@ -351,6 +353,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `RESCAN_QUEUED` | Manual rescan triggered via API |
 | `ALLOWED_WITH_WARNING` | Artifact served but a non-blocking warning was attached (e.g. license warn) |
 | `SERVED_UNDER_OVERRIDE` | Soft-quarantined or unscanned artifact served to a project through its ALLOW override; reason holds `override_id` and the shared reason, `project_id` is set. Cache hits write it at most once per hour per (artifact, project, override); fresh-scan serves always write it ([ADR-023](adr/ADR-023-per-project-override-precedence.md)) |
+| `ARTIFACT_ID_MIGRATED` | A data migration rewrote an artifact id or the name of an override keyed on it; `artifact_id` is the new id, `metadata_json` holds `migration`, `old_artifact_id` and `repo_id` (or `deleted_repo_id` / `repo_name` for a deleted content-less internal repository row); `user_email` is `migration:<n>`. Written by data migration 050 for internal Docker images (#414); its override changes use `OVERRIDE_RENAMED` / `OVERRIDE_CREATED` / `OVERRIDE_REVOKED` |
 | `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy, including missing license data under a strict (allowlist / `unknown_action: block`) policy. The cache-hit gate writes it at most once per minute per (artifact, project), so a refused docker pull (manifest HEAD + GET) leaves one row |
 | `LICENSE_WARNED` | Artifact served with a license-policy warning |
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
@@ -739,7 +742,7 @@ Sidecar table that holds parsed Docker/OCI manifest metadata 1:1 with `artifacts
 
 ### `docker_blob_refs`
 
-Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
+Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time; a manifest artifact's refs are **replaced** (delete + insert in one transaction) each time it is recorded, so moving a tag to a new manifest drops the previous manifest's layers (#414). `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
 
 | Column | Type | Description |
 |---|---|---|
@@ -750,6 +753,19 @@ Maps a pushed blob digest to the manifest (artifact) that references it (migrati
 | `created_at` | DATETIME NOT NULL | When the reference was recorded |
 
 **Indexes:** `idx_docker_blob_refs_lookup ON (repo_id, blob_digest)`; UNIQUE `idx_docker_blob_refs_uniq ON (repo_id, blob_digest, manifest_artifact_id)`.
+
+### `docker_blob_uploads`
+
+Records which internal repository a pushed blob was uploaded to (migration 045, #414). Written on blob upload completion and when a manifest is stored. Blob `HEAD` answers `200` and a manifest PUT may reference a blob only when a row exists for `(repo_id, blob_digest)`; otherwise `404` / `MANIFEST_BLOB_UNKNOWN`. The migration backfills a row for every `(repo_id, blob_digest)` already in `docker_blob_refs`.
+
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK AUTOINCREMENT (SERIAL on PostgreSQL) | Row ID |
+| `repo_id` | INTEGER NOT NULL REFERENCES docker_repositories(id) | Repository the blob was uploaded to |
+| `blob_digest` | TEXT NOT NULL | The blob's `sha256:...` digest |
+| `created_at` | DATETIME NOT NULL | First upload time |
+
+**Indexes:** UNIQUE `idx_docker_blob_uploads_uniq ON (repo_id, blob_digest)`.
 
 ### `project_license_policy`
 

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
 // RegistryResolver determines the upstream registry for a given image name
@@ -121,14 +122,14 @@ func (rr *RegistryResolver) IsPushAllowed(name string) bool {
 }
 
 // MakeSafeName creates a filesystem/cache-safe name from registry + image path.
-// Replaces dots and slashes with underscores. Internal images (registry="") get "_internal" prefix.
+// Upstream images replace dots, colons and slashes with underscores. Internal
+// (pushed) images (registry="") use model.DockerInternalSafeName, an injective
+// escaping, so two internal repositories never share an artifact id (#414).
 func MakeSafeName(registry, imagePath string) string {
-	var prefix string
 	if registry == "" {
-		prefix = "_internal"
-	} else {
-		prefix = strings.NewReplacer(".", "_", ":", "_").Replace(registry)
+		return model.DockerInternalSafeName(imagePath)
 	}
+	prefix := strings.NewReplacer(".", "_", ":", "_").Replace(registry)
 	safePath := strings.NewReplacer("/", "_").Replace(imagePath)
 	return prefix + "_" + safePath
 }
