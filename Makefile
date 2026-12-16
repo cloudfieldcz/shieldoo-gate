@@ -1,6 +1,6 @@
 # Makefile — Shieldoo Gate
 
-.PHONY: build build-gate build-shdg test test-e2e test-e2e-containerized test-ui test-ui-update lint lint-openapi clean proto dev-keycloak-up dev-keycloak-down
+.PHONY: build build-gate build-shdg test test-e2e test-e2e-containerized test-ui test-ui-update test-ui-proxy lint lint-openapi clean proto dev-keycloak-up dev-keycloak-down
 
 BINARY := shieldoo-gate
 CMD_DIR := ./cmd/shieldoo-gate
@@ -90,6 +90,11 @@ test-ui:
 # MUST be run via this target (pinned container) so dev and CI match.
 test-ui-update:
 	bash tests/ui-e2e/run.sh --update
+
+# Proxy-backed UI spec (per-project release flow) on its own throwaway gate
+# with proxy auth on; it creates data, so it cannot share test-ui's empty gate.
+test-ui-proxy:
+	bash tests/ui-e2e/run-proxy.sh
 
 lint: lint-openapi
 	go vet ./...
