@@ -251,6 +251,8 @@ Severity levels: `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`
 
 Denormalized current status for each artifact. Enables fast lookups without joining scan_results. One row per artifact (1:1 with `artifacts`).
 
+The status is shared by all projects. Adapters write it from the **base policy verdict**, without per-project overrides ([ADR-023](adr/ADR-023-per-project-override-precedence.md)). A `QUARANTINED` row is **hard** when `quarantine_reason` starts with `INTEGRITY VIOLATION`, `tag mutability detected`, `sandbox behavioral analysis`, or `manual quarantine`, or is empty (`model.IsHardQuarantine`). A hard quarantine blocks every project. A soft quarantine is served to a project that holds an active ALLOW override for the artifact.
+
 | Column | Type | Description |
 |---|---|---|
 | `artifact_id` | TEXT PK FK | References `artifacts.id` |
@@ -263,12 +265,12 @@ Denormalized current status for each artifact. Enables fast lookups without join
 
 **Go struct:** `model.ArtifactStatus` (`internal/model/artifact.go`)
 
-Key method: `IsServable() bool` — returns `true` if status is not `QUARANTINED`. This is the final gate that prevents serving quarantined artifacts.
+Key method: `IsServable() bool` — returns `true` if status is not `QUARANTINED`. Adapters use `adapter.QuarantineBlocks`, which adds the per-project exception for soft quarantines ([ADR-023](adr/ADR-023-per-project-override-precedence.md)).
 
 **Status transitions:**
 
 ```
-                    ┌─── rescan/release ───┐
+                    ┌─────── rescan ───────┐
                     ▼                      │
 PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
                     │            ▲
@@ -279,7 +281,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 - `PENDING_SCAN` → set on manual rescan request
 - `CLEAN` → default after scan returns no actionable findings
 - `SUSPICIOUS` → scan found concerning patterns below block threshold
-- `QUARANTINED` → scan returned MALICIOUS or manual quarantine by admin
+- `QUARANTINED` → scan returned MALICIOUS or manual quarantine by admin. A release does not change the status; it creates a project ALLOW override.
 
 **Indexes:**
 - `idx_artifact_status_status ON (status)` — for "list all quarantined" / "list all pending scan" admin queries
@@ -353,7 +355,7 @@ Entries are upserted by the `threatfeed.Client` during periodic refresh with `IN
 
 ### `policy_overrides`
 
-User-created exceptions that allow artifacts through the policy engine despite scanner findings. Supports both version-specific and package-wide overrides with optional expiration.
+User-created per-project exceptions that allow (or deny) artifacts in the policy engine regardless of scanner findings. Supports both version-specific and package-wide overrides with optional expiration.
 
 | Column | Type | Description |
 |---|---|---|
@@ -368,27 +370,27 @@ User-created exceptions that allow artifacts through the policy engine despite s
 | `expires_at` | DATETIME | Optional expiration (null = never expires) |
 | `revoked` | BOOLEAN NOT NULL DEFAULT 0 | Soft-delete flag |
 | `revoked_at` | DATETIME | When the override was revoked |
-| `project_id` | INTEGER FK ON DELETE CASCADE | References `projects.id` — NULL means a global (cross-project) override; non-NULL is project-scoped (added by migration 026) |
+| `project_id` | INTEGER FK ON DELETE CASCADE | References `projects.id` (added by migration 026). An override applies only to requests from this project. Since [ADR-023](adr/ADR-023-per-project-override-precedence.md) every API endpoint writes a non-NULL value; a legacy row with NULL never matches. |
 | `kind` | TEXT NOT NULL DEFAULT 'allow' | `allow` (whitelist) or `deny` (blacklist) — enforced by `CHECK (kind IN ('allow', 'deny'))` (added by migration 026) |
 
 **Go struct:** `model.PolicyOverride` (`internal/model/override.go`)
 
-Key method: `Matches(ecosystem, name, version string) bool` — checks if the override applies to a given artifact, accounting for scope, revocation, and expiration. Note: the policy engine uses a direct SQL query for override matching (`engine.go:hasDBOverride()`), not this Go method.
+Key method: `Matches(ecosystem, name, version string) bool` — checks if the override applies to a given artifact, accounting for scope, revocation, and expiration. Note: the policy engine uses a direct SQL query for override matching (`engine.go:lookupOverride()` / `queryOverride()`), not this Go method.
 
 **Indexes:**
 - `idx_policy_overrides_lookup ON (ecosystem, name, version, revoked)` — fast override lookup
-- `idx_policy_overrides_unique_active ON (ecosystem, name, version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. The `COALESCE(project_id, 0)` lets `NULL` (global override) coexist with project-scoped overrides on the same package. Replaces the pre-026 unique index, which did not include `project_id` or `kind`.
+- `idx_policy_overrides_unique_active ON (ecosystem, name, version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Replaces the pre-026 unique index, which did not include `project_id` or `kind`.
 - `idx_policy_overrides_project_lookup ON (project_id, ecosystem, name, version, revoked)` — fast per-project override lookup (added by migration 026)
 
 #### License-block releases live per-project (migration 036)
 
 License-policy decisions are project-scoped: project A may block GPL-3.0 while project B allows it. Releasing a license-blocked artifact via a global override would have the wrong blast radius — every project would silently inherit the waiver. Migration **036_license_overrides_per_project.sql** therefore makes `policy_overrides.project_id != NULL` (`kind='allow'`) the canonical home for license releases — see [ADR-008](adr/ADR-008-license-overrides-per-project.md) for the architectural rationale:
 
-- **Backfill.** For every existing project, the migration mirrors active global `manual release` rows into per-project allow rows (`created_by='migration:036'`). Globals stay (revoked=FALSE) so the lookup still falls through to global if a per-project allow is later revoked. The migration is idempotent (`NOT EXISTS` guard + `ON CONFLICT DO NOTHING`) and safe to re-run.
-- **Runtime guard.** `POST /api/v1/artifacts/{id}/release` now refuses license-flavoured quarantines with **HTTP 409** and a `next_action` hint pointing the operator at `POST /api/v1/projects/{id}/overrides`. The predicate is `internal/api/license_predicate.go:isLicenseQuarantineReason`, which reuses `licenseQuarantineReasonPrefix = "license policy:"` from `internal/api/license_reevaluation.go` (single source of truth).
+- **Backfill.** For every existing project, the migration mirrors active global `manual release` rows into per-project allow rows (`created_by='migration:036'`). Globals stay (revoked=FALSE). Since ADR-023 the engine ignores them. The migration is idempotent (`NOT EXISTS` guard + `ON CONFLICT DO NOTHING`) and safe to re-run.
+- **Runtime guard (removed by ADR-023).** `POST /api/v1/artifacts/{id}/release` used to refuse license-flavoured quarantines with HTTP 409. Since [ADR-023](adr/ADR-023-per-project-override-precedence.md) the endpoint requires `project_id` and always writes a per-project allow row, so the guard and `internal/api/license_predicate.go` are gone. The endpoint now returns 409 `hard_quarantine` only for a hard quarantine.
 - **UI.** The Project Detail page renders a "Project license overrides" panel listing active per-project allow/deny rows with a per-row Revoke. The global Artifact Detail panel swaps its Release button for an info banner when the artifact is license-quarantined.
 
-Other quarantine reasons (typosquat, scanner verdicts, integrity violations) keep the global Release flow unchanged.
+Since ADR-023 every quarantine reason uses the same per-project release flow. Hard quarantines (integrity violations, tag mutability, sandbox, manual) cannot be released.
 
 ### `docker_repositories`
 

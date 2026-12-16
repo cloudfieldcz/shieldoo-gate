@@ -16,10 +16,9 @@ The engine consists of two stages:
 Policy evaluation follows a strict priority order — **first match wins**:
 
 ```
-1. Database overrides (highest priority)
-   ├── 1a. Per-project DENY  → BLOCK
-   ├── 1b. Per-project ALLOW → ALLOW
-   └── 1c. Global ALLOW       → ALLOW
+1. Database overrides (highest priority, request project only — ADR-023)
+   ├── 1a. Project DENY  → BLOCK
+   └── 1b. Project ALLOW → ALLOW
    ↓ no match
 2. Static allowlist entries
    ↓ no match
@@ -38,13 +37,12 @@ would otherwise reach verdict aggregation.
 
 ### Step 1: Database Overrides
 
-The engine resolves the most specific active override against `policy_overrides`. Rows can be **global** (`project_id IS NULL`, kind `allow` only — used for typosquat releases) or **per-project** (`project_id` set, kind `allow` or `deny`). The project is read from the request context (`project.FromContext`); when no project is on context, only the global tier is consulted.
+The engine resolves the active override against `policy_overrides` for the **request's project only** ([ADR-023](adr/ADR-023-per-project-override-precedence.md)). The project is read from the request context (`project.FromContext`); it comes from the proxy Basic-auth user name. **When no project is on context, no override matches.** A row with `project_id IS NULL` (legacy global row) never matches.
 
 Resolution precedence within Step 1:
 
-1. **Per-project DENY** — kind=`deny` AND `project_id` = current project. A blacklist beats every other override, including `mode=disabled` license enforcement (the project still gets blocked).
-2. **Per-project ALLOW** — kind=`allow` AND `project_id` = current project. A per-project whitelist beats the global allow.
-3. **Global ALLOW** — kind=`allow` AND `project_id IS NULL`. Existing typosquat-release rows live here.
+1. **Project DENY** — kind=`deny` AND `project_id` = current project. A blacklist beats every other override, including `mode=disabled` license enforcement (the project still gets blocked).
+2. **Project ALLOW** — kind=`allow` AND `project_id` = current project.
 
 Within a tier the most recently created row wins.
 
@@ -58,7 +56,9 @@ WHERE ecosystem = ? AND name = ? AND revoked = FALSE
 ORDER BY created_at DESC, id DESC LIMIT 1
 ```
 
-If the resolved override is `deny` the artifact is **blocked**. If it is `allow` the artifact is **allowed** regardless of scan results or license verdict — that is how false positives and license waivers are handled.
+If the resolved override is `deny` the artifact is **blocked** for that project. If it is `allow` the artifact is **allowed** for that project regardless of scan results or license verdict — that is how false positives and license waivers are handled.
+
+When an override decides the result, the engine still computes the **base verdict** (Steps 2–6 without the override) and returns it in `PolicyResult.BaseAction` / `BaseReason` next to `OverrideID` / `OverrideKind`. Adapters write the shared `artifact_status` from the base verdict only — see [Shared status and the quarantine gate](#shared-status-and-the-quarantine-gate).
 
 **Fail-open on errors:** Database query errors do not block artifacts — the engine silently proceeds to the next priority level. (DENY overrides cannot block "by accident": missing the row degrades to allow, not deny.)
 
@@ -175,10 +175,10 @@ Policy overrides allow administrators to create exceptions for artifacts that we
 
 | Kind | Effect | Typical use |
 |---|---|---|
-| `allow` (whitelist) | Lets the package through despite a scan or license block | Typosquat false positive (global), GPL-3.0 waiver in one project |
+| `allow` (whitelist) | Lets the package through for one project despite a scan or license block | Typosquat false positive, GPL-3.0 waiver in one project |
 | `deny` (blacklist) | Blocks the package even when scan + license policy would allow it | Project-level ban on a package replaced by an internal fork |
 
-`deny` overrides only exist at the **per-project** level. The global tier remains allow-only and is reserved for typosquat releases.
+Every override belongs to exactly one project. There is no global tier ([ADR-023](adr/ADR-023-per-project-override-precedence.md)). For a global exception use the static allowlist (Step 2).
 
 ### Override Scopes
 
@@ -191,11 +191,40 @@ Policy overrides allow administrators to create exceptions for artifacts that we
 
 | Tier | `project_id` | `kind` | Precedence | Created via |
 |---|---|---|---|---|
-| Global allow (typosquat / scanner release) | `NULL` | `allow` | 3rd | `POST /api/v1/artifacts/{id}/release`, `POST /api/v1/overrides` |
-| Per-project allow (whitelist / **license release**) | set | `allow` | 2nd | Project artifacts pane → **Whitelist**, or `POST /api/v1/projects/{id}/overrides` |
-| Per-project deny (blacklist) | set | `deny` | 1st (wins) | Project artifacts pane → **Blacklist** |
+| Project deny (blacklist) | set | `deny` | 1st (wins) | Project artifacts pane → **Blacklist**, `POST /api/v1/projects/{id}/overrides`, `POST /api/v1/overrides` |
+| Project allow (whitelist / release) | set | `allow` | 2nd | Project artifacts pane → **Whitelist**, `POST /api/v1/projects/{id}/overrides`, `POST /api/v1/overrides`, `POST /api/v1/artifacts/{id}/release`, `POST /api/v1/artifacts/{id}/override` |
+| Legacy global row | `NULL` | any | never matches | none (no endpoint writes it; migration 041 replicates old rows into every project) |
 
-> **License blocks live per-project.** Since migration 036, `policy_overrides` rows with `project_id != NULL` and `kind='allow'` are the canonical home for license releases — `POST /api/v1/artifacts/{id}/release` rejects license-flavoured quarantines with **HTTP 409** + a `next_action` hint pointing the operator at the per-project endpoint. License decisions are project-scoped (project A may block GPL-3.0, project B may allow it), so a global override has the wrong blast radius. See [ADR-008](adr/ADR-008-license-overrides-per-project.md) for the architectural rationale and the [License-block releases live per-project](data-model.md#license-block-releases-live-per-project-migration-036) section in the data-model doc for the full migration story.
+> **License blocks live per-project.** License decisions are project-scoped (project A may block GPL-3.0, project B may allow it). Since ADR-023 every release is per project, so `POST /api/v1/artifacts/{id}/release` no longer needs a license-specific 409 guard. See [ADR-008](adr/ADR-008-license-overrides-per-project.md) and the [License-block releases live per-project](data-model.md#license-block-releases-live-per-project-migration-036) section in the data-model doc.
+
+### Shared status and the quarantine gate
+
+`artifact_status` is shared by all projects. Two rules keep one project's override from changing what another project sees ([ADR-023](adr/ADR-023-per-project-override-precedence.md)):
+
+1. **Shared status comes from the base verdict.** `adapter.SharedStatus` maps the base verdict to the status: allow / allow_with_warning → `CLEAN`; block / quarantine / retry_later → `QUARANTINED`. An ALLOW override serves and caches the artifact for its project, but the status stays `QUARANTINED`. A DENY override blocks its project, but the status stays `CLEAN`.
+2. **The quarantine gate knows the project.** Every serve path that reads the status (cache hit, post-lock cache hit, Docker manifest HEAD) calls `adapter.QuarantineBlocks`. A `QUARANTINED` status blocks the request unless the quarantine is **soft** and the request's project holds an active ALLOW override (and no DENY) for the artifact. The Docker manifest HEAD handler also applies a project DENY override.
+
+**Hard quarantine.** A hard quarantine blocks every project; no override lifts it. It is detected from the `quarantine_reason` prefix (`model.IsHardQuarantine`):
+
+| Prefix | Source |
+|---|---|
+| `INTEGRITY VIOLATION` | cache or upstream SHA-256 mismatch |
+| `tag mutability detected` | upstream content changed under a cached tag |
+| `sandbox behavioral analysis` | async sandbox found malicious behaviour |
+| `manual quarantine` | admin `POST /api/v1/artifacts/{id}/quarantine` |
+| (empty) | unknown source — fail closed |
+
+Every other quarantine is **soft** (scanner verdicts, license policy, required-scanner outage, typosquat). To lift a hard quarantine, rescan the artifact (`POST /api/v1/artifacts/{id}/rescan`) or delete it.
+
+Example — project A holds an ALLOW override for `pypi:evil`, project B does not, the scanners flag it `MALICIOUS`:
+
+| Request | Result | Shared status after |
+|---|---|---|
+| A pulls (fresh scan) | 200, cached | `QUARANTINED` (base verdict) |
+| B pulls (cache hit) | 403 | `QUARANTINED` |
+| A pulls again (cache hit) | 200 | `QUARANTINED` |
+
+The order does not matter: if B pulls first, B gets 403, then A gets 200. Docker images follow the same rules, including the HEAD probe that the docker client sends before GET.
 
 ### Override Lifecycle
 
@@ -208,37 +237,39 @@ Created ──▶ Active ──▶ Revoked (soft-delete)
 - **Active overrides** take effect immediately on the next artifact request
 - **Revoked overrides** are soft-deleted (`revoked=true`, `revoked_at` set) — they remain in the database for audit purposes but no longer match
 - **Expired overrides** automatically stop matching after `expires_at` passes
-- Override matching in the policy engine is performed via a direct SQL query in `engine.go:hasDBOverride()`, not the Go `PolicyOverride.Matches()` method. The query checks ecosystem, name, version (if scope=version), non-revoked, and non-expired
+- Override matching in the policy engine is performed via a direct SQL query in `engine.go:lookupOverride()`, not the Go `PolicyOverride.Matches()` method. The query checks project, ecosystem, name, version (if scope=version), non-revoked, and non-expired
 
 ### Override API
 
+Every endpoint that creates an override requires a project. No endpoint writes a row with `project_id IS NULL`, and no override endpoint changes `artifact_status`.
+
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/overrides` | List overrides (paginated, filterable by active status) |
-| `POST` | `/api/v1/overrides` | Create global override (typosquat releases) |
-| `DELETE` | `/api/v1/overrides/{id}` | Revoke global override (soft-delete) |
-| `POST` | `/api/v1/artifacts/{id}/override` | Create override from artifact (convenience shortcut) |
-| `POST` | `/api/v1/artifacts/{id}/release` | Release artifact from quarantine — creates a version-scoped override (or package-scoped if the artifact's `version` is `*`). **Returns 409 + `next_action` hint** when the artifact's `quarantine_reason` is license-flavoured (release per-project instead). |
+| `GET` | `/api/v1/overrides` | List overrides (paginated; filters `active`, `ecosystem`, `name`, `project_id`). Rows carry `project_id` and `kind`. |
+| `POST` | `/api/v1/overrides` | Create a project override. Body: `project_id` (required), `ecosystem`, `name`, `version`, `scope`, `kind` (`allow` default, `deny`), `reason`. 400 without `project_id`, 404 for an unknown project. |
+| `DELETE` | `/api/v1/overrides/{id}` | Revoke an override (soft-delete) |
+| `POST` | `/api/v1/artifacts/{id}/override` | Create a project ALLOW override from an artifact. Body: `project_id` (required), `scope`, `reason`. |
+| `POST` | `/api/v1/artifacts/{id}/release` | Release an artifact for one project. Body: `project_id` (required), `reason` (optional). Creates a version-scoped project ALLOW override (package-scoped if the artifact's `version` is `*`). The shared status stays unchanged. **Returns 409 `hard_quarantine`** for a hard quarantine. |
 | `GET`  | `/api/v1/projects/{id}/overrides` | List per-project overrides (active + revoked) — feeds the **Project license overrides** panel on Project Detail |
-| `POST` | `/api/v1/projects/{id}/overrides` | Create per-project override (`kind` = `allow` or `deny`, `scope` = `package` or `version`, `reason` mandatory). **Canonical endpoint for license releases.** |
+| `POST` | `/api/v1/projects/{id}/overrides` | Create per-project override (`kind` = `allow` or `deny`, `scope` = `package` or `version`, `reason` mandatory). |
 | `POST` | `/api/v1/projects/{id}/overrides/{overrideId}/revoke` | Revoke a per-project override (idempotent) |
 | `GET`  | `/api/v1/projects/{id}/artifacts` | Project artifacts pane data — merged list of pulled artifacts, license-block events, and active overrides with a `decision` field per row |
 
-The release endpoint is the primary UI action for quarantined artifacts. It sets the artifact status to `CLEAN` and creates a policy override so the artifact is not re-quarantined on the next scan.
+The release endpoint is the primary UI action for quarantined artifacts. It creates a project ALLOW override, so the next request from that project passes the quarantine gate. Other projects stay blocked.
 
-**Typosquat block release.** The typosquat pre-scan persists name-only blocks (e.g. npm metadata fetches) with `version="*"` because no version is known at metadata-fetch time. Releasing such an artifact creates a **package-scoped** override (covers all versions). The pre-scan path consults overrides via `engine.go:HasOverride()` before blocking, so a future request for the same package will pass through to upstream as if it had never been flagged.
+**Typosquat block release.** The typosquat pre-scan persists name-only blocks (e.g. npm metadata fetches) with `version="*"` because no version is known at metadata-fetch time. Releasing such an artifact creates a **package-scoped** project override (covers all versions). The pre-scan path consults overrides via `engine.go:HasOverride()` before blocking, so a future request from the same project for the same package will pass through to upstream.
 
 ### Deduplication
 
-A partial unique index on `policy_overrides(ecosystem, name, version, scope) WHERE revoked = FALSE` prevents duplicate active overrides. All override creation endpoints (including release) use `INSERT ... ON CONFLICT DO NOTHING` + `SELECT` for idempotent behavior — calling release or override multiple times on the same artifact reuses the existing active override.
+A partial unique index on `policy_overrides(ecosystem, name, version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` prevents duplicate active overrides. All override creation endpoints (including release) use `INSERT ... ON CONFLICT DO NOTHING` + `SELECT` for idempotent behavior — calling release or override multiple times on the same artifact reuses the existing active override.
 
 ### Audit Trail
 
 Override operations are logged in the audit log:
 
-- `OVERRIDE_CREATED` — when a new override is created via the override endpoints (global or per-project). For per-project rows the audit row carries `project_id`.
-- `RELEASED` — when an artifact is released (which also creates a global override)
-- `OVERRIDE_REVOKED` — when an override is revoked (global or per-project)
+- `OVERRIDE_CREATED` — when a new override is created via the override endpoints. The audit row carries `project_id`.
+- `RELEASED` — when an artifact is released for a project (which also creates a project override). The audit row carries `project_id`.
+- `OVERRIDE_REVOKED` — when an override is revoked
 
 ### Per-project artifacts pane
 
