@@ -75,16 +75,15 @@ func (s *Server) triggerLicenseReEvaluation(reason string) {
 }
 
 // reEvaluateLicenses re-evaluates artifacts against the current (global)
-// license policy with EvaluateLicensesOnly:
-//   - artifacts with license metadata, whatever their status;
-//   - CLEAN artifacts without license metadata, and artifacts in a license
-//     soft quarantine without it: a strict policy (allowlist or
-//     unknown_action=block) or on_sbom_error=block blocks missing license
-//     data (#396), so these must be quarantined and released like the rest.
+// license policy with EvaluateLicensesOnly. It reads only CLEAN artifacts and
+// artifacts in a license soft quarantine, with or without license metadata
+// (a strict policy or on_sbom_error=block blocks missing license data, #396).
 //
-// A blocked artifact that is not quarantined is quarantined (soft license
-// reason); an allowed artifact in a license soft quarantine is released.
-// Scanner quarantines and PENDING_SCAN rows without metadata are not touched.
+// A blocked CLEAN artifact is quarantined (soft license reason); an allowed
+// artifact in a license soft quarantine is released. Scanner quarantines,
+// hard quarantines and PENDING_SCAN rows are never touched: a PENDING_SCAN
+// row waits for a required scanner, and turning it into a license
+// quarantine would let a lax project serve it without that verdict.
 //
 // It is best-effort; the serve-time license gate is the enforcement. Every
 // write is a compare-and-set on the status and reason read by the batch
@@ -131,8 +130,7 @@ func (s *Server) reEvaluateBatch(parent context.Context, lastID *string, st *reE
 		`SELECT a.artifact_id, a.status, a.quarantine_reason, COALESCE(s.licenses_json, '[]') AS licenses_json
 		 FROM artifact_status a
 		 LEFT JOIN sbom_metadata s ON a.artifact_id = s.artifact_id
-		 WHERE ((s.licenses_json IS NOT NULL AND s.licenses_json != '[]')
-		        OR a.status = ?
+		 WHERE (a.status = ?
 		        OR (a.status = ? AND a.quarantine_reason LIKE ?))
 		   AND a.artifact_id > ?
 		 ORDER BY a.artifact_id
@@ -169,7 +167,10 @@ func (s *Server) reEvaluateRow(ctx context.Context, r reEvalRow, st *reEvalStats
 	}
 
 	switch {
-	case result.Action == policy.ActionBlock && r.Status != string(model.StatusQuarantined):
+	case result.Action == policy.ActionBlock && r.Status == string(model.StatusClean):
+		// Only CLEAN rows: a PENDING_SCAN row still waits for a required
+		// scanner, and a license quarantine would let a lax project's
+		// license check serve it without that verdict.
 		if reEvalBeforeWrite != nil {
 			reEvalBeforeWrite(r.ArtifactID)
 		}

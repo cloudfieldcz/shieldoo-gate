@@ -170,3 +170,34 @@ func TestReEvaluateLicenses_MetadataReadError_Skipped(t *testing.T) {
 	s1, _ := f.status(t, "npm:mit:1.0.0")
 	assert.Equal(t, string(model.StatusClean), s1, "a lookup error is not a license verdict")
 }
+
+// A PENDING_SCAN row waits for a required scanner. Re-evaluation must never
+// turn it into a license quarantine: a lax project's license check would then
+// serve it without the scanner verdict, and the rescan scheduler (which picks
+// PENDING_SCAN rows only) would never scan it.
+func TestReEvaluateLicenses_PendingScanWithBlockedLicense_Untouched(t *testing.T) {
+	f := setupReEval(t, nil)
+	now := time.Now().UTC()
+	soft := model.SoftReason("verdict SUSPICIOUS meets quarantine threshold")
+	for id, reason := range map[string]string{
+		"npm:pending-gpl:1.0.0": model.ScanUnavailableReason,
+		"npm:rescan-gpl:1.0.0":  soft,
+	} {
+		_, err := f.db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+			VALUES (?, 'npm', ?, '1.0.0', '', 'abc', 1, ?, ?, '')`, id, id, now, now)
+		require.NoError(t, err)
+		_, err = f.db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason) VALUES (?, ?, ?)`,
+			id, string(model.StatusPendingScan), reason)
+		require.NoError(t, err)
+		require.NoError(t, f.s.sbomStore.WriteLicensesOnly(context.Background(), id, []string{"GPL-3.0-only"}, "test"))
+	}
+
+	f.s.reEvaluateLicenses(context.Background())
+
+	s1, reason := f.status(t, "npm:pending-gpl:1.0.0")
+	assert.Equal(t, string(model.StatusPendingScan), s1)
+	assert.Equal(t, model.ScanUnavailableReason, reason)
+	s1, reason = f.status(t, "npm:rescan-gpl:1.0.0")
+	assert.Equal(t, string(model.StatusPendingScan), s1)
+	assert.Equal(t, soft, reason)
+}
