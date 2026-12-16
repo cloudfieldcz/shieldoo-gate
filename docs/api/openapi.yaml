@@ -2838,7 +2838,7 @@ components:
       required: [ecosystem, name, scope, kind, reason]
       properties:
         ecosystem: { type: string, example: npm }
-        name:      { type: string, example: lodash }
+        name:      { type: string, example: lodash, description: "Stored in the ecosystem's canonical form: NuGet lowercased, PyPI PEP 503 normalised, other ecosystems as typed. The response echoes the stored name." }
         version:   { type: string, description: "Required when scope=version, ignored when scope=package", example: "4.17.21" }
         scope:     { type: string, enum: [package, version] }
         kind:      { type: string, enum: [allow, deny], description: "allow = whitelist, deny = blacklist" }

@@ -16,6 +16,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 // projectOverrideRequest is the body of POST /api/v1/projects/{id}/overrides.
@@ -211,6 +212,9 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "ecosystem and name are required")
 		return
 	}
+	// Canonical name (NuGet lowercase, PyPI PEP 503) — the form policy
+	// lookups compare against.
+	req.Name = scanner.CanonicalPackageName(scanner.Ecosystem(req.Ecosystem), req.Name)
 	switch req.Scope {
 	case "package":
 		req.Version = "" // package-scope ignores version

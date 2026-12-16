@@ -187,6 +187,10 @@ Every override belongs to exactly one project. There is no global tier ([ADR-023
 | `version` | Applies to a specific version only | Allow `pypi:requests:2.32.3` |
 | `package` | Applies to all versions of a package | Allow all versions of `pypi:requests` |
 
+### Override Names
+
+Override names are stored and matched in the ecosystem's canonical form (`scanner.CanonicalPackageName`): NuGet ids are lowercased (NuGet ids are case-insensitive), PyPI names follow PEP 503 (`Strawberry_GraphQL` → `strawberry-graphql`), every other ecosystem keeps the name as typed (npm, Maven, Go, RubyGems and Docker names are case-sensitive). Every write path normalises the name (`POST /api/v1/overrides`, `POST /api/v1/projects/{id}/overrides`, release, artifact override), and every lookup normalises the request or artifact name the same way — the policy engine (cache hit, fresh scan, typosquat pre-scan), the release DENY check, and the artifact list/detail override views. NuGet lookups compare `LOWER(name)`, so a NuGet row stored with mixed case before this normalisation still matches.
+
 ### Override Tiers
 
 | Tier | `project_id` | `kind` | Precedence | Created via |

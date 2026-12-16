@@ -20,6 +20,8 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 // artifactDBRow is used for scanning DB rows that join artifacts + artifact_status.
@@ -298,6 +300,7 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 			for oRows.Next() {
 				var eco, nm, ver string
 				if err := oRows.Scan(&eco, &nm, &ver); err == nil {
+					nm = scanner.CanonicalPackageName(scanner.Ecosystem(eco), nm)
 					overrideSet[eco+":"+nm+":"+ver] = true
 					if ver == "" {
 						overrideSet[eco+":"+nm+":"] = true // package-scope
@@ -306,8 +309,9 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for i := range items {
-			key := items[i].Ecosystem + ":" + items[i].Name + ":" + items[i].Version
-			pkgKey := items[i].Ecosystem + ":" + items[i].Name + ":"
+			canon := scanner.CanonicalPackageName(scanner.Ecosystem(items[i].Ecosystem), items[i].Name)
+			key := items[i].Ecosystem + ":" + canon + ":" + items[i].Version
+			pkgKey := items[i].Ecosystem + ":" + canon + ":"
 			items[i].HasOverride = overrideSet[key] || overrideSet[pkgKey]
 		}
 	}
@@ -415,11 +419,11 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 	overrideRows, err := s.db.QueryxContext(r.Context(),
 		`SELECT id, project_id, kind, scope, reason, created_by, created_at, expires_at
 		 FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND revoked = FALSE AND project_id IS NOT NULL
+		 WHERE ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(row.Ecosystem))+` = ? AND revoked = FALSE AND project_id IS NOT NULL
 		   AND (expires_at IS NULL OR expires_at > ?)
 		   AND (scope = 'package' OR version = ?)
 		 ORDER BY created_at DESC
-		 LIMIT 100`, row.Ecosystem, row.Name, time.Now().UTC(), row.Version)
+		 LIMIT 100`, row.Ecosystem, scanner.CanonicalPackageName(scanner.Ecosystem(row.Ecosystem), row.Name), time.Now().UTC(), row.Version)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to query overrides")
 		return
@@ -809,11 +813,11 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 	var denyID int64
 	err = tx.QueryRowContext(r.Context(),
 		`SELECT id FROM policy_overrides
-		  WHERE project_id = ? AND ecosystem = ? AND name = ? AND kind = 'deny' AND revoked = FALSE
+		  WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(artEcosystem))+` = ? AND kind = 'deny' AND revoked = FALSE
 		    AND (expires_at IS NULL OR expires_at > ?)
 		    AND (scope = 'package' OR (scope = 'version' AND version = ?))
 		  ORDER BY created_at DESC, id DESC LIMIT 1`,
-		body.ProjectID, artEcosystem, artName, now, artVersion,
+		body.ProjectID, artEcosystem, scanner.CanonicalPackageName(scanner.Ecosystem(artEcosystem), artName), now, artVersion,
 	).Scan(&denyID)
 	switch {
 	case err == nil:

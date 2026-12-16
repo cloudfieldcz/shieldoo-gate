@@ -458,6 +458,9 @@ type projectOverrideRow struct {
 // with the same key (the unique-active index prevents duplicates). Returns the
 // row ID.
 func upsertProjectOverride(ctx context.Context, tx *config.GateTx, o projectOverrideRow) (int64, error) {
+	// Store the canonical name so policy lookups (which normalise the request
+	// name the same way) match regardless of the source spelling.
+	o.Name = scanner.CanonicalPackageName(scanner.Ecosystem(o.Ecosystem), o.Name)
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)

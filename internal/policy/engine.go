@@ -245,6 +245,11 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 
 	now := time.Now().UTC()
 
+	// Override rows store the canonical name (override writes run the name
+	// through scanner.CanonicalPackageName); compare in the same form so a
+	// NuGet `Newtonsoft.Json` or PyPI `Foo_Bar` request matches.
+	name = scanner.CanonicalPackageName(ecosystem, name)
+
 	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindDeny, proj.ID, now); ok {
 		return id, OverrideKindDeny, true
 	}
@@ -254,12 +259,25 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 	return 0, "", false
 }
 
+// OverrideNameColumn returns the SQL expression for policy_overrides.name to
+// compare against a scanner.CanonicalPackageName-normalised name. NuGet ids
+// are case-insensitive, so it compares LOWER(name): rows written before
+// override names were normalised on every write path keep matching. Other
+// ecosystems compare the column as is.
+func OverrideNameColumn(ecosystem scanner.Ecosystem) string {
+	if ecosystem == scanner.EcosystemNuGet {
+		return "LOWER(name)"
+	}
+	return "name"
+}
+
 // queryOverride runs one tier of the precedence ladder for one project.
 func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem, name, version, kind string, projectID int64, now time.Time) (int64, bool) {
+	nameExpr := OverrideNameColumn(ecosystem)
 	var id int64
 	err := e.db.QueryRowContext(ctx,
 		`SELECT id FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
+		 WHERE ecosystem = ? AND `+nameExpr+` = ? AND revoked = FALSE
 		   AND kind = ? AND project_id = ?
 		   AND (expires_at IS NULL OR expires_at > ?)
 		   AND (scope = 'package' OR (scope = 'version' AND version = ?))

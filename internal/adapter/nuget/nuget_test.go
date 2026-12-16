@@ -649,6 +649,38 @@ func TestNuGetAdapter_TyposquatOverride_LetsThroughWithAuditLogContainingOverrid
 		"audit metadata must record the exact override_id that allowed the request through")
 }
 
+// TestNuGetAdapter_TyposquatOverride_MixedCaseRequest_MatchesLowercaseOverride
+// verifies an override stored in canonical (lowercase) form — as the override
+// API writes it — lets a mixed-case request through: NuGet ids are
+// case-insensitive.
+func TestNuGetAdapter_TyposquatOverride_MixedCaseRequest_MatchesLowercaseOverride(t *testing.T) {
+	upstreamHit := false
+	a, _, db := setupTestNuGetOverrideAware(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit = true
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"count":0,"items":[]}`))
+	})
+
+	now := time.Now().UTC()
+	projRes, err := db.Exec(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled)
+		VALUES ('typo-case', '', '', ?, 'test', 1)`, now)
+	require.NoError(t, err)
+	projID, _ := projRes.LastInsertId()
+	_, err = db.Exec(
+		`INSERT INTO policy_overrides (project_id, ecosystem, name, version, scope, reason, created_by, created_at, revoked)
+		 VALUES (?, 'nuget', 'newtonsoft.jsom', '', 'package', 'manual release', 'test', ?, 0)`, projID, now)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodGet, "/v3/registration/Newtonsoft.Jsom/index.json", nil)
+	req = req.WithContext(project.WithContext(req.Context(), &project.Project{ID: projID, Label: "typo-case"}))
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusOK, w.Code, "lowercase override must match a mixed-case NuGet request")
+	assert.True(t, upstreamHit)
+}
+
 // TestNuGetAdapter_ScannerNotRegistered_NoBlock_PassThrough is the fail-safe:
 // when no typosquat scanner is wired, nothing must block at the pre-scan stage.
 func TestNuGetAdapter_ScannerNotRegistered_NoBlock_PassThrough(t *testing.T) {
