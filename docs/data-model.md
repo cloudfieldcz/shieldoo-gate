@@ -56,6 +56,8 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
 
+**Placeholders.** Application queries are written once with `?` placeholders. `config.GateDB` and the transaction wrapper `config.GateTx` (returned by `GateDB.Beginx` / `BeginTxx`) rebind them to the backend's syntax (`$1, $2, …` on PostgreSQL) in every query and exec method: `Exec*`, `Query*`, `QueryRow*`, `Queryx*`, `QueryRowx*`, `Get*`, `Select*`. Rebinding is idempotent, so a query already passed through `Rebind` is safe. Named queries (`Named*`) and prepared statements (`Prepare*`) are **not** wrapped and must not be used with `?`. SQLite accepts a literal `?`, so a method that skipped the rebind only shows up on PostgreSQL: the regression test is `TestGateTx_QueryMethods_Postgres_RebindPlaceholders` (runs when `SGW_TEST_POSTGRES_DSN` is set, see [CI](development/ci.md)).
+
 In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-level data backfills (see [`data_migrations`](#data_migrations) below). These run after schema migrations and use independent numbering. Current entries:
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).

@@ -23,7 +23,9 @@ Three jobs, all `permissions: contents: read`:
   `ubuntu-latest`. The job also sets up Node, because `make lint` shells out to the
   pinned Redocly CLI. Go tests run on SQLite; the few PostgreSQL-only
   regression tests (e.g. `TestCreateProjectOverride_Postgres_ReturnsRowID`,
-  lib/pq has no `LastInsertId`) skip unless `SGW_TEST_POSTGRES_DSN` points at a
+  lib/pq has no `LastInsertId`; `TestGateTx_QueryMethods_Postgres_RebindPlaceholders`
+  and `TestHandleReleaseArtifact_Postgres_*`, a `?` placeholder that skipped the
+  rebind inside a transaction) skip unless `SGW_TEST_POSTGRES_DSN` points at a
   scratch database — set it locally to run them; PostgreSQL behaviour in CI is
   covered by the E2E Postgres passes.
 - **`ui`** — `npm ci`, `npm run lint` (ESLint 10 flat config), `npm run build`

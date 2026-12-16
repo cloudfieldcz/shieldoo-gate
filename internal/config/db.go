@@ -71,6 +71,14 @@ func (db *GateDB) QueryRowxContext(ctx context.Context, query string, args ...an
 	return db.DB.QueryRowxContext(ctx, db.Rebind(query), args...)
 }
 
+func (db *GateDB) QueryRowx(query string, args ...any) *sqlx.Row {
+	return db.DB.QueryRowx(db.Rebind(query), args...)
+}
+
+func (db *GateDB) Queryx(query string, args ...any) (*sqlx.Rows, error) {
+	return db.DB.Queryx(db.Rebind(query), args...)
+}
+
 func (db *GateDB) QueryxContext(ctx context.Context, query string, args ...any) (*sqlx.Rows, error) {
 	return db.DB.QueryxContext(ctx, db.Rebind(query), args...)
 }
@@ -106,8 +114,57 @@ func (tx *GateTx) ExecContext(ctx context.Context, query string, args ...any) (s
 	return tx.Tx.ExecContext(ctx, tx.Rebind(query), args...)
 }
 
+// Every query method below rebinds, so a transaction behaves like GateDB: a
+// method that fell through to the embedded *sqlx.Tx would send a literal `?`
+// to PostgreSQL. Rebind is idempotent, so callers that already pass
+// tx.Rebind(query) are unaffected.
+
+func (tx *GateTx) Query(query string, args ...any) (*sql.Rows, error) {
+	return tx.Tx.Query(tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return tx.Tx.QueryContext(ctx, tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) QueryRow(query string, args ...any) *sql.Row {
+	return tx.Tx.QueryRow(tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return tx.Tx.QueryRowContext(ctx, tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) Queryx(query string, args ...any) (*sqlx.Rows, error) {
+	return tx.Tx.Queryx(tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) QueryxContext(ctx context.Context, query string, args ...any) (*sqlx.Rows, error) {
+	return tx.Tx.QueryxContext(ctx, tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) QueryRowx(query string, args ...any) *sqlx.Row {
+	return tx.Tx.QueryRowx(tx.Rebind(query), args...)
+}
+
 func (tx *GateTx) QueryRowxContext(ctx context.Context, query string, args ...any) *sqlx.Row {
 	return tx.Tx.QueryRowxContext(ctx, tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) Get(dest any, query string, args ...any) error {
+	return tx.Tx.Get(dest, tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) GetContext(ctx context.Context, dest any, query string, args ...any) error {
+	return tx.Tx.GetContext(ctx, dest, tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) Select(dest any, query string, args ...any) error {
+	return tx.Tx.Select(dest, tx.Rebind(query), args...)
+}
+
+func (tx *GateTx) SelectContext(ctx context.Context, dest any, query string, args ...any) error {
+	return tx.Tx.SelectContext(ctx, dest, tx.Rebind(query), args...)
 }
 
 // readMigrations reads SQL migration files from the given embed.FS and subdirectory.
