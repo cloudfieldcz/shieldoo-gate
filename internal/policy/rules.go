@@ -52,6 +52,12 @@ type PolicyResult struct {
 	// always sets them; the shared artifact_status is written from them.
 	BaseAction Action
 	BaseReason string
+
+	// LookupFailed is set when Action is a fail-closed block because the
+	// license policy or license metadata could not be read — a transient
+	// error, not a decision about the artifact. Callers that persist a
+	// verdict (license re-evaluation) skip such results.
+	LookupFailed bool
 }
 
 // SharedAction returns the project-independent action: BaseAction when set,

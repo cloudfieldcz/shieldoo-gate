@@ -47,12 +47,12 @@ type TriageRequest struct {
 
 // TriageResponse holds the AI triage decision.
 type TriageResponse struct {
-	Decision   string  // "ALLOW" or "QUARANTINE"
-	Confidence float32
+	Decision    string // "ALLOW" or "QUARANTINE"
+	Confidence  float32
 	Explanation string
-	ModelUsed  string
-	TokensUsed int
-	CacheHit   bool
+	ModelUsed   string
+	TokensUsed  int
+	CacheHit    bool
 }
 
 // TriageCacheStore is the interface for triage decision caching (Phase 3).
@@ -306,6 +306,12 @@ func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem,
 // lookupOverride.
 func (e *Engine) lookupOverrideByArtifactID(ctx context.Context, artifactID string) (int64, string, bool) {
 	if e == nil || e.db == nil || artifactID == "" {
+		return 0, "", false
+	}
+	// Overrides are per project (ADR-023); without one there is nothing to
+	// look up, so skip the artifacts query (license re-evaluation walks every
+	// artifact without a project).
+	if p := project.FromContext(ctx); p == nil || p.ID <= 0 {
 		return 0, "", false
 	}
 
@@ -695,8 +701,9 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		log.Error().Err(err).Int64("project_id", projectID).Str("artifact_id", artifactID).
 			Msg("policy: cache-hit license check: resolver error — blocking (fail-closed)")
 		return PolicyResult{
-			Action: ActionBlock,
-			Reason: fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifactID),
+			Action:       ActionBlock,
+			Reason:       fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifactID),
+			LookupFailed: true,
 		}
 	}
 	if license.IsDisabled(pol) {
@@ -717,8 +724,9 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 			log.Error().Err(err).Str("artifact_id", artifactID).
 				Msg("policy: cache-hit license check: metadata read error — blocking (fail-closed)")
 			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifactID),
+				Action:       ActionBlock,
+				Reason:       fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifactID),
+				LookupFailed: true,
 			}
 		}
 		if meta != nil {
@@ -867,8 +875,9 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 		log.Error().Err(err).Int64("project_id", projectID).Str("artifact_id", artifact.ID).
 			Msg("policy: resolve license policy failed — blocking (fail-closed)")
 		return PolicyResult{
-			Action: ActionBlock,
-			Reason: fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifact.ID),
+			Action:       ActionBlock,
+			Reason:       fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifact.ID),
+			LookupFailed: true,
 		}, true
 	}
 
@@ -893,8 +902,9 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 			log.Error().Err(err).Str("artifact_id", artifact.ID).
 				Msg("policy: sbom metadata read failed — blocking (fail-closed)")
 			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifact.ID),
+				Action:       ActionBlock,
+				Reason:       fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifact.ID),
+				LookupFailed: true,
 			}, true
 		}
 	}
