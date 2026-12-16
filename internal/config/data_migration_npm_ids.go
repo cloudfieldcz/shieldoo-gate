@@ -220,6 +220,10 @@ func copyRowWithNewKey(ctx context.Context, tx *sqlx.Tx, table, keyCol, fromKey,
 //     collide with an existing active override on the scoped name: then the
 //     row is revoked (never deleted) with an OVERRIDE_REVOKED audit row.
 //
+// Only ALLOW rows are considered: the buggy endpoint never wrote DENYs, so a
+// DENY on foo_bar was typed by an admin for the unscoped package, and renaming
+// or revoking it would loosen policy.
+//
 // Audit rows follow the migration convention (user_email "migration:048",
 // plain INSERT, same transaction). Revoked rows are left as history. Runs
 // before the artifact IDs are moved, against the pre-migration state.
@@ -256,7 +260,7 @@ func migrateNPMLegacyOverrides(ctx context.Context, db *sqlx.DB, scoped []npmArt
 	var all []override
 	if err := tx.SelectContext(ctx, &all,
 		`SELECT id, ecosystem, name, version, scope, kind, project_id
-		   FROM policy_overrides WHERE revoked = FALSE ORDER BY id`); err != nil {
+		   FROM policy_overrides WHERE revoked = FALSE AND kind = 'allow' ORDER BY id`); err != nil {
 		return fmt.Errorf("listing policy_overrides: %w", err)
 	}
 

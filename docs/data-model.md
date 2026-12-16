@@ -1028,7 +1028,7 @@ Rows whose new ID already exists, or whose ID does not have the legacy shape, ar
 
   The reason gets the suffix `(revoked by migration 048: …)`.
 
-Audit rows are plain INSERTs in the same transaction, with `user_email = 'migration:048'` and `metadata_json` `{"override_id":N,…,"migration":"048"}`. Revoked overrides stay as history and are not touched.
+Audit rows are plain INSERTs in the same transaction, with `user_email = 'migration:048'` and `metadata_json` `{"override_id":N,…,"migration":"048"}`. Revoked overrides stay as history and are not touched. DENY overrides are left as they are: the old endpoint only ever wrote ALLOWs, so a DENY on `foo_bar` was typed for the unscoped package. If a scoped artifact's row was already deleted before the upgrade, the migration can't detect a legacy override for it, and that override stays under the legacy name.
 
 **Cache blobs** are not moved. The first fetch under the new ID is a cache miss, which re-downloads, re-verifies the recorded SHA-256 and rescans. The old blob stays under the legacy path. The npm adapter treats a cached blob with no `artifacts` row as a miss and deletes it under the per-artifact lock. A leftover blob therefore cannot trip the cache-hit integrity check (`403 integrity_violation`) for the unscoped look-alike that now owns the legacy ID.
 

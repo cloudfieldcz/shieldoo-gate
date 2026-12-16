@@ -216,11 +216,14 @@ func runNPMLegacyOverrideMigrationTest(t *testing.T, db *GateDB, ver string) {
 			VALUES (?, ?, ?, ?, 'u', 's', 1, ?, ?, '')`, id, eco, name, ver, now, now)
 		require.NoError(t, err)
 	}
-	insertOverride := func(eco, name string, revoked bool) int64 {
+	insertOverrideKind := func(eco, name, kind string, revoked bool) int64 {
 		var id int64
 		require.NoError(t, db.QueryRow(db.Rebind(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
-			VALUES (?, ?, ?, 'version', 'allow', NULL, 'fp', 'admin', ?, ?) RETURNING id`), eco, name, ver, now, revoked).Scan(&id))
+			VALUES (?, ?, ?, 'version', ?, NULL, 'fp', 'admin', ?, ?) RETURNING id`), eco, name, ver, kind, now, revoked).Scan(&id))
 		return id
+	}
+	insertOverride := func(eco, name string, revoked bool) int64 {
+		return insertOverrideKind(eco, name, "allow", revoked)
 	}
 
 	// Scoped artifacts whose legacy segment an override may carry.
@@ -236,6 +239,9 @@ func runNPMLegacyOverrideMigrationTest(t *testing.T, db *GateDB, ver string) {
 	ambiguous := insertOverride("npm", "dup_x", false)
 	alreadyRevoked := insertOverride("npm", "foo_bar", true)
 	unrelated := insertOverride("npm", "plain_pkg", false)
+	// A DENY was typed by an admin (the buggy endpoint only wrote ALLOWs), so
+	// it targets the unscoped foo_bar; renaming or revoking it would loosen policy.
+	deny := insertOverrideKind("npm", "foo_bar", "deny", false)
 	// Renaming col_y would collide with an existing active @col/y override.
 	existingScoped := insertOverride("npm", "@col/y", false)
 	collides := insertOverride("npm", "col_y", false)
@@ -283,6 +289,10 @@ func runNPMLegacyOverrideMigrationTest(t *testing.T, db *GateDB, ver string) {
 	name, _, _ = get(alreadyRevoked)
 	assert.Equal(t, "foo_bar", name, "revoked rows are history, left as is")
 	assert.Equal(t, 0, audits(alreadyRevoked, "OVERRIDE_RENAMED"))
+	name, revoked, _ = get(deny)
+	assert.Equal(t, "foo_bar", name, "DENY overrides are left as they are")
+	assert.False(t, revoked)
+	assert.Equal(t, 0, audits(deny, "OVERRIDE_RENAMED")+audits(deny, "OVERRIDE_REVOKED"))
 	name, revoked, _ = get(unrelated)
 	assert.Equal(t, "plain_pkg", name)
 	assert.False(t, revoked)
