@@ -1,6 +1,8 @@
 package docker_test
 
 import (
+	"context"
+	"database/sql"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -66,4 +68,36 @@ func TestListRepositories_FilterByRegistry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, repos, 1)
 	assert.Equal(t, "ghcr.io", repos[0].Registry)
+}
+
+func TestGetKnownInternalRepository_ContentRequired(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+
+	_, err = docker.GetKnownInternalRepository(ctx, db, "org/none")
+	assert.ErrorIs(t, err, sql.ErrNoRows, "no row")
+
+	phantom, err := docker.EnsureRepository(db, "", "org/phantom", true)
+	require.NoError(t, err)
+	_, err = docker.GetKnownInternalRepository(ctx, db, "org/phantom")
+	assert.ErrorIs(t, err, sql.ErrNoRows, "row without content")
+
+	require.NoError(t, docker.RecordBlobUpload(ctx, db, phantom.ID, "sha256:x"))
+	got, err := docker.GetKnownInternalRepository(ctx, db, "org/phantom")
+	require.NoError(t, err)
+	assert.Equal(t, phantom.ID, got.ID, "an upload makes it known")
+
+	tagged, err := docker.EnsureRepository(db, "", "org/tagged", true)
+	require.NoError(t, err)
+	require.NoError(t, docker.UpsertTag(db, tagged.ID, "1", "sha256:d", ""))
+	_, err = docker.GetKnownInternalRepository(ctx, db, "org/tagged")
+	assert.NoError(t, err, "a tag makes it known")
+
+	reffed, err := docker.EnsureRepository(db, "", "org/reffed", true)
+	require.NoError(t, err)
+	require.NoError(t, docker.RecordBlobRefs(db, reffed.ID, "docker:x:1", []string{"sha256:l"}))
+	_, err = docker.GetKnownInternalRepository(ctx, db, "org/reffed")
+	assert.NoError(t, err, "a blob ref makes it known")
 }

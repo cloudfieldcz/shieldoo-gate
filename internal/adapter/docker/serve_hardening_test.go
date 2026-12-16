@@ -139,9 +139,11 @@ func TestServeInternalBlob_UnreferencedBlob_NotServable(t *testing.T) {
 	bs := docker.NewBlobStore(backend, "docker-push")
 	a, db := newServeTestAdapter(t, bs)
 
-	_, err = docker.EnsureRepository(db, "", "myteam/app", true)
+	repo, err := docker.EnsureRepository(db, "", "myteam/app", true)
 	require.NoError(t, err)
-	// No refs recorded → the blob is not referenced by any clean manifest.
+	// A known internal repo holds content (here: another uploaded blob); the
+	// requested blob has no refs → not referenced by any clean manifest.
+	require.NoError(t, docker.RecordBlobUpload(context.Background(), db, repo.ID, "sha256:other"))
 
 	w := getBlob(a, "myteam/app", "sha256:abc123")
 	require.Equal(t, http.StatusNotFound, w.Code)

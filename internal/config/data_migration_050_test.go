@@ -22,6 +22,9 @@ type migration050Fixture struct {
 	projectID          int64
 	overrideSolo       int64
 	overrideColl       int64
+	allowAmbiguous     int64 // package-scoped ALLOW on the colliding name: both repos tagged
+	allowVersion       int64 // ALLOW on tag 1.0 of the colliding name: only collA has it
+	qonly              int64 // repo whose only trace is an untagged quarantined artifact
 }
 
 func m050Legacy(name, ref string) string {
@@ -94,6 +97,18 @@ func seedMigration050(t *testing.T, db *GateDB) migration050Fixture {
 
 	f.overrideSolo = insertID(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
 		VALUES ('docker', ?, '', 'package', 'allow', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName(ns+"/solo"), f.projectID, now)
+	// A phantom row (no content) colliding with solo: deleted, so solo stays the sole owner.
+	repo(ns + "_solo")
+	// A repo whose only trace is a quarantined, untagged push: kept, quarantine follows it.
+	f.qonly = repo(ns + "/qonly")
+	qonly := m050Legacy(ns+"/qonly", "1.0")
+	art(qonly, model.LegacyDockerInternalSafeName(ns+"/qonly"), "1.0")
+	status(qonly, "QUARANTINED", "manual quarantine via API")
+
+	f.allowAmbiguous = insertID(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		VALUES ('docker', ?, '', 'package', 'allow', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName(ns+"_a/app"), f.projectID, now)
+	f.allowVersion = insertID(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		VALUES ('docker', ?, '1.0', 'version', 'allow', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName(ns+"_a/app"), f.projectID, now)
 	f.overrideColl = insertID(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
 		VALUES ('docker', ?, '', 'package', 'deny', ?, 'r', 'test', ?, FALSE)`, model.LegacyDockerInternalSafeName(ns+"_a/app"), f.projectID, now)
 	return f
@@ -151,14 +166,41 @@ func runMigration050Test(t *testing.T, db *GateDB) {
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM policy_overrides WHERE name = ? AND kind = 'deny' AND revoked = FALSE`, model.DockerInternalSafeName(ns+"_a/app")))
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM policy_overrides WHERE name = ? AND kind = 'deny' AND revoked = FALSE`, model.DockerInternalSafeName(ns+"/a_app")))
 
-	// One audit row per rewritten artifact id and override.
+	// ALLOW is not copied to every colliding repo: the ambiguous one is
+	// revoked, the version-scoped one goes to the only repo with that tag.
+	var revoked bool
+	require.NoError(t, db.Get(&revoked, db.Rebind(`SELECT revoked FROM policy_overrides WHERE id = ?`), f.allowAmbiguous))
+	assert.True(t, revoked, "ambiguous ALLOW revoked")
+	assert.Equal(t, 0, count(`SELECT COUNT(*) FROM policy_overrides WHERE kind = 'allow' AND revoked = FALSE AND name = ?`, model.DockerInternalSafeName(ns+"/a_app")))
+	require.NoError(t, db.Get(&name, db.Rebind(`SELECT name FROM policy_overrides WHERE id = ?`), f.allowVersion))
+	assert.Equal(t, model.DockerInternalSafeName(ns+"_a/app"), name)
+
+	// Phantom row deleted; the quarantine-only repo kept with its quarantine.
+	assert.Equal(t, 0, count(`SELECT COUNT(*) FROM docker_repositories WHERE registry = '' AND name = ?`, ns+"_solo"))
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM docker_repositories WHERE id = ?`, f.qonly))
+	st, reason = statusOf(t, db, m050New(ns+"/qonly", "1.0"))
+	assert.Equal(t, "QUARANTINED", st)
+	assert.Equal(t, "manual quarantine via API", reason)
+
+	// Audit rows: one per rewritten artifact id (7) and deleted phantom (1);
+	// overrides: renamed solo ALLOW, colliding DENY, version ALLOW; one DENY
+	// copy; one revoked ALLOW.
 	auditQ := `SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND user_email = 'migration:050' AND reason LIKE ?`
-	audits := count(auditQ, string(model.EventArtifactIDMigrated), "%"+ns+"%")
-	assert.Equal(t, 1+1+2+2+1+2, audits)
+	want := map[model.EventType]int{
+		model.EventArtifactIDMigrated: 8,
+		model.EventOverrideRenamed:    3,
+		model.EventOverrideCreated:    1,
+		model.EventOverrideRevoked:    1,
+	}
+	for ev, n := range want {
+		assert.Equal(t, n, count(auditQ, string(ev), "%"+ns+"%"), ev)
+	}
 
 	// Idempotent.
 	require.NoError(t, migrateDockerInternalArtifactIDs(ctx, db.DB))
-	assert.Equal(t, audits, count(auditQ, string(model.EventArtifactIDMigrated), "%"+ns+"%"))
+	for ev, n := range want {
+		assert.Equal(t, n, count(auditQ, string(ev), "%"+ns+"%"), "re-run: %s", ev)
+	}
 }
 
 func TestMigrateDockerInternalArtifactIDs_SQLite_RewritesAndKeepsQuarantines(t *testing.T) {

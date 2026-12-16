@@ -1,7 +1,9 @@
 package docker_test
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -58,10 +60,14 @@ func TestDockerPushCrossRepo_ForeignLayer_HeadNotFoundAndManifestRejected(t *tes
 	assert.Contains(t, w.Body.String(), "MANIFEST_BLOB_UNKNOWN")
 	assert.Contains(t, w.Body.String(), f.layer)
 
-	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/evil/x/blobs/"+f.layer, nil, nil).Code)
 	var n int
 	require.NoError(t, f.db.QueryRow(`SELECT COUNT(*) FROM docker_tags WHERE tag = '1'`).Scan(&n))
 	assert.Zero(t, n, "rejected manifest must not create a tag")
+	// evil/x holds nothing, so it is not a known internal repository: a blob
+	// GET there resolves upstream and can never reach teamA's bytes, which are
+	// referenced only in myteam/myapp.
+	_, err := docker.GetKnownInternalRepository(context.Background(), f.db, "evil/x")
+	assert.ErrorIs(t, err, sql.ErrNoRows)
 }
 
 // Uploading the same bytes to the second repo makes the layer usable there.

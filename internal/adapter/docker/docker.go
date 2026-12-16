@@ -434,29 +434,44 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Ensure repository exists.
+	// Every referenced blob (config, layers, child manifests) must have been
+	// uploaded to this repository. The blob store is global, so without this a
+	// manifest could mount another repository's layer by digest (#414). The
+	// repository row is created only once the manifest passes this check, so a
+	// rejected PUT leaves no content-less internal row behind.
+	refDigests := parseManifestBlobDigests(body)
+	if len(refDigests) > MaxManifestBlobRefs {
+		writeRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "manifest invalid",
+			fmt.Sprintf("%v: %d > %d", ErrTooManyBlobRefs, len(refDigests), MaxManifestBlobRefs))
+		return
+	}
+	if len(refDigests) > 0 {
+		var missing []string
+		existing, err := GetRepository(a.db, "", name)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			missing = refDigests
+		case err != nil:
+			log.Error().Err(err).Str("name", name).Msg("docker push: repo lookup failed")
+			http.Error(w, "internal error", http.StatusServiceUnavailable)
+			return
+		default:
+			missing, err = MissingRepoBlobs(r.Context(), a.db, existing.ID, refDigests)
+			if err != nil {
+				log.Error().Err(err).Str("name", name).Msg("docker push: failed to check referenced blobs")
+				http.Error(w, "internal error", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if len(missing) > 0 {
+			writeRegistryError(w, http.StatusBadRequest, "MANIFEST_BLOB_UNKNOWN", "blob unknown to registry", missing[0])
+			return
+		}
+	}
 	repo, err := EnsureRepository(a.db, "", name, true)
 	if err != nil {
 		log.Error().Err(err).Str("name", name).Msg("docker push: failed to ensure repository")
 		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	// Every referenced blob (config, layers, child manifests) must have been
-	// uploaded to this repository. The blob store is global, so without this a
-	// manifest could mount another repository's layer by digest (#414).
-	missing, err := MissingRepoBlobs(r.Context(), a.db, repo.ID, parseManifestBlobDigests(body))
-	if errors.Is(err, ErrTooManyBlobRefs) {
-		writeRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "manifest invalid", err.Error())
-		return
-	}
-	if err != nil {
-		log.Error().Err(err).Str("name", name).Msg("docker push: failed to check referenced blobs")
-		http.Error(w, "internal error", http.StatusServiceUnavailable)
-		return
-	}
-	if len(missing) > 0 {
-		writeRegistryError(w, http.StatusBadRequest, "MANIFEST_BLOB_UNKNOWN", "blob unknown to registry", missing[0])
 		return
 	}
 
@@ -759,9 +774,10 @@ func (a *DockerAdapter) refuseInternalManifest(w http.ResponseWriter, r *http.Re
 // internal repository answers 404 MANIFEST_UNKNOWN for an unknown tag/digest
 // and never falls through, like serveInternalBlob.
 func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Request, name, ref string) bool {
-	// Read-only lookup: an unknown internal repository falls through to
-	// upstream; a known one never does (like serveInternalBlob).
-	repo, err := GetRepository(a.db, "", name)
+	// Read-only lookup: a repository that is not a known internal one
+	// (GetKnownInternalRepository) falls through to upstream; a known one
+	// never does (like serveInternalBlob).
+	repo, err := GetKnownInternalRepository(r.Context(), a.db, name)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false
@@ -830,7 +846,7 @@ func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Req
 // never creates a repo row, so a HEAD existence probe for a pull-through name has
 // no side effects.
 func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http.Request, name, ref string) bool {
-	repo, err := GetRepository(a.db, "", name)
+	repo, err := GetKnownInternalRepository(r.Context(), a.db, name)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false // not a known internal repo → fall through
@@ -888,7 +904,7 @@ func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http
 // in this internal repo that the requesting project may pull (BlobServable).
 // Returns true if it handled the response (served, 404, or 503).
 func (a *DockerAdapter) serveInternalBlob(w http.ResponseWriter, r *http.Request, name, digest string) bool {
-	repo, err := GetRepository(a.db, "", name) // read-only lookup, no INSERT
+	repo, err := GetKnownInternalRepository(r.Context(), a.db, name) // read-only, content required
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false // not an internal repo — let normal resolution proceed
