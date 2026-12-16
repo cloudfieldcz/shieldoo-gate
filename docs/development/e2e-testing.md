@@ -295,9 +295,10 @@ Known gaps:
 - **Maven on a cached artifact.** ALLOW/DENY on a real cached Maven artifact
   (seeded suite) never runs, see the `project_isolation_seeded` row; Maven is
   covered only through the typosquat lever (`project_isolation_matrix`).
-- **Internally pushed images** (`serveInternalManifest*`) apply neither a
-  project license policy nor a DENY override; push is disabled on production
-  and no E2E covers it.
+- **Internally pushed images** (`serveInternalManifest*`, `serveInternalBlob`)
+  apply the project gates (overrides, license policy, scan pending), covered by
+  unit tests in `internal/adapter/docker/push_serve_gate_test.go`; push is
+  disabled on production and no E2E covers it.
 - **Notifications per project, OIDC session refresh and disabled projects**
   have no E2E coverage (unit/integration tests only).
 
