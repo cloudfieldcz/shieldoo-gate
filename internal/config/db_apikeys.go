@@ -25,15 +25,6 @@ func (db *GateDB) CreateAPIKeyWithScopes(keyHash, name, ownerEmail, scopes strin
 	return id, nil
 }
 
-// UpdateAPIKeyScopes replaces the scopes column for an api_key row.
-func (db *GateDB) UpdateAPIKeyScopes(id int64, scopes string) error {
-	_, err := db.Exec("UPDATE api_keys SET scopes = ? WHERE id = ?", scopes, id)
-	if err != nil {
-		return fmt.Errorf("db: update api key scopes: %w", err)
-	}
-	return nil
-}
-
 // GetAPIKeyByHash looks up an enabled API key by its SHA-256 hash.
 // Returns nil if not found or disabled.
 func (db *GateDB) GetAPIKeyByHash(keyHash string) (*model.APIKey, error) {
