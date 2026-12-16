@@ -28,7 +28,7 @@ import (
 // only for ecosystem='docker' rows that have a sidecar; everything else maps
 // to nil pointers / empty strings and is omitted from the JSON response.
 type artifactDBRow struct {
-	DBID             string     `db:"id"`
+	DBID string `db:"id"`
 	model.Artifact
 	Status            string     `db:"status"`
 	QuarantineReason  string     `db:"quarantine_reason"`
