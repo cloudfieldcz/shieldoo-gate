@@ -872,7 +872,7 @@ only — see [artifact to component mapping](vulnerability-scan.md#artifact-to-c
 | `component_id` | INTEGER NOT NULL REFERENCES components(id) ON DELETE CASCADE | Owning component |
 | `ecosystem` | TEXT NOT NULL | Gate ecosystem id (`pypi`, `npm`, `maven`, `nuget`, `rubygems`, `go`) |
 | `name` | TEXT NOT NULL | Lowercased match key in `artifacts.name` shape (PEP 503 for pypi, `group:artifact` for maven, `@scope/name` for npm) |
-| `version` | TEXT NOT NULL | Exact version from the purl |
+| `version` | TEXT NOT NULL | Version from the purl; NuGet versions are lowercased (`scanner.CanonicalVersion`) to match `artifacts.version`. Rows stored before that keep their spelling until the component's next SBOM upload replaces the inventory |
 
 **Keys:** PK `(component_id, ecosystem, name, version)` (component filter probe);
 index `(name, ecosystem, version)` (page batch lookup).

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/manifest"
 )
 
@@ -31,14 +32,17 @@ type ComponentRef struct {
 }
 
 // NormalizePackageRef builds the match key for an artifact row: lowercased
-// ecosystem and name (PEP 503 for pypi), trimmed version.
+// ecosystem and name (PEP 503 for pypi), trimmed version — for NuGet (also
+// `nuget__<index>`) folded with scanner.CanonicalVersion, matching the
+// lowercase artifacts.version the NuGet adapter stores (#406).
 func NormalizePackageRef(ecosystem, name, version string) PackageRef {
 	eco := strings.ToLower(strings.TrimSpace(ecosystem))
 	n := strings.ToLower(strings.TrimSpace(name))
 	if eco == "pypi" {
 		n = pep503(n)
 	}
-	return PackageRef{Ecosystem: eco, Name: n, Version: strings.TrimSpace(version)}
+	v := scanner.CanonicalVersion(scanner.Ecosystem(eco), strings.TrimSpace(version))
+	return PackageRef{Ecosystem: eco, Name: n, Version: v}
 }
 
 // pep503 collapses runs of '.', '-', '_' into a single '-'.
