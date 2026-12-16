@@ -511,7 +511,8 @@ func parseArtifactTuple(artifactID string) (string, string, string) {
 	if last <= first {
 		return "", "", ""
 	}
-	return artifactID[:first], artifactID[first+1 : last], artifactID[last+1:]
+	eco := artifactID[:first]
+	return eco, scanner.ArtifactIDPackageName(scanner.Ecosystem(eco), artifactID[first+1:last]), artifactID[last+1:]
 }
 
 // attachLicensesToRows batch-loads SBOM licenses for rows with a real

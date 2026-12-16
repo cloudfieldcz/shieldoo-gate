@@ -13,6 +13,9 @@ const (
 	EventScanned         EventType = "SCANNED"
 	EventOverrideCreated EventType = "OVERRIDE_CREATED"
 	EventOverrideRevoked EventType = "OVERRIDE_REVOKED"
+	// EventOverrideRenamed records a data migration rewriting an override's
+	// package name in place (migration 048: legacy scoped npm names).
+	EventOverrideRenamed EventType = "OVERRIDE_RENAMED"
 	EventTagMutated      EventType = "TAG_MUTATED"
 	EventRescanQueued       EventType = "RESCAN_QUEUED"
 	EventAllowedWithWarning EventType = "ALLOWED_WITH_WARNING"

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -221,7 +222,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, req.Name, req.Version)
+	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, scanner.ArtifactIDNameSegment(scanner.Ecosystem(req.Ecosystem), req.Name), req.Version)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
@@ -296,7 +297,7 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artifactID := fmt.Sprintf("%s:%s:%s", override.Ecosystem, override.Name, override.Version)
+	artifactID := fmt.Sprintf("%s:%s:%s", override.Ecosystem, scanner.ArtifactIDNameSegment(scanner.Ecosystem(override.Ecosystem), override.Name), override.Version)
 	userEmail := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
@@ -347,8 +348,10 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	}
 	body.Scope = "version" // default
 	body.Reason = "false positive"
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	// Decode whenever there is a body (a chunked request has ContentLength
+	// -1); an empty body is io.EOF and keeps the defaults.
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}

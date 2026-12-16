@@ -257,7 +257,7 @@ Re-run `PRAGMA foreign_key_check;` to confirm it returns nothing. Any other tabl
 
 A Maven artifact ID now names one file
 (`maven:{groupId}:{artifactId}:{version}:{filename}`, see
-[Maven artifact ID](adapters.md#artifact-id-format)); before, every file of a
+[Maven artifact ID](adapters.md#maven-artifact-id-format)); before, every file of a
 version shared the GAV ID, so a `-sources.jar` could be served from the main
 jar's cache slot or inherit its verdict. On startup data migration
 `047_maven_artifact_file_ids` copies each legacy GAV row and its status to the

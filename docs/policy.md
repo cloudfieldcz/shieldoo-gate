@@ -270,7 +270,7 @@ Where it applies:
 | hard | cache or upstream SHA-256 mismatch | `INTEGRITY VIOLATION: ...` |
 | hard | upstream content changed under a cached tag | `tag mutability detected: ...` |
 | hard | async sandbox found malicious behaviour | `sandbox behavioral analysis: ...` |
-| hard | admin `POST /api/v1/artifacts/{id}/quarantine` (a Maven artifact is one file; `{"scope":"version"}` quarantines the version row, which blocks every file of the version, see [Maven artifact ID](adapters.md#artifact-id-format)) | `manual quarantine via API` (`… (all files of the version)` for scope `version`) |
+| hard | admin `POST /api/v1/artifacts/{id}/quarantine` (a Maven artifact is one file; `{"scope":"version"}` quarantines the version row, which blocks every file of the version, see [Maven artifact ID](adapters.md#maven-artifact-id-format)) | `manual quarantine via API` (`… (all files of the version)` for scope `version`) |
 | hard | anything else, empty, rows written before ADR-023 | unchanged |
 
 A hard quarantine cannot be released (`release` → 409), cannot be rescanned (`rescan` → 409; `admin/rescan-quarantined` skips it) and is never overwritten by a later scan. To lift it, delete the artifact; the next request fetches and scans it again.
@@ -398,6 +398,7 @@ Override operations are logged in the audit log:
 - `OVERRIDE_CREATED` — when a new override is created via the override endpoints. The audit row carries `project_id`.
 - `RELEASED` — when an artifact is released for a project (which also creates a project override). The audit row carries `project_id`.
 - `OVERRIDE_REVOKED` — when an override is revoked (both `DELETE /api/v1/overrides/{id}` and the per-project revoke endpoint). The audit row carries the override's `project_id`.
+- `OVERRIDE_RENAMED` — when a data migration rewrites an override's name in place (migration 048 renames legacy scoped npm overrides `foo_bar` → `@foo/bar`; see [data model](data-model.md#npm-scoped-artifact-ids-migration-048)). `user_email` is `migration:048`.
 
 ### Per-project artifacts pane
 
