@@ -5,10 +5,10 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"strconv"
-	"strings"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
