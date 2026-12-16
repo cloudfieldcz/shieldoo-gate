@@ -30,6 +30,7 @@ var dataMigrations = []dataMigration{
 	{name: "045_override_unique_index_canonical_name", fn: migrateOverrideUniqueIndexCanonicalName},
 	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
 	{name: "047_maven_artifact_file_ids", fn: migrateMavenArtifactFileIDs},
+	{name: "048_npm_scoped_artifact_ids", fn: migrateNPMScopedArtifactIDs},
 }
 
 // runDataMigrations applies any pending Go-level data migrations in slice

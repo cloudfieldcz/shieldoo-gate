@@ -268,6 +268,24 @@ func TestHandleRevokeOverride_ProjectOverride_AuditRowCarriesProjectID(t *testin
 	assert.Equal(t, pid, auditProject.Int64)
 }
 
+// Issue #412: the artifact ID of a scoped npm package carries the encoded name
+// segment (_3_foo_bar); the override must name the real package (@foo/bar) or
+// the policy engine, which matches on package names, never applies it.
+func TestHandleCreateArtifactOverride_ScopedNPM_OverrideNamesPackage(t *testing.T) {
+	srv, db := newTestServer(t)
+	pid := insertProjectRow(t, db, "team-a")
+	insertTestArtifact(t, db, "npm:_3_foo_bar:1.0.0", "npm", "@foo/bar", "1.0.0")
+	insertQuarantinedStatus(t, db, "npm:_3_foo_bar:1.0.0", "soft quarantine: verdict MALICIOUS meets block threshold")
+
+	resp := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/npm:_3_foo_bar:1.0.0/override", map[string]any{
+		"project_id": pid, "reason": "fp", "scope": "version",
+	})
+	require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+	var name string
+	require.NoError(t, db.QueryRow(`SELECT name FROM policy_overrides WHERE project_id = ?`, pid).Scan(&name))
+	assert.Equal(t, "@foo/bar", name)
+}
+
 // The override created from a per-file Maven artifact covers the GAV: name
 // "group:artifact" and the version come from the artifact row, not from
 // splitting the ID (which yields name "group", version "artifact") (#411).
