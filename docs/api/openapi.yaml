@@ -169,8 +169,11 @@ paths:
       operationId: authRefresh
       tags: [auth]
       description: |
-        Re-verifies the session cookie and reissues it with a fresh expiry.
-        Returns 401 if the session is missing or expired.
+        Re-verifies the session cookie and slides its idle expiry by
+        `auth.session_ttl`, never past `created_at + auth.session_max_lifetime`
+        (the cookie Max-Age follows the new expiry). The admin UI calls this on
+        user activity, at most once a minute. Plain API requests do not extend
+        the session. Returns 401 if the session is missing or expired.
       responses:
         "200":
           description: Session refreshed
