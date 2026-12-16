@@ -150,6 +150,18 @@ func main() {
 		if err != nil {
 			log.Fatal().Err(err).Msg("failed to initialize local cache store")
 		}
+		// Temp files orphaned by a crash mid-write are never served (Get
+		// skips them) but cost disk; sweep them in the background.
+		go func() {
+			n, err := store.RemoveStaleTemps(time.Hour)
+			if err != nil {
+				log.Warn().Err(err).Msg("local cache: stale temp file sweep failed")
+				return
+			}
+			if n > 0 {
+				log.Info().Int("removed", n).Msg("local cache: removed stale temp files")
+			}
+		}()
 		cacheStore = store
 		blobStore = store
 	default:

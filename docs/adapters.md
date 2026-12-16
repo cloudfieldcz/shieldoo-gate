@@ -855,6 +855,11 @@ the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue 
 `go__<index>:{module_path}:{version}` for an extra index
 (e.g., `go:github.com/rs/zerolog:v1.33.0`, `go__corp:github.com/mycompany/lib:v1.0.0`).
 
+The module path keeps its `/`; every cache backend stores it, the local backend
+as one escaped directory (`github.com%2frs%2fzerolog`, see
+[Local Cache Storage Layout](configuration.md#local-cache-storage-layout)).
+`+incompatible` versions are cached the same way.
+
 ### Security
 
 - **Path traversal protection:** Paths containing `..` are rejected. Control characters, null bytes, `?`, and `#` in module paths are rejected.

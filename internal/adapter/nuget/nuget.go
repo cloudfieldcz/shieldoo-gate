@@ -736,7 +736,9 @@ func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+		if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+			log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("nuget: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
 		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
@@ -752,7 +754,9 @@ func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 7. Allow.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+	if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+		log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("nuget: cache put failed; artifact will be re-fetched and re-scanned on next request")
+	}
 	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 	adapter.ApplyPolicyWarnings(w, r.Context(), a.db, artifactID, policyResult.Warnings)
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{

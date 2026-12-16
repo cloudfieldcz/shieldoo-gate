@@ -293,6 +293,50 @@ Cleanup is optional; with the gate stopped or idle, delete objects whose key
 - `docker/{name}/sha256:{digest}/…` (old digest-reference layout; the new key
   is `docker/{name}/sha256/{digest}/…`).
 
+### Local cache: encoded directory names (#413)
+
+The `local` cache backend now encodes every artifact ID segment into one
+directory name (see
+[Local Cache Storage Layout](configuration.md#local-cache-storage-layout)).
+Before, segments with `/`, `+` or other characters were rejected, so Go
+modules, Go `+incompatible` versions and PyPI `+local` versions were never
+cached and every request re-downloaded and re-scanned them. Expect after the
+upgrade:
+
+- Entries whose ID is all lowercase `a-z0-9._-` keep their directory and stay
+  cached.
+- Entries whose ID contains **uppercase letters** (for example some NuGet,
+  Maven or RubyGems names) map to a new, escaped directory. The old directory is
+  no longer read; the next request re-downloads, re-scans and stores the
+  artifact under the new name. Verdicts and quarantine status live in the
+  database and are not affected.
+- Cached files from older releases have a random temp-file name
+  (`shieldoo-gate-pypi-123.tmp`); new writes use `artifact[.ext]`. A directory
+  with exactly one old file stays readable. A directory with several old files
+  (a Docker tag synced to a new digest left the old manifest next to the new
+  one) is treated as a miss: the gate re-fetches, re-scans and the write
+  leaves only the new `artifact[.ext]`.
+- Old directories with uppercase letters are orphaned and cost only disk space.
+  Ecosystem directories at depth 1 are never affected: extra index names must
+  match `^[a-z0-9-]+$`. The same root also holds blob-store data (`sbom/`,
+  `sboms/`, `docker-push/`), whose names may legitimately contain uppercase
+  letters, so exclude those. Cleanup is optional on Linux; with the gate
+  stopped:
+
+  ```bash
+  ROOT=/var/cache/shieldoo-gate   # your cache.local.path
+  LC_ALL=C find "$ROOT" -mindepth 2 -type d -name '*[[:upper:]]*' \
+    -not -path "$ROOT/sbom/*" -not -path "$ROOT/sboms/*" -not -path "$ROOT/docker-push/*" \
+    -prune -print            # review, then replace -print with -exec rm -rf {} +
+  ```
+
+- On a **case-insensitive** filesystem (macOS, Windows, some mounted volumes)
+  the new escaped name of an uppercase ID (`%4eewtonsoft.%4ason`) never clashes,
+  but an old uppercase directory such as `Newtonsoft.Json` is also what the
+  path of a *different*, all-lowercase ID (`newtonsoft.json`) resolves to, so
+  that ID could read the old file. Run the cleanup above there before
+  starting the new release.
+
 ## Local Development (without Docker)
 
 ### Prerequisites

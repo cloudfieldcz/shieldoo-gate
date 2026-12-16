@@ -834,33 +834,81 @@ The GCS `Get()` method downloads objects to temporary files. These temp files ar
 
 ## Local Cache Storage Layout
 
-Artifacts are stored under the configured cache path, organized by ecosystem:
+Artifacts are stored under the configured cache path, one directory level per
+artifact ID segment:
 
 ```
 /var/cache/shieldoo-gate/
-├── pypi/
+├── pypi/                                       pypi:requests:2.32.3:<wheel>
 │   └── requests/
 │       └── 2.32.3/
-│           └── requests-2.32.3-py3-none-any.whl
-├── npm/
+│           └── requests-2.32.3-py3-none-any.whl/
+│               └── artifact.tmp
+├── npm/                                        npm:chalk:5.3.0
 │   └── chalk/
 │       └── 5.3.0/
-│           └── chalk-5.3.0.tgz
-├── nuget/
-│   └── Newtonsoft.Json/
-│       └── 13.0.3/
-│           └── newtonsoft.json.13.0.3.nupkg
-└── docker/
-    └── library/
-        └── python/
-            └── sha256_abc123...
+│           └── artifact.tmp
+├── go/                                         go:github.com/Azure/azure-sdk-for-go:v68.0.0+incompatible
+│   └── github.com%2f%41zure%2fazure-sdk-for-go/
+│       └── v68.0.0%2bincompatible/
+│           └── artifact.tmp
+└── docker/                                     docker:library_python:sha256:abc123...
+    └── library_python/
+        └── sha256/
+            └── abc123.../
+                └── artifact.json
 ```
 
 Each `:`-separated segment of the artifact ID is one directory level and the
-cached file sits directly inside the last one. Every segment must match
-`[A-Za-z0-9._-]+`, so IDs whose name contains `/` (Go module paths) are not
-cached by the local backend. Deleting an artifact removes only the files in its
-own directory; subdirectories of longer IDs nested below it stay.
+cached file sits directly inside the last one. The file is always named
+`artifact` plus the extension of the adapter's download temp file (kept so the
+served `Content-Type` does not change); the original package file name lives in
+the database, not on disk. A re-`Put` of the same ID (for example a Docker tag
+that moved to a new digest) atomically renames over `artifact[.ext]` and then
+removes every other regular file in that directory, so one ID never holds two
+candidate files. Deleting an artifact removes only the files in its own
+directory; subdirectories of longer IDs nested below it stay.
+
+Each segment is encoded into a single directory name
+(`internal/cache/local/encoding.go`):
+
+- `a-z`, `0-9`, `.`, `_` and `-` are kept as is;
+- every other byte, including `/`, `+`, `%`, `@` and **uppercase letters**,
+  becomes `%xx` (two lowercase hex digits). Go module paths
+  (`github.com/rs/zerolog` → `github.com%2frs%2fzerolog`), Go
+  `+incompatible` and PyPI `+local` versions therefore cache like any other ID.
+
+An encoded name longer than 200 bytes (each escaped byte costs three, so a
+long module path with uppercase letters can exceed the 255-byte file-name
+limit) is replaced by `~` followed by the hex SHA-256 of the raw segment. `~`
+is always escaped in the regular form, so the two forms cannot collide.
+
+The encoding is injective (`%` is always escaped, so `+` and a literal `%2b`
+never share a directory), produces no uppercase letters (IDs that differ only
+by case stay apart on case-insensitive filesystems such as macOS or Windows
+volumes) and never produces a path separator. Empty, `.` and `..` segments,
+backslashes and control characters are rejected, so a crafted ID cannot leave
+the cache root. `List` decodes directory names back to the exact ID, Go module
+paths included; directories that are not canonical encodings (blob store
+paths, old-layout directories with uppercase letters) and hashed `~` names are
+skipped.
+
+Windows reserved device names (`CON`, `NUL`, `COM1`, …) are not escaped: Linux
+is the supported production platform for the local backend.
+
+The object-store backends (S3, Azure Blob, GCS) keep `/` inside a segment as a
+key level, so their diagnostic `List` cannot reconstruct Go module IDs exactly.
+No production code path calls `List`; reads, writes and deletes are exact on
+every backend.
+
+Writes go to a temp file (`.tmp-*`, `.blob-tmp-*` for blobs) in the target
+directory and are renamed into place. Reads and `List` ignore every name that
+starts with `.`, so a half-written or crash-orphaned temp file is never served
+or integrity-checked. At startup the gate removes temp files older than one
+hour in the background.
+
+If a cache write fails, the adapter logs a warning (`cache put failed`) and
+still serves the scanned artifact; the next request re-downloads and re-scans it.
 
 ## Allowlist Format
 
