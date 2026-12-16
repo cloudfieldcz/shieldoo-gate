@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -70,6 +71,64 @@ func TestCreateProjectOverride_Allow_PersistsAndAudits(t *testing.T) {
 		`SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND project_id = ?`,
 		string(model.EventOverrideCreated), projectID))
 	assert.Equal(t, 1, auditCount)
+}
+
+// assertCreatedOverrideIDMatchesRow posts a project override and checks the
+// response id is the real row id, also echoed in the OVERRIDE_CREATED audit
+// metadata.
+func assertCreatedOverrideIDMatchesRow(t *testing.T, srv *api.Server, db *config.GateDB, projectID int64) {
+	t.Helper()
+	body := map[string]string{
+		"ecosystem": "npm",
+		"name":      "id-check",
+		"scope":     "package",
+		"kind":      "deny",
+		"reason":    "id regression",
+	}
+	resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", projectID), body)
+	require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+
+	var got struct {
+		ID int64 `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &got))
+
+	var rowID int64
+	require.NoError(t, db.Get(&rowID,
+		`SELECT id FROM policy_overrides WHERE project_id = ? AND name = 'id-check' AND revoked = FALSE`, projectID))
+	require.NotZero(t, rowID)
+	assert.Equal(t, rowID, got.ID, "response id must be the inserted row id")
+
+	var meta string
+	require.NoError(t, db.Get(&meta,
+		`SELECT metadata_json FROM audit_log WHERE event_type = ? AND project_id = ? ORDER BY id DESC LIMIT 1`,
+		string(model.EventOverrideCreated), projectID))
+	assert.Contains(t, meta, fmt.Sprintf(`"override_id":%d`, rowID))
+}
+
+func TestCreateProjectOverride_SQLite_ReturnsRowID(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	assertCreatedOverrideIDMatchesRow(t, srv, db, seedProject(t, svc, "id-sqlite"))
+}
+
+// TestCreateProjectOverride_Postgres_ReturnsRowID runs against a real
+// PostgreSQL when SGW_TEST_POSTGRES_DSN is set (lib/pq does not support
+// LastInsertId, so the handler must use INSERT ... RETURNING id).
+func TestCreateProjectOverride_Postgres_ReturnsRowID(t *testing.T) {
+	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	db, err := config.InitDB(config.DatabaseConfig{Backend: "postgres", Postgres: config.PostgresConfig{DSN: dsn}})
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	srv := api.NewServer(db, nil, nil, nil)
+	svc, err := project.NewService(project.Config{Mode: project.ModeStrict}, db)
+	require.NoError(t, err)
+	t.Cleanup(svc.Stop)
+	srv.SetProjectService(svc)
+
+	assertCreatedOverrideIDMatchesRow(t, srv, db, seedProject(t, svc, fmt.Sprintf("id-pg-%d", time.Now().UnixNano())))
 }
 
 func TestCreateProjectOverride_VersionScopeRequiresVersion(t *testing.T) {

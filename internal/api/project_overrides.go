@@ -245,11 +245,16 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 	now := time.Now().UTC()
 	userEmail := userEmailFromRequest(r)
 
-	res, err := s.db.ExecContext(r.Context(),
+	// RETURNING id, not LastInsertId: lib/pq does not support LastInsertId
+	// (the id would silently be 0 on PostgreSQL). SQLite 3.35+ supports
+	// RETURNING natively.
+	var overrideID int64
+	err = s.db.QueryRowxContext(r.Context(),
 		`INSERT INTO policy_overrides
 		   (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, expires_at, revoked)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)`,
-		req.Ecosystem, req.Name, req.Version, req.Scope, projectID, req.Kind, req.Reason, userEmail, now, expiresAt)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+		 RETURNING id`,
+		req.Ecosystem, req.Name, req.Version, req.Scope, projectID, req.Kind, req.Reason, userEmail, now, expiresAt).Scan(&overrideID)
 	if err != nil {
 		// SQLite unique-constraint message and Postgres "duplicate key" both
 		// surface as a generic error here. Try a duplicate lookup so the
@@ -262,7 +267,6 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to create override")
 		return
 	}
-	overrideID, _ := res.LastInsertId()
 
 	_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
 		EventType:    model.EventOverrideCreated,
