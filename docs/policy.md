@@ -249,6 +249,39 @@ The order does not matter: if B pulls first, B gets 403, then A gets 200. Docker
   
   These stay hard: `INTEGRITY VIOLATION…`, `tag mutability detected…`, `sandbox behavioral analysis…`, `manual quarantine…`, `threat feed:…`, an empty or NULL reason (legacy manual quarantine), and any artifact with a MALICIOUS result from `builtin-threat-feed` or `hash-verifier`. An artifact whose latest `QUARANTINED` audit event is `manual quarantine via API` also stays hard, whatever its `quarantine_reason` says: before ADR-023 the manual quarantine endpoint kept the previous (scanner) reason in `artifact_status`. If a scanner or rescan quarantine event follows the manual one, the current reason belongs to that event and is marked as usual. Rows that already carry the marker are skipped, so the migration is safe to re-run.
 - **Global overrides.** Rows with `project_id IS NULL` stop matching; the override-replication migration copies them into every project.
+- **Check before upgrading.** Migration 041 copies every active ALLOW override (global or from any project) into every project (Variant A), and 044 marks scanner, license and typosquat quarantines soft. Together they mean: a `QUARANTINED` artifact with an active ALLOW override anywhere is served to **every** project after the upgrade, unless a project holds a DENY override or the quarantine stays hard (see the list above). Run this on the old release to list those artifacts and revoke the overrides you do not want spread:
+
+  SQLite:
+
+  ```sql
+  SELECT a.id AS artifact_id, s.quarantine_reason,
+         o.id AS override_id, o.project_id, o.scope, o.reason, o.created_by, o.expires_at
+    FROM artifact_status s
+    JOIN artifacts a        ON a.id = s.artifact_id
+    JOIN policy_overrides o ON o.ecosystem = a.ecosystem AND o.name = a.name
+   WHERE s.status = 'QUARANTINED'
+     AND o.kind = 'allow' AND o.revoked = 0
+     AND (o.expires_at IS NULL OR o.expires_at > CURRENT_TIMESTAMP)
+     AND (o.scope = 'package' OR (o.scope = 'version' AND o.version = a.version))
+   ORDER BY a.id, o.id;
+  ```
+
+  PostgreSQL:
+
+  ```sql
+  SELECT a.id AS artifact_id, s.quarantine_reason,
+         o.id AS override_id, o.project_id, o.scope, o.reason, o.created_by, o.expires_at
+    FROM artifact_status s
+    JOIN artifacts a        ON a.id = s.artifact_id
+    JOIN policy_overrides o ON o.ecosystem = a.ecosystem AND o.name = a.name
+   WHERE s.status = 'QUARANTINED'
+     AND o.kind = 'allow' AND o.revoked = FALSE
+     AND (o.expires_at IS NULL OR o.expires_at > CURRENT_TIMESTAMP)
+     AND (o.scope = 'package' OR (o.scope = 'version' AND o.version = a.version))
+   ORDER BY a.id, o.id;
+  ```
+
+  `project_id` NULL marks a global override. Revoke an unwanted override with `DELETE /api/v1/overrides/{id}` before the upgrade, so 041 does not copy it.
 - **Releases** now need `project_id` (API and UI).
 
 ### Override Lifecycle
