@@ -49,6 +49,8 @@ type artifactStatusResponse struct {
 // overrideInfoResponse is the JSON shape for active policy overrides.
 type overrideInfoResponse struct {
 	ID        int64      `json:"id" db:"id"`
+	ProjectID *int64     `json:"project_id" db:"project_id"`
+	Kind      string     `json:"kind" db:"kind"`
 	Scope     string     `json:"scope" db:"scope"`
 	Reason    string     `json:"reason" db:"reason"`
 	CreatedBy string     `json:"created_by" db:"created_by"`
@@ -265,7 +267,7 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 		oRows, oErr := s.db.QueryxContext(r.Context(),
 			`SELECT DISTINCT ecosystem, name, version
 			 FROM policy_overrides
-			 WHERE revoked = FALSE
+			 WHERE revoked = FALSE AND project_id IS NOT NULL
 			   AND (expires_at IS NULL OR expires_at > ?)`, now)
 		if oErr == nil {
 			defer oRows.Close()
@@ -372,9 +374,9 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch active policy overrides for this artifact.
 	overrideRows, err := s.db.QueryxContext(r.Context(),
-		`SELECT id, scope, reason, created_by, created_at, expires_at
+		`SELECT id, project_id, kind, scope, reason, created_by, created_at, expires_at
 		 FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
+		 WHERE ecosystem = ? AND name = ? AND revoked = FALSE AND project_id IS NOT NULL
 		   AND (expires_at IS NULL OR expires_at > ?)
 		   AND (scope = 'package' OR version = ?)
 		 ORDER BY created_at DESC

@@ -224,3 +224,26 @@ func TestHandleQuarantineArtifact_OverwritesReasonWithManualMarker(t *testing.T)
 	require.NoError(t, db.QueryRow(`SELECT quarantine_reason FROM artifact_status WHERE artifact_id = 'pypi:evil:0.1.0'`).Scan(&reason))
 	assert.Equal(t, "manual quarantine via API", reason)
 }
+
+func TestHandleGetArtifact_ActiveOverrides_IncludeProjectAndKind(t *testing.T) {
+	srv, db := newTestServer(t)
+	pid := insertProjectRow(t, db, "team-a")
+	insertTestArtifact(t, db, "pypi:evil:0.1.0", "pypi", "evil", "0.1.0")
+	_, err := db.Exec(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		VALUES ('pypi', 'evil', '0.1.0', 'version', 'allow', ?, 'fp', 'test', ?, FALSE)`, pid, time.Now().UTC())
+	require.NoError(t, err)
+
+	resp := doJSON(t, srv, http.MethodGet, "/api/v1/artifacts/pypi:evil:0.1.0", nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	var body struct {
+		ActiveOverrides []struct {
+			ProjectID *int64 `json:"project_id"`
+			Kind      string `json:"kind"`
+		} `json:"active_overrides"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &body))
+	require.Len(t, body.ActiveOverrides, 1)
+	require.NotNil(t, body.ActiveOverrides[0].ProjectID)
+	assert.Equal(t, pid, *body.ActiveOverrides[0].ProjectID)
+	assert.Equal(t, "allow", body.ActiveOverrides[0].Kind)
+}
