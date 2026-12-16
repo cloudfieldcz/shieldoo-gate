@@ -35,17 +35,20 @@ func NewLocalCacheStore(basePath string, maxSizeGB int64) (*LocalCacheStore, err
 	return &LocalCacheStore{basePath: basePath, maxSizeGB: maxSizeGB}, nil
 }
 
-// parseArtifactID splits "eco:name:version[:filename]" into its components.
-// filename is empty string for 3-segment IDs.
-func parseArtifactID(artifactID string) (eco, name, version, filename string, err error) {
-	parts := strings.SplitN(artifactID, ":", 4)
-	if len(parts) < 3 {
-		return "", "", "", "", fmt.Errorf("local cache: invalid artifact ID %q: expected eco:name:version[:filename]", artifactID)
+// artifactSegments splits an artifact ID into its key segments
+// (cache.ArtifactKeySegments) and validates every segment with validateName,
+// so no segment can carry a path separator or traversal sequence.
+func artifactSegments(artifactID string) ([]string, error) {
+	segments, err := cache.ArtifactKeySegments(artifactID)
+	if err != nil {
+		return nil, fmt.Errorf("local cache: %w", err)
 	}
-	if len(parts) == 4 {
-		return parts[0], parts[1], parts[2], parts[3], nil
+	for _, seg := range segments {
+		if err := validateName(seg); err != nil {
+			return nil, err
+		}
 	}
-	return parts[0], parts[1], parts[2], "", nil
+	return segments, nil
 }
 
 // validateName returns an error if a name component is unsafe.
@@ -59,13 +62,10 @@ func validateName(s string) error {
 	return nil
 }
 
-// artifactDir returns the directory path for the given eco/name/version[/filename].
-// When filename is non-empty, it adds an extra directory level for platform variants.
-func (s *LocalCacheStore) artifactDir(eco, name, version, filename string) string {
-	if filename != "" {
-		return filepath.Join(s.basePath, eco, name, version, filename)
-	}
-	return filepath.Join(s.basePath, eco, name, version)
+// artifactDir returns the directory holding the artifact's file: one
+// directory level per ID segment (eco/name/version[/filename...]).
+func (s *LocalCacheStore) artifactDir(segments []string) string {
+	return filepath.Join(append([]string{s.basePath}, segments...)...)
 }
 
 // copyFile atomically copies src to dst via a temp file then rename.
@@ -110,21 +110,12 @@ func copyFile(src, dst string) error {
 // caller that read an artifact ID from the database (e.g. backfill loops) from
 // smuggling traversal sequences if a future writer ever forgets to validate.
 func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, error) {
-	eco, name, version, filename, err := parseArtifactID(artifactID)
+	segments, err := artifactSegments(artifactID)
 	if err != nil {
 		return "", err
 	}
-	components := []string{eco, name, version}
-	if filename != "" {
-		components = append(components, filename)
-	}
-	for _, component := range components {
-		if err := validateName(component); err != nil {
-			return "", err
-		}
-	}
 
-	dir := s.artifactDir(eco, name, version, filename)
+	dir := s.artifactDir(segments)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -143,38 +134,30 @@ func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, err
 
 // Put copies localPath into the cache at the appropriate layout path.
 // All name components are validated to prevent path traversal attacks.
+//
+// Every path segment comes from artifact.ID, parsed exactly as Get, Delete and
+// List parse it; artifact.Name and artifact.Version are ignored. A Maven ID is
+// maven[__<index>]:group:artifact:version with Name "group:artifact", so
+// building the path from Name stored Maven where Get never looked (#402).
 func (s *LocalCacheStore) Put(_ context.Context, artifact scanner.Artifact, localPath string) error {
-	eco := string(artifact.Ecosystem)
-	name := artifact.Name
-	version := artifact.Version
-
-	_, _, _, filenameFromID, err := parseArtifactID(artifact.ID)
+	segments, err := artifactSegments(artifact.ID)
 	if err != nil {
 		return err
 	}
 
-	components := []string{eco, name, version}
-	if filenameFromID != "" {
-		components = append(components, filenameFromID)
-	}
-	for _, component := range components {
-		if err := validateName(component); err != nil {
-			return err
-		}
-	}
-
-	dir := s.artifactDir(eco, name, version, filenameFromID)
+	dir := s.artifactDir(segments)
 	filename := filepath.Base(localPath)
 	if filename == "." || filename == "" {
-		filename = name + "-" + version
+		filename = segments[1] + "-" + segments[2]
 	}
 
 	dst := filepath.Join(dir, filename)
 	return copyFile(localPath, dst)
 }
 
-// Delete removes the artifact directory and all its contents.
-// For 4-segment IDs, only the filename subdirectory is removed, not the entire version directory.
+// Delete removes the artifact's own files. Directories of longer IDs nested
+// under the artifact's directory (per-file IDs under a name:version ID) are
+// left alone.
 //
 // SECURITY: validates every name component against validateName before joining
 // into a filesystem path, mirroring Get/Put. The current caller resolves the ID
@@ -182,24 +165,31 @@ func (s *LocalCacheStore) Put(_ context.Context, artifact scanner.Artifact, loca
 // here keeps RemoveAll from becoming a traversal sink if a future caller ever
 // passes an unvalidated ID.
 func (s *LocalCacheStore) Delete(_ context.Context, artifactID string) error {
-	eco, name, version, filename, err := parseArtifactID(artifactID)
+	segments, err := artifactSegments(artifactID)
 	if err != nil {
 		return err
 	}
-	components := []string{eco, name, version}
-	if filename != "" {
-		components = append(components, filename)
+
+	// Remove only the artifact's own files. Subdirectories belong to longer
+	// IDs that extend this one (a per-file Maven or PyPI ID under a GAV /
+	// name:version ID) and must survive.
+	dir := s.artifactDir(segments)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("local cache: reading directory %s: %w", dir, err)
 	}
-	for _, component := range components {
-		if err := validateName(component); err != nil {
-			return err
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("local cache: removing %s: %w", filepath.Join(dir, e.Name()), err)
 		}
 	}
-
-	dir := s.artifactDir(eco, name, version, filename)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("local cache: removing %s: %w", dir, err)
-	}
+	_ = os.Remove(dir) // succeeds only when empty
 	return nil
 }
 
@@ -234,13 +224,9 @@ func (s *LocalCacheStore) List(_ context.Context, filter cache.CacheFilter) ([]s
 			return nil
 		}
 
-		var id string
-		if len(parts) >= 5 {
-			// 4-segment layout: eco/name/version/filename/cachefile
-			id = eco + ":" + name + ":" + parts[2] + ":" + parts[3]
-		} else {
-			// 3-segment layout: eco/name/version/cachefile
-			id = eco + ":" + name + ":" + parts[2]
+		id, ok := cache.ArtifactIDFromKey(filepath.ToSlash(rel))
+		if !ok {
+			return nil
 		}
 
 		if !seen[id] {

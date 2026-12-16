@@ -321,3 +321,83 @@ func TestLocalCacheStore_List_FourSegment_ReturnsFullID(t *testing.T) {
 	assert.Contains(t, ids, "pypi:cffi:2.0.0:cffi-2.0.0-cp312-cp312-macosx_11_0_arm64.whl")
 	assert.Contains(t, ids, "npm:lodash:4.17.21")
 }
+
+// Maven ids carry a colon inside the coordinate name
+// (maven:group:artifact:version, Name "group:artifact"); Put must store the
+// artifact where Get looks for it (#402).
+func TestLocalCacheStore_PutGet_MavenID_RoundTrip(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	src := writeTempFile(t, "maven jar")
+
+	for _, artifact := range []scanner.Artifact{
+		{ID: "maven:org.slf4j:slf4j-api:2.0.13", Ecosystem: scanner.EcosystemMaven, Name: "org.slf4j:slf4j-api", Version: "2.0.13"},
+		{ID: "maven__private:com.mycompany:lib:1.0.0", Ecosystem: scanner.Ecosystem("maven__private"), Name: "com.mycompany:lib", Version: "1.0.0"},
+	} {
+		require.NoError(t, store.Put(ctx, artifact, src), artifact.ID)
+
+		gotPath, err := store.Get(ctx, artifact.ID)
+		require.NoError(t, err, artifact.ID)
+		data, err := os.ReadFile(gotPath)
+		require.NoError(t, err)
+		assert.Equal(t, "maven jar", string(data))
+
+		ids, err := store.List(ctx, cache.CacheFilter{})
+		require.NoError(t, err)
+		assert.Contains(t, ids, artifact.ID)
+	}
+}
+
+// Two files of one Maven GAV are cached separately; the legacy GAV ID
+// (maven:g:a:v) neither finds nor deletes them (#411).
+func TestLocalCacheStore_MavenFilesOfOneGAV_SeparateAndNotUnderLegacyID(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	jar := scanner.Artifact{ID: "maven:g:a:1.0:a-1.0.jar", Ecosystem: scanner.EcosystemMaven, Name: "g:a", Version: "1.0"}
+	sources := scanner.Artifact{ID: "maven:g:a:1.0:a-1.0-sources.jar", Ecosystem: scanner.EcosystemMaven, Name: "g:a", Version: "1.0"}
+	require.NoError(t, store.Put(ctx, jar, writeTempFile(t, "main jar")))
+	require.NoError(t, store.Put(ctx, sources, writeTempFile(t, "sources jar")))
+
+	for id, want := range map[string]string{jar.ID: "main jar", sources.ID: "sources jar"} {
+		p, err := store.Get(ctx, id)
+		require.NoError(t, err, id)
+		data, err := os.ReadFile(p)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(data), id)
+	}
+
+	_, err := store.Get(ctx, "maven:g:a:1.0")
+	assert.ErrorIs(t, err, cache.ErrNotFound, "legacy GAV ID must not resolve to a per-file artifact")
+
+	require.NoError(t, store.Delete(ctx, "maven:g:a:1.0"))
+	require.NoError(t, store.Delete(ctx, jar.ID))
+	_, err = store.Get(ctx, jar.ID)
+	assert.ErrorIs(t, err, cache.ErrNotFound)
+	_, err = store.Get(ctx, sources.ID)
+	assert.NoError(t, err, "deleting the legacy GAV ID or the jar must keep the sources jar")
+}
+
+func TestLocalCacheStore_Delete_ThreeSegment_KeepsNestedFourSegment(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	short := scanner.Artifact{ID: "pypi:cffi:2.0.0", Ecosystem: scanner.EcosystemPyPI, Name: "cffi", Version: "2.0.0"}
+	long := scanner.Artifact{ID: "pypi:cffi:2.0.0:cffi-2.0.0.tar.gz", Ecosystem: scanner.EcosystemPyPI, Name: "cffi", Version: "2.0.0"}
+	require.NoError(t, store.Put(ctx, short, writeTempFile(t, "short")))
+	require.NoError(t, store.Put(ctx, long, writeTempFile(t, "long")))
+
+	require.NoError(t, store.Delete(ctx, short.ID))
+	_, err := store.Get(ctx, short.ID)
+	assert.ErrorIs(t, err, cache.ErrNotFound)
+	_, err = store.Get(ctx, long.ID)
+	assert.NoError(t, err)
+}
+
+func TestLocalCacheStore_TraversalSegmentInLongID_Rejected(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	_, err := store.Get(ctx, "maven:g:a:1.0:..")
+	assert.Error(t, err)
+	assert.Error(t, store.Delete(ctx, "maven:g:a:1.0:.."))
+	err = store.Put(ctx, scanner.Artifact{ID: "maven:g:a:1.0:../../x", Name: "g:a", Version: "1.0"}, writeTempFile(t, "x"))
+	assert.Error(t, err)
+}

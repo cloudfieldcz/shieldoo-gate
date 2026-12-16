@@ -225,6 +225,7 @@ var knownEventTypes = map[string]bool{
 	"SCANNED":               true,
 	"OVERRIDE_CREATED":      true,
 	"OVERRIDE_REVOKED":      true,
+	"OVERRIDE_RENAMED":      true,
 	"TAG_MUTATED":           true,
 	"RESCAN_QUEUED":         true,
 	"ALLOWED_WITH_WARNING":  true,

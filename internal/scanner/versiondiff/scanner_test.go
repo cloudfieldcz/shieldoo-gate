@@ -77,15 +77,17 @@ func startMockBridge(t *testing.T, m *mockBridge) string {
 // exercised by the version-diff tests; the rest are stubs that satisfy the
 // compile-time check `var _ cache.CacheStore = (*fakeCache)(nil)`.
 type fakeCache struct {
-	dir string
+	dir  string
+	gets atomic.Int32 // number of Get calls (each is a download on an object store)
 }
 
 var _ cache.CacheStore = (*fakeCache)(nil)
 
 func (c *fakeCache) Get(_ context.Context, artifactID string) (string, error) {
+	c.gets.Add(1)
 	p := filepath.Join(c.dir, artifactID)
 	if _, err := os.Stat(p); err != nil {
-		return "", fmt.Errorf("not cached: %w", err)
+		return "", fmt.Errorf("not cached: %w", cache.ErrNotFound) // like the real backends
 	}
 	return p, nil
 }

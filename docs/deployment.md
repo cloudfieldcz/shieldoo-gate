@@ -253,6 +253,46 @@ DELETE FROM scan_findings WHERE scan_run_id NOT IN (SELECT id FROM scan_runs);
 
 Re-run `PRAGMA foreign_key_check;` to confirm it returns nothing. Any other table it lists needs the same `DELETE ... WHERE <fk_column> NOT IN (SELECT id FROM <parent>)`. PostgreSQL deployments are not affected.
 
+### Maven: one artifact per repository file
+
+A Maven artifact ID now names one file
+(`maven:{groupId}:{artifactId}:{version}:{filename}`, see
+[Maven artifact ID](adapters.md#maven-artifact-id-format)); before, every file of a
+version shared the GAV ID, so a `-sources.jar` could be served from the main
+jar's cache slot or inherit its verdict. On startup data migration
+`047_maven_artifact_file_ids` copies each legacy GAV row and its status to the
+per-file ID of the file named in its `upstream_url`. Expect after the upgrade:
+
+- Every Maven file is fetched and scanned once more under its new ID; the
+  artifact list shows the legacy GAV rows next to the new per-file rows (the
+  legacy rows keep their scan history and can be deleted once no longer needed).
+- A **hard** quarantine on a legacy GAV row blocks **every** file of that GAV
+  (fail closed). Before this release, fetching a second file of a GAV whose
+  first file was cached tripped the upstream integrity check and hard-quarantined
+  the GAV (`INTEGRITY VIOLATION: upstream content changed`); those quarantines
+  are artefacts of the old ID collision. Review them
+  (`SELECT a.id, s.quarantine_reason FROM artifacts a JOIN artifact_status s ON s.artifact_id = a.id WHERE a.ecosystem LIKE 'maven%' AND s.status = 'QUARANTINED' AND s.quarantine_reason LIKE 'INTEGRITY VIOLATION%'`)
+  and delete the legacy artifact and its per-file copy (`DELETE /api/v1/artifacts/{id}`)
+  for false ones; the next fetch re-scans the files.
+
+### Object-store cache: orphaned keys after the key-derivation fix
+
+Cache keys in the S3, Azure Blob and GCS backends are now derived from the
+artifact ID alone (see [Object Key Layout](configuration.md#object-key-layout)).
+Objects written by older releases under keys that the new derivation never
+produces are no longer read. They are harmless, cost only storage, and the next
+request for the artifact re-downloads, re-scans and stores it under the new key.
+Cleanup is optional; with the gate stopped or idle, delete objects whose key
+(after the configured `prefix`) matches:
+
+- `maven*/…` with a `:` anywhere in the key (old `maven/group:artifact/…`
+  layout); keys of the form `maven*/{group}/{artifact}/{version}/{sha256}` from a
+  build between #402 and #411 are orphaned too, the per-file layout adds the
+  filename level,
+- `npm*/@*/…` (old scoped-package layout, the ID uses `scope_pkg`),
+- `docker/{name}/sha256:{digest}/…` (old digest-reference layout; the new key
+  is `docker/{name}/sha256/{digest}/…`).
+
 ## Local Development (without Docker)
 
 ### Prerequisites

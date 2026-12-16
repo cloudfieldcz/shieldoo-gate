@@ -20,6 +20,17 @@ as `CLEAN`, `SUSPICIOUS`, or `MALICIOUS`. The Go side maps the verdict to a
     includes a **first-seen package that exceeds `max_artifact_size_mb`** —
     with no predecessor there is no diff to perform, so the size guard does not
     apply and the scan is a genuine no-op (not a fail-closed condition).
+    **Maven:** a version has several files (main jar, `-sources.jar`,
+    `-javadoc.jar`, natives), each with its own artifact ID, so only an earlier
+    file of the **same kind** (classifier + extension) qualifies as the previous
+    version, chosen among the 50 most recently cached CLEAN/SUSPICIOUS files of
+    the package: the newest same-kind file whose blob is still in the cache
+    (candidates without a cache object are skipped, not treated as "nothing to
+    diff"). A same-kind predecessor counts as "a previous version exists" even
+    when none of its blobs is cached, so an oversized update still hits the
+    terminal size guard below. The baseline blob is downloaded only on the
+    real diff path, after the idempotency cache and the size guard. A `-sources.jar` is never diffed against a main jar, and a
+    legacy GAV row (written before per-file IDs) is never a baseline.
   - An idempotent cache hit is found in `version_diff_results` for the
     `(new artifact, previous artifact, model, prompt version)` tuple.
   - **Concurrent scans of the same pair** are coalesced through

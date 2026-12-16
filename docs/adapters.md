@@ -192,6 +192,29 @@ Scoped packages are registered as the three explicit `/@{scope}/...` routes abov
 
 3. Scoped packages (`@org/package`) are supported via the dedicated `/@{scope}/...` routes plus `%2f`-decoding middleware.
 
+### npm Artifact ID Format
+
+npm artifact IDs are `npm:<name-segment>:<version>` (`npm__<index>:...` for an extra index). The name segment is built by `scanner.EncodeNPMArtifactName` and is collision-free (issue #412):
+
+| Package | Artifact ID |
+|---|---|
+| `lodash` | `npm:lodash:4.17.21` |
+| `foo_bar` | `npm:foo_bar:1.0.0` |
+| `@foo/bar` | `npm:_3_foo_bar:1.0.0` |
+| `@angular/core` | `npm:_7_angular_core:17.0.0` |
+
+- Unscoped names are used verbatim.
+- Scoped names become `_<len(scope)>_<scope>_<name>`. The decimal scope length keeps the boundary unambiguous when the scope or name contains `_` (`@a_b/c` → `_3_a_b_c`, `@a/b_c` → `_1_a_b_c`).
+- npm forbids package names starting with `_` or `.`, and the adapter rejects such unscoped names with `400` on every unscoped route. An unscoped request therefore can never address a scoped package's ID, verdict, override or cache entry.
+  - **Known limitation:** a private `npm__<index>` registry that accepts unscoped names starting with `_` or `.` (outside npm's naming rules) cannot serve them through the gate. Those requests get `400`.
+- The segment contains no `:` or `/` and stays within the cache backends' `[a-zA-Z0-9._-]` charset. Cache keys derive from the artifact ID (`cache.ArtifactKeySegments`), so a scoped tarball gets its own cache entry.
+- `artifacts.name` keeps the real package name (`@foo/bar`). Overrides, policy and the UI use that name. `scanner.ArtifactIDPackageName` decodes the segment where only an ID is available (artifact override endpoint, project blocked-attempts fallback).
+
+- A cached blob with no `artifacts` row (for example a leftover under a legacy ID) counts as a cache miss. It is re-fetched, scanned and persisted, not refused with `403 integrity_violation`.
+- The typosquat pre-scan writes its synthetic `npm:<segment>:*` row only for an encodable name, and refuses otherwise.
+
+Before this encoding, `@foo/bar` and `foo_bar` shared `npm:foo_bar:<v>`. Data migration `048_npm_scoped_artifact_ids` rewrites existing scoped rows; see [data model](data-model.md#npm-scoped-artifact-ids-migration-048).
+
 ### Multi-Upstream Indexes
 
 `upstreams.npm` accepts the structured `{ default, extra_indexes }` form (a bare
@@ -627,11 +650,42 @@ the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32]
   digit may mis-resolve a *version listing* (never an artifact download: the `.jar`
   always resolves on the exact parsed coordinate, so this is never a scan bypass).
 
-### Artifact ID Format
+### Maven Artifact ID Format
 
-`maven:{groupId}:{artifactId}:{version}` for the default index;
-`maven__<index>:{groupId}:{artifactId}:{version}` for an extra index
-(e.g., `maven:org.apache.commons:commons-lang3:3.14.0`, `maven__corp:com.mycompany:lib:1.0.0`)
+`maven:{groupId}:{artifactId}:{version}:{filename}` for the default index;
+`maven__<index>:{groupId}:{artifactId}:{version}:{filename}` for an extra index
+(e.g., `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0.jar`,
+`maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar`,
+`maven__corp:com.mycompany:lib:1.0.0:lib-1.0.0.jar`).
+
+One ID names **one repository file**. `{filename}` is the requested file name,
+so it carries the classifier and extension: the main jar, `-sources.jar`,
+`-javadoc.jar` and natives jars of one version each get their own artifact row,
+`artifact_status`, scan verdict and cache slot. A quarantine, release or cache
+hit of one file never applies to another (#411). A manual quarantine
+(`POST /api/v1/artifacts/{id}/quarantine`, the **Quarantine** button) therefore
+blocks only that file. To block **every file of a version**, quarantine with
+`{"scope": "version"}` (UI: **Quarantine all files of version**): the hard
+manual quarantine goes on the version row `{eco}:{groupId}:{artifactId}:{version}`
+(created when missing), which the proxy checks before the per-file row on every
+request, cache hit or miss. Like any hard quarantine it cannot be released;
+delete the version row to lift it. Format and parse go through
+`model.MavenArtifactID` / `model.ParseMavenArtifactID`.
+
+The artifact row's `name` stays `{groupId}:{artifactId}` and its `version` the
+GAV version, so an override on `{groupId}:{artifactId}` (version- or
+package-scoped) still covers **every file** of the version. Version-diff only
+compares a file with an earlier file of the same kind (classifier + extension,
+e.g. `-sources.jar` with the previous version's `-sources.jar`).
+
+**Legacy GAV IDs.** Releases before #411 used `maven[__<index>]:{groupId}:{artifactId}:{version}`
+for every file of a version. Data migration `047_maven_artifact_file_ids` copies
+each such row and its status to the per-file ID of the file named in its
+`upstream_url` (the main jar when the URL has no usable filename); the legacy row
+stays as history. A **hard** quarantine on a legacy GAV row additionally keeps
+blocking **every** file of that GAV at serve time, because the legacy row cannot
+say which file it meant; delete the legacy artifact to lift it. Soft legacy
+verdicts are ignored: each file is scanned on its own.
 
 ### Security
 

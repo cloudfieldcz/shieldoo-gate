@@ -490,9 +490,19 @@ func (s *Server) resolveArtifactTuple(r *http.Request, artifactID string) (strin
 	if err == nil {
 		return eco, name, ver
 	}
-	// Fallback: parse the ID. Format is "<eco>:<name>:<version>" (3 segments)
-	// or 4+ segments for maven group:artifact:version or pypi tarball IDs.
-	// Take first segment as eco, last as version, middle as name.
+	return parseArtifactTuple(artifactID)
+}
+
+// parseArtifactTuple is resolveArtifactTuple's fallback when the artifact row
+// is gone: it recovers (ecosystem, name, version) from the ID alone. A
+// per-file Maven ID (<eco>:<group>:<artifact>:<version>:<filename>, #411)
+// goes through model.ParseMavenArtifactID; any other ID takes the first
+// segment as eco, the last as version and the middle as name, which is right
+// for "<eco>:<name>:<version>" and legacy Maven GAV IDs.
+func parseArtifactTuple(artifactID string) (string, string, string) {
+	if m, ok := model.ParseMavenArtifactID(artifactID); ok {
+		return m.Ecosystem, m.Name(), m.Version
+	}
 	first := strings.IndexByte(artifactID, ':')
 	if first < 0 {
 		return "", "", ""
@@ -501,7 +511,8 @@ func (s *Server) resolveArtifactTuple(r *http.Request, artifactID string) (strin
 	if last <= first {
 		return "", "", ""
 	}
-	return artifactID[:first], artifactID[first+1 : last], artifactID[last+1:]
+	eco := artifactID[:first]
+	return eco, scanner.ArtifactIDPackageName(scanner.Ecosystem(eco), artifactID[first+1:last]), artifactID[last+1:]
 }
 
 // attachLicensesToRows batch-loads SBOM licenses for rows with a real

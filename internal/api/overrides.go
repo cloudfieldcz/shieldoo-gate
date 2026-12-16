@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -220,7 +222,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, req.Name, req.Version)
+	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, scanner.ArtifactIDNameSegment(scanner.Ecosystem(req.Ecosystem), req.Name), req.Version)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
@@ -295,7 +297,7 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artifactID := fmt.Sprintf("%s:%s:%s", override.Ecosystem, override.Name, override.Version)
+	artifactID := fmt.Sprintf("%s:%s:%s", override.Ecosystem, scanner.ArtifactIDNameSegment(scanner.Ecosystem(override.Ecosystem), override.Name), override.Version)
 	userEmail := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
@@ -331,10 +333,11 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Request) {
 	id := artifactID(r)
 
-	// Parse artifact ID: "ecosystem:name:version" or "ecosystem:name:version:filename"
-	parts := strings.SplitN(id, ":", 4)
-	if len(parts) < 3 {
-		writeError(w, http.StatusBadRequest, "invalid artifact ID format, expected ecosystem:name:version[:filename]")
+	// Validate the ID shape; ecosystem/name/version come from the artifact row
+	// below, not from splitting the ID: a Maven name is "group:artifact" and a
+	// per-file ID carries a filename after the version (#411).
+	if strings.Count(id, ":") < 2 {
+		writeError(w, http.StatusBadRequest, "invalid artifact ID format, expected ecosystem:name:version[:...]")
 		return
 	}
 
@@ -345,8 +348,10 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	}
 	body.Scope = "version" // default
 	body.Reason = "false positive"
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	// Decode whenever there is a body (a chunked request has ContentLength
+	// -1); an empty body is io.EOF and keeps the defaults.
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
@@ -359,21 +364,23 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 		body.Scope = "version"
 	}
 
-	// Check artifact exists
-	var count int
-	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM artifacts WHERE id = ?`, id).Scan(&count); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to check artifact")
+	// Check artifact exists and read the coordinates the override applies to.
+	var artEco, artName, artVersion string
+	err := s.db.QueryRowContext(r.Context(), `SELECT ecosystem, name, version FROM artifacts WHERE id = ?`, id).
+		Scan(&artEco, &artName, &artVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
-	if count == 0 {
-		writeError(w, http.StatusNotFound, "artifact not found")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check artifact")
 		return
 	}
 	if !s.requireProject(w, r, body.ProjectID) {
 		return
 	}
 
-	version := parts[2]
+	version := artVersion
 	if body.Scope == "package" {
 		version = ""
 	}
@@ -389,7 +396,7 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	defer tx.Rollback() //nolint:errcheck
 
 	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
-		ProjectID: body.ProjectID, Ecosystem: parts[0], Name: parts[1], Version: version,
+		ProjectID: body.ProjectID, Ecosystem: artEco, Name: artName, Version: version,
 		Scope: body.Scope, Kind: "allow", Reason: body.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
 	if err != nil {

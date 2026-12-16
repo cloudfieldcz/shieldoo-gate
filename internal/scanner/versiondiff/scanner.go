@@ -153,6 +153,93 @@ func (s *VersionDiffScanner) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
+// mavenPreviousCandidates bounds how many earlier rows of a Maven package
+// lookupPrevious inspects for files of the same kind.
+const mavenPreviousCandidates = 50
+
+// previousCandidate is an earlier artifact of the same package that can serve
+// as the diff baseline.
+type previousCandidate struct {
+	id, sha, version string
+}
+
+// lookupPrevious returns the earlier CLEAN/SUSPICIOUS artifacts of the same
+// package to diff against, newest first, or sql.ErrNoRows when there is none.
+// It reads only the database: the baseline blob is fetched later, on the real
+// diff path (after the idempotency cache, the size guard), so an object-store
+// download is not paid for a scan that never diffs.
+//
+// A Maven package has several files per version (main jar, -sources.jar,
+// -javadoc.jar, natives), each with its own artifact ID (#411). Diffing a
+// -sources.jar against the main jar is meaningless and invites false
+// positives, so for Maven only earlier files of the same kind (classifier +
+// extension, model.MavenID.FileKind) qualify, up to mavenPreviousCandidates of
+// them; the diff path uses the newest one whose blob is still cached. Legacy
+// GAV IDs without a filename have no known kind and are never a baseline.
+// Other ecosystems get the single newest row.
+func (s *VersionDiffScanner) lookupPrevious(ctx context.Context, artifact scanner.Artifact) ([]previousCandidate, error) {
+	const q = `SELECT a.id, a.sha256, a.version FROM artifacts a
+		 JOIN artifact_status s ON a.id = s.artifact_id
+		 WHERE a.ecosystem = ? AND a.name = ? AND a.id != ?
+		   AND s.status IN ('CLEAN', 'SUSPICIOUS')
+		 ORDER BY a.cached_at DESC`
+	eco := string(artifact.Ecosystem)
+	if !model.IsMavenEcosystem(eco) {
+		var c previousCandidate
+		if err := s.db.QueryRowContext(ctx, q+` LIMIT 1`, eco, artifact.Name, artifact.ID).Scan(&c.id, &c.sha, &c.version); err != nil {
+			return nil, err
+		}
+		return []previousCandidate{c}, nil
+	}
+
+	self, ok := model.ParseMavenArtifactID(artifact.ID)
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	rows, err := s.db.QueryContext(ctx, q+fmt.Sprintf(` LIMIT %d`, mavenPreviousCandidates), eco, artifact.Name, artifact.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cands []previousCandidate
+	for rows.Next() {
+		var c previousCandidate
+		if err := rows.Scan(&c.id, &c.sha, &c.version); err != nil {
+			return nil, err
+		}
+		if m, ok := model.ParseMavenArtifactID(c.id); ok && m.FileKind() == self.FileKind() {
+			cands = append(cands, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(cands) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return cands, nil
+}
+
+// fetchBaseline returns the cached blob of the newest candidate that has one.
+// A candidate whose blob is not cached (evicted, or copied by migration 047
+// without one) is skipped; any other cache error stops the search. ok=false
+// means no candidate blob could be read, err says why. The path is the
+// backend's: the local cache file itself, or an object-store temp file the
+// backend removes after a few minutes, so the caller must not delete it.
+func (s *VersionDiffScanner) fetchBaseline(ctx context.Context, cands []previousCandidate) (c previousCandidate, path string, ok bool, err error) {
+	for _, c := range cands {
+		p, gerr := s.cache.Get(ctx, c.id)
+		if gerr == nil {
+			return c, p, true, nil
+		}
+		if !errors.Is(gerr, cache.ErrNotFound) {
+			return c, "", false, fmt.Errorf("cache get previous %s: %w", c.id, gerr)
+		}
+		err = fmt.Errorf("cache get previous %s: %w", c.id, gerr)
+	}
+	return previousCandidate{}, "", false, err
+}
+
 // Scan implements the full AI-driven version-diff flow described in the package doc.
 func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact) (scanner.ScanResult, error) {
 	start := time.Now()
@@ -173,15 +260,7 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 	defer cancel()
 
 	// 3. DB query: previous CLEAN/SUSPICIOUS version
-	var prevID, prevSHA256, prevVersion string
-	err := s.db.QueryRowContext(scanCtx,
-		`SELECT a.id, a.sha256, a.version FROM artifacts a
-		 JOIN artifact_status s ON a.id = s.artifact_id
-		 WHERE a.ecosystem = ? AND a.name = ? AND a.id != ?
-		   AND s.status IN ('CLEAN', 'SUSPICIOUS')
-		 ORDER BY a.cached_at DESC LIMIT 1`,
-		string(artifact.Ecosystem), artifact.Name, artifact.ID,
-	).Scan(&prevID, &prevSHA256, &prevVersion)
+	cands, err := s.lookupPrevious(scanCtx, artifact)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No previous version — genuinely nothing to diff. Do not insert a row.
 		return s.cleanResult(start, nil), nil
@@ -197,6 +276,8 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 			Msg("version-diff: previous-version lookup failed, returning retryable error")
 		return s.scanErrorResult(start, scanner.ErrKindRetryable, fmt.Sprintf("previous-version lookup failed: %v", err))
 	}
+
+	prevID := cands[0].id
 
 	// 4. DB idempotency cache lookup. Use the model name we expect plus an
 	//    "any prompt version" wildcard match — we want to hit cache for any
@@ -224,11 +305,22 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 		return s.scanErrorResult(start, scanner.ErrKindTerminal, "artifact exceeds max size")
 	}
 
-	// 6. cache.Get(prevID) + SHA256 verify
-	prevPath, err := s.cache.Get(scanCtx, prevID)
-	if err != nil {
-		return s.cleanResult(start, fmt.Errorf("cache get previous %s: %w", prevID, err)), nil
+	// 6. Fetch the baseline blob (only now, on the real diff path) + SHA256
+	// verify. For Maven a newer candidate without a cached blob is skipped in
+	// favour of an older cached one; if that one has its own idempotency row,
+	// it answers without a bridge call.
+	base, prevPath, ok, ferr := s.fetchBaseline(scanCtx, cands)
+	if !ok {
+		return s.cleanResult(start, ferr), nil
 	}
+	if base.id != prevID {
+		if cached, hit := s.lookupCache(scanCtx, artifact.ID, base.id); hit {
+			log.Debug().Str("artifact", artifact.ID).Str("prev", base.id).
+				Str("cached_verdict", cached.Verdict).Msg("version-diff: cache hit")
+			return s.toResult(start, cached, true), nil
+		}
+	}
+	prevID, prevSHA256, prevVersion := base.id, base.sha, base.version
 	if err := verifySHA256(prevPath, prevSHA256); err != nil {
 		return s.cleanResult(start, fmt.Errorf("sha256 mismatch for %s: %w", prevID, err)), nil
 	}
