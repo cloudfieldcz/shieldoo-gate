@@ -6,12 +6,15 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestIsHardQuarantine_KnownPrefixes_ReturnsTrue(t *testing.T) {
+func TestIsHardQuarantine_UnmarkedReasons_ReturnsTrue(t *testing.T) {
 	for _, r := range []string{
 		"INTEGRITY VIOLATION: cached file SHA256 mismatch",
 		"tag mutability detected: upstream digest changed",
 		"sandbox behavioral analysis: wrote to ~/.ssh",
 		"manual quarantine via API",
+		"threat feed: verdict MALICIOUS meets block threshold",
+		"verdict MALICIOUS meets block threshold",
+		"license policy: GPL-3.0 is blocked",
 		"",
 		"   ",
 	} {
@@ -19,13 +22,25 @@ func TestIsHardQuarantine_KnownPrefixes_ReturnsTrue(t *testing.T) {
 	}
 }
 
-func TestIsHardQuarantine_PolicyVerdict_ReturnsFalse(t *testing.T) {
+func TestIsHardQuarantine_SoftMarker_ReturnsFalse(t *testing.T) {
 	for _, r := range []string{
-		"verdict MALICIOUS meets block threshold",
-		"strict mode: verdict SUSPICIOUS (effective severity HIGH)",
-		"required scanner unavailable",
-		"license: GPL-3.0 is blocked",
+		SoftReason("verdict MALICIOUS meets block threshold"),
+		SoftReason("typosquat: similar to requests"),
+		SoftLicenseReason("GPL-3.0 is blocked"),
 	} {
 		assert.False(t, IsHardQuarantine(r), r)
 	}
+}
+
+func TestIsLicenseQuarantine_OnlyLicenseMarker_ReturnsTrue(t *testing.T) {
+	assert.True(t, IsLicenseQuarantine(SoftLicenseReason("GPL-3.0 is blocked")))
+	assert.False(t, IsLicenseQuarantine(SoftReason("verdict MALICIOUS")))
+	assert.False(t, IsLicenseQuarantine("license policy: GPL"))
+}
+
+func TestSoftReason_AlreadyMarked_IsIdempotent(t *testing.T) {
+	r := SoftReason("x")
+	assert.Equal(t, r, SoftReason(r))
+	l := SoftLicenseReason("y")
+	assert.Equal(t, l, SoftLicenseReason(l))
 }

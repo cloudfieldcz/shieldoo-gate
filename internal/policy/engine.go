@@ -12,6 +12,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/license"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/sbom"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
@@ -364,19 +365,20 @@ func (e *Engine) Evaluate(ctx context.Context, artifact scanner.Artifact, scanRe
 // EvaluateReport applies the policy to a full ScanReport. DB overrides are
 // checked first, then static allowlist, then license policy, then required
 // scanner availability (per on_scan_error), then verdict rules.
+//
+// Action and Reason answer the current request (project overrides and the
+// project's license policy included). BaseAction and BaseReason hold the
+// shared verdict: no override, no project, global license policy only, with
+// the reason marked soft or hard (ADR-023). Adapters persist the shared
+// artifact_status from the base verdict.
 func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, report scanner.ScanReport) PolicyResult {
-	// DB override check: deny and allow both intentionally bypass scanner
-	// availability. The base verdict is still computed, because adapters
-	// persist the shared artifact_status from it (ADR-023).
+	st := &evalState{artifact: artifact, report: report}
+	shared := e.sharedVerdict(ctx, st)
+
+	var result PolicyResult
 	if id, kind, ok := e.lookupOverride(ctx, artifact.Ecosystem, artifact.Name, artifact.Version); ok {
-		base := e.evaluateBase(ctx, artifact, report)
-		result := PolicyResult{
-			OverrideID:      id,
-			OverrideKind:    kind,
-			BaseAction:      base.Action,
-			BaseReason:      base.Reason,
-			ScanUnavailable: base.ScanUnavailable,
-		}
+		// DB override: deny and allow both intentionally bypass scanner availability.
+		result = PolicyResult{OverrideID: id, OverrideKind: kind, ScanUnavailable: shared.ScanUnavailable}
 		if kind == OverrideKindDeny {
 			result.Action = ActionBlock
 			result.Reason = fmt.Sprintf("project policy override (deny): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id)
@@ -384,42 +386,115 @@ func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, 
 			result.Action = ActionAllow
 			result.Reason = fmt.Sprintf("project policy override (allow): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id)
 		}
-		return result
+	} else {
+		result = e.evaluateBase(ctx, st)
 	}
-	return e.evaluateBase(ctx, artifact, report)
+	result.BaseAction = shared.Action
+	result.BaseReason = shared.Reason
+	return result
 }
 
-// evaluateBase applies every policy step except DB overrides.
-func (e *Engine) evaluateBase(ctx context.Context, artifact scanner.Artifact, report scanner.ScanReport) PolicyResult {
-	// Static allowlist check.
-	if isAllowlisted(artifact, e.allowlist) {
+// evalState memoizes the project-independent scan step, so one request
+// evaluates scanner verdicts (and AI triage) only once.
+type evalState struct {
+	artifact    scanner.Artifact
+	report      scanner.ScanReport
+	scanDone    bool
+	scan        PolicyResult
+	scanHard    bool
+	unavailable []ScanUnavailable
+}
+
+// scanStep returns the verdict of the scanner-availability and verdict rules,
+// without license warnings.
+func (e *Engine) scanStep(ctx context.Context, st *evalState) PolicyResult {
+	if st.scanDone {
+		return st.scan
+	}
+	st.scanDone = true
+	st.unavailable = e.requiredScannerUnavailable(st.report)
+	st.scan, st.scanHard = e.evaluateScan(ctx, st.artifact, st.report, st.unavailable)
+	return st.scan
+}
+
+// withWarnings returns a copy of r with warnings put in front of its own.
+func withWarnings(r PolicyResult, warnings []string) PolicyResult {
+	if len(warnings) > 0 {
+		r.Warnings = append(append([]string{}, warnings...), r.Warnings...)
+	}
+	return r
+}
+
+// sharedVerdict returns the project-free verdict with a classified reason.
+// A scanner block wins over a license block, so a license reason never hides
+// a scanner verdict from the serve gate.
+func (e *Engine) sharedVerdict(ctx context.Context, st *evalState) PolicyResult {
+	if isAllowlisted(st.artifact, e.allowlist) {
 		return PolicyResult{Action: ActionAllow, Reason: "artifact is in allowlist"}
 	}
+	scan := e.scanStep(ctx, st)
+	// A retryable outage is not a quarantine: the row waits for a rescan. A
+	// terminal error never clears, so it stays a soft quarantine; a rescan
+	// loop would re-scan the artifact forever.
+	if scan.Reason == scanUnavailableReason && !hasTerminalError(scan.ScanUnavailable) {
+		return PolicyResult{Action: ActionRetryLater, Reason: model.ScanUnavailableReason, ScanUnavailable: scan.ScanUnavailable}
+	}
+	switch scan.Action {
+	case ActionBlock, ActionQuarantine, ActionRetryLater:
+		if st.scanHard {
+			scan.Reason = model.HardQuarantinePrefixThreatFeed + " " + scan.Reason
+		} else {
+			scan.Reason = model.SoftReason(scan.Reason)
+		}
+		return scan
+	}
+	lic, handled := e.evaluateLicenses(project.WithoutProject(ctx), st.artifact, st.report.Results)
+	if handled {
+		lic.Reason = model.SoftLicenseReason(lic.Reason)
+		lic.ScanUnavailable = scan.ScanUnavailable
+		return lic
+	}
+	return withWarnings(scan, lic.Warnings)
+}
 
-	unavailable := e.requiredScannerUnavailable(report)
+// evaluateBase applies every policy step except DB overrides, with the
+// license policy of the project on ctx.
+func (e *Engine) evaluateBase(ctx context.Context, st *evalState) PolicyResult {
+	// Static allowlist check.
+	if isAllowlisted(st.artifact, e.allowlist) {
+		return PolicyResult{Action: ActionAllow, Reason: "artifact is in allowlist"}
+	}
+	scan := e.scanStep(ctx, st)
 
 	// License policy check (between allowlist and verdict aggregation). License
 	// violations are authoritative — they short-circuit the rest of the policy
 	// evaluation. A scanner outage is still recorded on the result so it is
 	// audited even when license policy blocks first.
-	licResult, licHandled := e.evaluateLicenses(ctx, artifact, report.Results)
+	licResult, licHandled := e.evaluateLicenses(ctx, st.artifact, st.report.Results)
 	if licHandled {
-		if len(unavailable) > 0 {
-			licResult.ScanUnavailable = unavailable
+		if len(st.unavailable) > 0 {
+			licResult.ScanUnavailable = st.unavailable
 		}
 		return licResult
 	}
-	licWarnings := licResult.Warnings
+	return withWarnings(scan, licResult.Warnings)
+}
 
+// scanUnavailableReason is the policy reason for a missing required verdict.
+const scanUnavailableReason = "required scanner unavailable"
+
+// evaluateScan applies required-scanner availability and the verdict rules.
+// hard is true when an integrity scanner (threat feed, hash verifier) found
+// the artifact malicious.
+func (e *Engine) evaluateScan(ctx context.Context, artifact scanner.Artifact, report scanner.ScanReport, unavailable []ScanUnavailable) (PolicyResult, bool) {
 	if len(unavailable) > 0 {
 		switch e.cfg.OnScanError {
 		case ScanErrorModeBlock:
 			return PolicyResult{
 				Action:          ActionBlock,
-				Reason:          "required scanner unavailable",
-				Warnings:        licWarnings,
+				Reason:          scanUnavailableReason,
 				ScanUnavailable: unavailable,
-			}
+			}, false
 		case ScanErrorModeFailOpen:
 			log.Warn().
 				Str("artifact", artifact.ID).
@@ -438,17 +513,15 @@ func (e *Engine) evaluateBase(ctx context.Context, artifact scanner.Artifact, re
 			if hasTerminalError(unavailable) {
 				return PolicyResult{
 					Action:          ActionBlock,
-					Reason:          "required scanner unavailable",
-					Warnings:        licWarnings,
+					Reason:          scanUnavailableReason,
 					ScanUnavailable: unavailable,
-				}
+				}, false
 			}
 			return PolicyResult{
 				Action:          ActionRetryLater,
-				Reason:          "required scanner unavailable",
-				Warnings:        licWarnings,
+				Reason:          scanUnavailableReason,
 				ScanUnavailable: unavailable,
-			}
+			}, false
 		}
 	}
 
@@ -459,21 +532,31 @@ func (e *Engine) evaluateBase(ctx context.Context, artifact scanner.Artifact, re
 	agg := Aggregate(report.Results, aggCfg)
 
 	var result PolicyResult
+	hard := false
 	switch {
 	case agg.Verdict == scanner.VerdictMalicious:
 		result = PolicyResult{Action: ActionBlock, Reason: fmt.Sprintf("verdict %s meets block threshold", agg.Verdict)}
+		hard = integrityMalicious(report.Results)
 	case agg.Verdict == scanner.VerdictSuspicious:
 		result = e.evaluateSuspicious(ctx, artifact, &agg)
 	default:
 		result = PolicyResult{Action: ActionAllow, Reason: fmt.Sprintf("verdict %s is below action thresholds", agg.Verdict)}
 	}
-	if len(licWarnings) > 0 {
-		result.Warnings = append(licWarnings, result.Warnings...)
-	}
 	if len(unavailable) > 0 {
 		result.ScanUnavailable = unavailable
 	}
-	return result
+	return result, hard
+}
+
+// integrityMalicious reports whether an integrity-category scanner (threat
+// feed, hash verifier) returned MALICIOUS. Such a block is a hard quarantine.
+func integrityMalicious(results []scanner.ScanResult) bool {
+	for _, r := range results {
+		if r.Verdict == scanner.VerdictMalicious && ScannerCategoryFor(r.ScannerID) == CategoryIntegrity {
+			return true
+		}
+	}
+	return false
 }
 
 // requiredScannerUnavailable returns the required scanners that errored in the
