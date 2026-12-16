@@ -251,6 +251,14 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 	}
 	_ = s.store.SetLastScanID(ctx, run.ComponentID, run.ID)
 
+	// Refresh the package inventory from the SHA-verified body so the artifact
+	// list never reads SBOM blobs. Informational only: failures are non-fatal.
+	if pkgs, invErr := PackageRefsFromSBOM(body); invErr != nil {
+		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory parse")
+	} else if invErr := s.store.ReplaceComponentPackages(ctx, run.ComponentID, pkgs); invErr != nil {
+		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory write")
+	}
+
 	// Emit alerts out-of-band.
 	if s.audit != nil {
 		for _, a := range alerts {
