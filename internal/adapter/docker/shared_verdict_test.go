@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter/docker"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache/local"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
@@ -45,6 +46,7 @@ const gpl = "GPL-3.0-only"
 // license policy with that block list.
 func setupLicenseDocker(t *testing.T, globalBlocked []string, aBlocked, bBlocked *string) *licenseDocker {
 	t.Helper()
+	adapter.ResetLicenseBlockedDebounce()
 	reg := httptest.NewServer(registry.New())
 	t.Cleanup(reg.Close)
 	host := strings.TrimPrefix(reg.URL, "http://")
@@ -148,7 +150,7 @@ func TestDockerAdapter_StrictProjectLicense_HeadOnCacheHit_Returns403(t *testing
 	require.NoError(t, f.db.QueryRow(
 		`SELECT COUNT(*) FROM audit_log WHERE artifact_id = ? AND event_type = ? AND project_id = ?`,
 		f.artifact, string(model.EventLicenseBlocked), f.projB.ID).Scan(&n))
-	assert.GreaterOrEqual(t, n, 2, "GET and HEAD both write a LICENSE_BLOCKED row for B")
+	assert.Equal(t, 1, n, "a refused HEAD + GET pull writes one LICENSE_BLOCKED row for B")
 }
 
 // TestDockerAdapter_GlobalLicenseQuarantine_PermissiveProjectServed pins that

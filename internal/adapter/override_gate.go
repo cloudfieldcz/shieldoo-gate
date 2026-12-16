@@ -62,7 +62,7 @@ func QuarantineBlocks(ctx context.Context, db *config.GateDB, eng *policy.Engine
 	}
 	// Debounced: at most one row per (artifact, project, override) and
 	// ServedUnderOverrideAuditInterval, since cache hits are hot.
-	key := servedOverrideKey{artifactID: artifactID, overrideID: hit.ID}
+	key := auditKey{artifactID: artifactID, overrideID: hit.ID}
 	if p := project.FromContext(ctx); p != nil {
 		key.projectID = p.ID
 	}
