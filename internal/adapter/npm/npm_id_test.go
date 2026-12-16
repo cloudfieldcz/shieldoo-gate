@@ -3,6 +3,8 @@ package npm_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -117,4 +119,28 @@ func TestNPMAdapter_UnscopedNameInScopedNamespace_Returns400(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, w.Code, path)
 	}
 	assert.Equal(t, 0, *hits, "upstream must not be contacted")
+}
+
+// An orphan cache blob (no artifacts row) — e.g. the scoped package's bytes
+// left under the legacy ID npm:foo_bar:<v> after migration 048 — must not be
+// served nor turn into an integrity 403 for the unscoped foo_bar: it is a miss.
+func TestNPMAdapter_CacheHitWithoutArtifactRow_TreatedAsMiss(t *testing.T) {
+	a, db, cacheStore, hits := setupNPMTwin(t)
+	orphan := filepath.Join(t.TempDir(), "foo_bar-1.0.0.tgz")
+	require.NoError(t, os.WriteFile(orphan, []byte("scoped-foo-bar-tarball"), 0o600))
+	require.NoError(t, cacheStore.Put(t.Context(), scanner.Artifact{
+		ID: "npm:foo_bar:1.0.0", Ecosystem: scanner.EcosystemNPM, Name: "foo_bar", Version: "1.0.0",
+	}, orphan))
+
+	w := getTarball(t, a, "/foo_bar/-/foo_bar-1.0.0.tgz")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, "unscoped-foo_bar-tarball", w.Body.String())
+	assert.Equal(t, 1, *hits, "the orphan is a miss: upstream fetched once")
+
+	var status string
+	require.NoError(t, db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = ?`, "npm:foo_bar:1.0.0").Scan(&status))
+	assert.Equal(t, "CLEAN", status)
+	// Next request is a regular cache hit on the fresh blob.
+	assert.Equal(t, "unscoped-foo_bar-tarball", getTarball(t, a, "/foo_bar/-/foo_bar-1.0.0.tgz").Body.String())
+	assert.Equal(t, 1, *hits)
 }
