@@ -240,6 +240,27 @@ var knownEventTypes = map[string]bool{
 	// Per-project vulnerability notifications.
 	"vuln_notification_sent":          true,
 	"notification_recipients_changed": true,
+	// Remaining model.EventType constants (guarded by TestKnownEventTypes_CoverEveryModelEventType).
+	"INTEGRITY_VIOLATION":        true,
+	"ARTIFACT_DELETED":           true,
+	"SCANNER_VERDICT_DOWNGRADED": true,
+	"sbom_uploaded":              true,
+	"scan_run_failed":            true,
+	"rescan_triggered":           true,
+	"ignore_created":             true,
+	"ignore_revoked":             true,
+	"ignore_expired":             true,
+	"ai_draft_called":            true,
+	"ai_draft_accepted":          true,
+	"anomaly_acknowledged":       true,
+	"super_token_used":           true,
+	"repo_url_changed":           true,
+	"sbom_integrity_violation":   true,
+	"scan_run_reaped":            true,
+	"scan.new_critical":          true,
+	"scan.new_high":              true,
+	"scan.anomaly_detected":      true,
+	"ignore.expired":             true,
 }
 
 type ServerConfig struct {

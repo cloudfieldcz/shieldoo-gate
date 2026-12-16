@@ -346,7 +346,7 @@ alerts:
     secret_env: "ALERT_WEBHOOK_SECRET"           # Env var for HMAC-SHA256 signing key
     allow_insecure: false                        # Set true to allow plain HTTP (dev only)
     on: []                                       # Event filter; empty = ALL events
-    # Valid event types: every model.EventType constant (internal/model/audit.go), e.g.
+    # Valid event types: every model.EventType constant (internal/model/audit.go; unknown values warn at startup), e.g.
     #   SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED,
     #   OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION,
     #   ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
