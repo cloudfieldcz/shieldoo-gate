@@ -32,9 +32,9 @@ type SessionStore struct {
 	db          *config.GateDB
 	ttl         time.Duration
 	maxLifetime time.Duration
-	now      func() time.Time // injectable clock for tests
-	stop     chan struct{}
-	stopOnce sync.Once
+	now         func() time.Time // injectable clock for tests
+	stop        chan struct{}
+	stopOnce    sync.Once
 }
 
 // NewSessionStore constructs a store with the given idle TTL and absolute max lifetime
