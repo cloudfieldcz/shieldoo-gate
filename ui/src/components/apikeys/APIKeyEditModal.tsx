@@ -8,7 +8,7 @@ import ScopeCheckboxes from './ScopeCheckboxes'
 import { parseScopes } from './scopes'
 
 type Props = {
-  apiKey: APIKey
+  initialKey: APIKey
   onClose: () => void
   onSaved: () => void
   /** The server refused the edit because the key changed; the list needs a refresh. */
@@ -22,11 +22,13 @@ type Props = {
  * Scopes the UI cannot grant (keys:manage) are shown read-only and stay in the
  * `scopes` state untouched, so saving another scope never strips them.
  *
- * `apiKey` is the baseline of the edit: pass a snapshot that was just fetched and do not
- * replace it while the dialog is open. After a 409 that baseline is known to be outdated,
- * so saving stays blocked until the dialog is reopened.
+ * `initialKey` should be a snapshot that was just fetched. It is the baseline of the edit
+ * and is fixed at mount together with the form state, so a later prop change can never pair
+ * the form with another baseline. After a 409 that baseline is known to be outdated, so
+ * saving stays blocked until the dialog is reopened.
  */
-export default function APIKeyEditModal({ apiKey, onClose, onSaved, onConflict }: Props) {
+export default function APIKeyEditModal({ initialKey, onClose, onSaved, onConflict }: Props) {
+  const [apiKey] = useState(initialKey)
   const originalScopes = parseScopes(apiKey.scopes)
   const [name, setName] = useState(apiKey.name)
   const [scopes, setScopes] = useState<string[]>(originalScopes)
@@ -131,7 +133,7 @@ export default function APIKeyEditModal({ apiKey, onClose, onSaved, onConflict }
           {mut.isError && (
             <Notice tone="error">
               {extractError(mut.error)}
-              {conflict && <span className="block mt-1">Nothing was saved. Close this dialog to see the current state of the key.</span>}
+              {conflict && <span className="block mt-1">Nothing was saved. Closing this dialog is enough to reload the key.</span>}
             </Notice>
           )}
         </div>

@@ -287,11 +287,17 @@ function KeysTable({
     },
     onMutate: () => setEditError(''),
     onSuccess: (fresh, key) => {
-      if (fresh?.enabled) setEditing(fresh)
+      if (fresh?.enabled) setEditing((current) => current ?? fresh)
       else setEditError(fresh ? `"${fresh.name}" has been revoked and can no longer be edited.` : `"${key.name}" no longer exists.`)
     },
     onError: (_, key) => setEditError(`Could not load the current state of "${key.name}". Please try again.`),
   })
+
+  // The page behind an open dialog stays reachable by keyboard, so block its row actions.
+  const rowActionsDisabled = openEditor.isPending || editing !== null || confirmRevoke !== null
+  const handleEdit = (key: APIKey) => {
+    if (!rowActionsDisabled) openEditor.mutate(key)
+  }
 
   const revokeMutation = useMutation({
     mutationFn: (id: number) => apiKeysApi.revoke(id),
@@ -347,8 +353,8 @@ function KeysTable({
                   {key.enabled && (
                     <>
                       <button
-                        onClick={() => openEditor.mutate(key)}
-                        disabled={openEditor.isPending}
+                        onClick={() => handleEdit(key)}
+                        disabled={rowActionsDisabled}
                         className="text-gray-500 hover:text-blue-600 p-1 disabled:opacity-50"
                         title="Edit key"
                       >
@@ -356,7 +362,7 @@ function KeysTable({
                       </button>
                       <button
                         onClick={() => setConfirmRevoke(key)}
-                        disabled={openEditor.isPending}
+                        disabled={rowActionsDisabled}
                         className="text-red-500 hover:text-red-700 p-1 disabled:opacity-50"
                         title="Revoke key"
                       >
@@ -374,7 +380,7 @@ function KeysTable({
 
       {editing && (
         <APIKeyEditModal
-          apiKey={editing}
+          initialKey={editing}
           onClose={() => setEditing(null)}
           onSaved={() => {
             // A slow save may finish after this dialog was closed and another one opened.

@@ -191,6 +191,65 @@ test('a 409 refreshes the list and blocks saving on the stale baseline', async (
   await expect(save).toBeEnabled()
 })
 
+/** Walks the focus back out of the dialog and presses Enter on the row's pencil if it gets there. */
+async function pressBackgroundEdit(page: Page, name: string) {
+  const pencil = keyRow(page, name).getByTitle('Edit key')
+  await editDialog(page).getByLabel('Key name').focus()
+  for (let i = 0; i < 12; i++) {
+    await page.keyboard.press('Shift+Tab')
+    if (await pencil.evaluate((el) => el === document.activeElement)) {
+      await page.keyboard.press('Enter')
+      // Reached only when the page is broken: give the refetch time to swap the baseline.
+      await page.waitForTimeout(500)
+      return
+    }
+  }
+}
+
+test('the keyboard cannot swap the baseline of an open dialog for a fresher one', async ({ page }) => {
+  const server = await mockAPIKeys(page)
+  changeKeyElsewhere(server, 'deploy', { scopes: 'proxy:fetch,admin:write' })
+  const dialog = await openEditor(page, 'deploy')
+
+  changeKeyElsewhere(server, 'deploy', { scopes: 'proxy:fetch' })
+  await pressBackgroundEdit(page, 'deploy')
+  await dialog.getByRole('checkbox', { name: /scan:upload/ }).check()
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+
+  // The outdated expectation is what lets the server refuse to restore admin:write.
+  await expect(dialog).toBeHidden()
+  expect(server.patches.map((p) => p.body)).toEqual([
+    { scopes: ['proxy:fetch', 'admin:write', 'scan:upload'], expected_scopes: ['proxy:fetch', 'admin:write'] },
+  ])
+})
+
+test('the keyboard cannot point an open dialog at another key', async ({ page }) => {
+  const server = await mockAPIKeys(page)
+  const dialog = await openEditor(page, 'ci')
+
+  await pressBackgroundEdit(page, 'deploy')
+  await dialog.getByLabel('Key name').fill('ci-main')
+  await dialog.getByRole('button', { name: 'Save changes' }).click()
+
+  await expect(dialog).toBeHidden()
+  expect(server.patches).toEqual([{ path: '/api/v1/api-keys/3', body: { name: 'ci-main' } }])
+})
+
+test('row actions are disabled while a dialog is open', async ({ page }) => {
+  await mockAPIKeys(page)
+  const dialog = await openEditor(page, 'ci')
+  const actions = keyRow(page, 'deploy').getByRole('button')
+
+  await expect(actions).toHaveCount(2)
+  for (const action of await actions.all()) await expect(action).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  for (const action of await actions.all()) await expect(action).toBeEnabled()
+
+  await keyRow(page, 'ci').getByRole('button', { name: 'Revoke key' }).click()
+  for (const action of await actions.all()) await expect(action).toBeDisabled()
+})
+
 test('Enter saves, and changing a field clears an ordinary error', async ({ page }) => {
   const server = await mockAPIKeys(page)
   const dialog = await openEditor(page, 'deploy')
