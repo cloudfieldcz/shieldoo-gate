@@ -52,6 +52,8 @@ type Server struct {
 	scanSched        *scanScheduler
 	trustedProxies   []string
 	csrfOrigins      []string
+	// notificationsEnabled mirrors vuln_scan.notifications.enabled for the recipients API.
+	notificationsEnabled bool
 }
 
 // SetTrustedProxies configures the CIDRs whose X-Forwarded-For / X-Real-IP headers
@@ -307,6 +309,8 @@ func (s *Server) Routes() chi.Router {
 				r.Get("/projects/{id}/overrides", s.handleListProjectOverrides)
 				r.Post("/projects/{id}/overrides", s.handleCreateProjectOverride)
 				r.Post("/projects/{id}/overrides/{overrideId}/revoke", s.handleRevokeProjectOverride)
+				r.Get("/projects/{id}/notification-recipients", s.handleGetNotificationRecipients)
+				r.Put("/projects/{id}/notification-recipients", s.handlePutNotificationRecipients)
 			}
 
 			// Global license policy (runtime-mutable; overrides YAML).
