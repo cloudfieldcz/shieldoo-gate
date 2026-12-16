@@ -61,3 +61,9 @@ func TestIsMavenEcosystem_DefaultAndNamespaced(t *testing.T) {
 	assert.False(t, IsMavenEcosystem("mavenx"))
 	assert.False(t, IsMavenEcosystem("npm"))
 }
+
+func TestMavenID_GAVID_DropsFilename(t *testing.T) {
+	m, ok := ParseMavenArtifactID("maven__corp:com.x:lib:1.0:lib-1.0-sources.jar")
+	require.True(t, ok)
+	assert.Equal(t, "maven__corp:com.x:lib:1.0", m.GAVID())
+}

@@ -631,7 +631,14 @@ One ID names **one repository file**. `{filename}` is the requested file name,
 so it carries the classifier and extension: the main jar, `-sources.jar`,
 `-javadoc.jar` and natives jars of one version each get their own artifact row,
 `artifact_status`, scan verdict and cache slot. A quarantine, release or cache
-hit of one file never applies to another (#411). Format and parse go through
+hit of one file never applies to another (#411). A manual quarantine
+(`POST /api/v1/artifacts/{id}/quarantine`, the **Quarantine** button) therefore
+blocks only that file. To block **every file of a version**, quarantine with
+`{"scope": "version"}` (UI: **Quarantine all files of version**): the hard
+manual quarantine goes on the version row `{eco}:{groupId}:{artifactId}:{version}`
+(created when missing), which the proxy checks before the per-file row on every
+request, cache hit or miss. Like any hard quarantine it cannot be released;
+delete the version row to lift it. Format and parse go through
 `model.MavenArtifactID` / `model.ParseMavenArtifactID`.
 
 The artifact row's `name` stays `{groupId}:{artifactId}` and its `version` the

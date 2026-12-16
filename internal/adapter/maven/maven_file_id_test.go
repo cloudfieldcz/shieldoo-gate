@@ -145,3 +145,28 @@ func TestMavenAdapter_LegacyGAVSoftQuarantine_DoesNotBlockFiles(t *testing.T) {
 	assert.Equal(t, http.StatusOK, fetch(t, a, gavDir+jarFile).Code)
 	assert.Equal(t, http.StatusOK, fetch(t, a, gavDir+sourcesJar).Code)
 }
+
+// A version-scoped manual quarantine (POST /artifacts/{id}/quarantine with
+// scope=version) writes a hard quarantine on a synthetic GAV row; it blocks
+// files that are already cached, on GET and HEAD (#411).
+func TestMavenAdapter_VersionScopedQuarantine_BlocksCachedFiles(t *testing.T) {
+	up, _ := gavUpstream(t)
+	a := newMultiIndexMaven(t, up.URL, nil)
+	require.Equal(t, http.StatusOK, fetch(t, a, gavDir+jarFile).Code)
+	require.Equal(t, http.StatusOK, fetch(t, a, gavDir+sourcesJar).Code)
+
+	now := time.Now().UTC()
+	_, err := a.DB().Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES ('maven:org.example:lib:1.0.0', 'maven', 'org.example:lib', '1.0.0', '', '', 0, ?, ?, '')`, now, now)
+	require.NoError(t, err)
+	_, err = a.DB().Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at) VALUES ('maven:org.example:lib:1.0.0', 'QUARANTINED', ?, ?)`,
+		model.HardQuarantinePrefixManual+" via API (all files of the version)", now)
+	require.NoError(t, err)
+
+	for _, f := range []string{jarFile, sourcesJar} {
+		assert.Equal(t, http.StatusForbidden, fetch(t, a, gavDir+f).Code, f)
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, gavDir+f, nil))
+		assert.NotEqual(t, http.StatusOK, rec.Code, "HEAD %s must not succeed", f)
+	}
+}

@@ -270,7 +270,7 @@ Where it applies:
 | hard | cache or upstream SHA-256 mismatch | `INTEGRITY VIOLATION: ...` |
 | hard | upstream content changed under a cached tag | `tag mutability detected: ...` |
 | hard | async sandbox found malicious behaviour | `sandbox behavioral analysis: ...` |
-| hard | admin `POST /api/v1/artifacts/{id}/quarantine` | `manual quarantine via API` |
+| hard | admin `POST /api/v1/artifacts/{id}/quarantine` (a Maven artifact is one file; `{"scope":"version"}` quarantines the version row, which blocks every file of the version, see [Maven artifact ID](adapters.md#artifact-id-format)) | `manual quarantine via API` (`… (all files of the version)` for scope `version`) |
 | hard | anything else, empty, rows written before ADR-023 | unchanged |
 
 A hard quarantine cannot be released (`release` → 409), cannot be rescanned (`rescan` → 409; `admin/rescan-quarantined` skips it) and is never overwritten by a later scan. To lift it, delete the artifact; the next request fetches and scans it again.

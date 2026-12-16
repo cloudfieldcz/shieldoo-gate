@@ -64,6 +64,13 @@ func (m MavenID) String() string {
 	return MavenArtifactID(m.Ecosystem, m.GroupID, m.ArtifactID, m.Version, m.Filename)
 }
 
+// GAVID is the version-level ID <eco>:<groupId>:<artifactId>:<version>: the
+// legacy (pre-#411) ID shape, and the row a version-scoped manual quarantine
+// is written to. A hard quarantine on it blocks every file of the version.
+func (m MavenID) GAVID() string {
+	return strings.Join([]string{m.Ecosystem, m.GroupID, m.ArtifactID, m.Version}, ":")
+}
+
 // Name is the artifact row's name, "<groupId>:<artifactId>".
 func (m MavenID) Name() string {
 	return m.GroupID + ":" + m.ArtifactID

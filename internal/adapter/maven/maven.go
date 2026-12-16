@@ -563,13 +563,14 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	// A hard quarantine on a legacy GAV row (<eco>:<group>:<artifact>:<version>,
-	// written before per-file IDs, #411) blocks every file of that GAV, on a
-	// cache hit and a miss: the legacy row cannot say which file it meant, so
-	// the gate fails closed. Data migration 047 also copied it to the file
+	// A hard quarantine on the GAV row (<eco>:<group>:<artifact>:<version>)
+	// blocks every file of that GAV, on a cache hit and a miss. The row is a
+	// legacy one written before per-file IDs (#411; it cannot say which file
+	// it meant, so the gate fails closed) or a version-scoped manual
+	// quarantine (POST /artifacts/{id}/quarantine with scope=version). Data migration 047 also copied it to the file
 	// named in the row's upstream URL. Soft legacy verdicts are ignored; each
 	// file has its own verdict now.
-	legacyGAV := strings.Join([]string{eco, parsed.groupID, parsed.artifactID, parsed.version}, ":")
+	legacyGAV := model.MavenID{Ecosystem: eco, GroupID: parsed.groupID, ArtifactID: parsed.artifactID, Version: parsed.version}.GAVID()
 	if adapter.RefuseHardQuarantine(w, a.db, legacyGAV) {
 		return
 	}
