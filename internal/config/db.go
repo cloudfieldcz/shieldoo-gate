@@ -301,16 +301,51 @@ func initPostgres(cfg PostgresConfig) (*GateDB, error) {
 	}
 	log.Info().Int("max_open_conns", maxOpen).Int("max_idle_conns", maxIdle).Dur("conn_max_lifetime", connMaxLifetime).Msg("postgres connection pool configured")
 
-	if err := runMigrations(db, postgresMigrationFS, "migrations/postgres"); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err := runDataMigrations(db); err != nil {
+	err = withPostgresMigrationLock(cfg.DSN, func() error {
+		if err := runMigrations(db, postgresMigrationFS, "migrations/postgres"); err != nil {
+			return err
+		}
+		return runDataMigrations(db)
+	})
+	if err != nil {
 		db.Close()
 		return nil, err
 	}
 
 	return &GateDB{db}, nil
+}
+
+// postgresMigrationLockKey is the pg_advisory_lock key that serialises schema
+// and data migrations across replicas (ASCII "sgw-mig").
+const postgresMigrationLockKey int64 = 0x7367772d6d6967
+
+// withPostgresMigrationLock runs fn while holding a session-level PostgreSQL
+// advisory lock, so replicas starting together apply migrations one after
+// another: the first applies them, the others wait and then find them all
+// recorded. Without it the second replica fails on the schema_migrations /
+// data_migrations primary key or on a half-applied migration and needs a
+// restart. The lock is taken on a dedicated connection (not one from the
+// application pool, which may be sized 1) and released when fn returns or
+// the connection closes. SQLite is single-node and needs no lock.
+func withPostgresMigrationLock(dsn string, fn func() error) error {
+	lockDB, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return fmt.Errorf("config: opening migration lock connection: %w", err)
+	}
+	defer lockDB.Close()
+	lockDB.SetMaxOpenConns(1)
+
+	ctx := context.Background()
+	conn, err := lockDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("config: migration lock connection: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, postgresMigrationLockKey); err != nil {
+		return fmt.Errorf("config: acquiring migration lock: %w", err)
+	}
+	defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, postgresMigrationLockKey) //nolint:errcheck
+	return fn()
 }
 
 // SQLiteMemoryConfig returns a DatabaseConfig for an in-memory SQLite database.

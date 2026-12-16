@@ -616,6 +616,8 @@ curl http://localhost:8080/api/v1/health
 
 For production with multiple replicas, you must use PostgreSQL and a shared cache backend (S3, Azure Blob, or GCS). SQLite and local cache do not support multi-replica deployments -- the chart will fail validation if you try.
 
+Replicas may start (or roll) at the same time: on PostgreSQL the schema and data migrations run under a session advisory lock (`pg_advisory_lock`, held on a dedicated connection), so one replica applies pending migrations while the others wait and then start against the migrated schema. See [Data Model → Migrations](data-model.md#data_migrations).
+
 ```bash
 # Create a secret with credentials
 kubectl create secret generic shieldoo-secrets \

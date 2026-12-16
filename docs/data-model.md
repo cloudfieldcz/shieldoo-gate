@@ -942,6 +942,10 @@ Tracks which SQL migrations have been applied. Prevents re-running migrations.
 
 Tracks Go-level data backfills run after SQL migrations (see `internal/config/data_migrations.go`). Used when the rewrite logic is more natural in Go than in cross-dialect SQL — for example reusing existing canonicalization helpers. Numbering is independent of `schema_migrations`.
 
+**Concurrent replicas.** On PostgreSQL, `initPostgres` wraps both `runMigrations` and `runDataMigrations` in `withPostgresMigrationLock`: a session advisory lock (`pg_advisory_lock`, key `0x7367772d6d6967`, ASCII "sgw-mig") taken on a dedicated connection outside the application pool. Replicas that start together therefore migrate one after another instead of racing on the `schema_migrations` / `data_migrations` primary keys. SQLite is single-node and takes no lock.
+
+**Audit.** A data migration that revokes an override (`025_override_canonical_names`, `045_override_unique_index_canonical_name`) writes one `OVERRIDE_REVOKED` audit row per revoked override in the same transaction (`user_email = migration:<n>`, `project_id` of the override, `metadata_json = {"override_id", "kept_override_id", "migration"}`); `audit_log` stays INSERT-only. The ids of renamed and revoked rows are also logged.
+
 | Column | Type | Description |
 |---|---|---|
 | `name` | TEXT PK | Migration name (e.g. `024_pypi_canonical_names`) |

@@ -375,8 +375,12 @@ func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration strin
 	revokeSQL := tx.Rebind(`UPDATE policy_overrides
 		SET revoked = TRUE, revoked_at = ?, reason = reason || ?
 		WHERE id = ? AND revoked = FALSE`)
+	// One OVERRIDE_REVOKED audit row per revoked override, in the same
+	// transaction (audit_log is append-only: INSERT only, security invariant 5).
+	auditSQL := tx.Rebind(`INSERT INTO audit_log (ts, event_type, artifact_id, reason, metadata_json, user_email, project_id)
+		VALUES (?, 'OVERRIDE_REVOKED', '', ?, ?, ?, ?)`)
 	now := time.Now().UTC()
-	revoked := 0
+	var revokedIDs []int64
 	for k, rows := range groups {
 		if len(rows) < 2 {
 			continue
@@ -392,10 +396,21 @@ func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration strin
 				continue
 			}
 			suffix := fmt.Sprintf(" (revoked by migration %s: duplicate of override #%d after package-name normalisation)", migration, keep.ID)
-			if _, err := tx.ExecContext(ctx, revokeSQL, now, suffix, r.ID); err != nil {
+			res, err := tx.ExecContext(ctx, revokeSQL, now, suffix, r.ID)
+			if err != nil {
 				return fmt.Errorf("revoking duplicate override %d: %w", r.ID, err)
 			}
-			revoked++
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, auditSQL, now,
+				fmt.Sprintf("override #%d revoked by migration %s: duplicate of override #%d after package-name normalisation", r.ID, migration, keep.ID),
+				fmt.Sprintf(`{"override_id":%d,"kept_override_id":%d,"migration":%q}`, r.ID, keep.ID, migration),
+				"migration:"+migration, r.ProjectID,
+			); err != nil {
+				return fmt.Errorf("auditing revoked override %d: %w", r.ID, err)
+			}
+			revokedIDs = append(revokedIDs, r.ID)
 		}
 	}
 
@@ -408,7 +423,13 @@ func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration strin
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit: %w", err)
 	}
-	log.Info().Int("renamed", len(renames)).Int("revoked_duplicates", revoked).
+	renamedIDs := make([]int64, len(renames))
+	for i, r := range renames {
+		renamedIDs[i] = r.ID
+	}
+	log.Info().Str("migration", migration).
+		Int("renamed", len(renames)).Ints64("renamed_ids", renamedIDs).
+		Int("revoked_duplicates", len(revokedIDs)).Ints64("revoked_ids", revokedIDs).
 		Msg("policy override canonical-name migration done")
 	return nil
 }
