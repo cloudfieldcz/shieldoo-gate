@@ -697,7 +697,17 @@ split on `:`), the same way reads, deletes and listing parse it. A Maven ID
 `maven:group:artifact:version` therefore lands at
 `maven/{group}/{artifact}/{version}/{sha256}` (for example
 `maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses
-`maven__{index}/…`. The Azure Blob, GCS and local backends use the same layout.
+`maven__{index}/…`. The Azure Blob, GCS and local backends derive keys from the
+ID the same way (the local backend uses its own directory layout, see [Local Cache Storage Layout](#local-cache-storage-layout)).
+
+Because the key comes from the ID and not from the package name, a few
+ecosystems whose name differs from the ID's name segment also changed key when
+this was introduced (#402) and now hit the cache, where before every request
+re-downloaded and re-scanned: npm scoped packages (`npm/@scope/pkg/…` became
+`npm/scope_pkg/…`, the ID's sanitised name) and Docker digest references
+(`docker/{name}/sha256:{digest}/{digest}/…` became `docker/{name}/sha256/{digest}/…`). Objects written under the old keys are
+never read again; see the upgrade notes in [deployment.md](deployment.md) for
+the optional cleanup.
 
 ### Authentication
 

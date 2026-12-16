@@ -253,6 +253,21 @@ DELETE FROM scan_findings WHERE scan_run_id NOT IN (SELECT id FROM scan_runs);
 
 Re-run `PRAGMA foreign_key_check;` to confirm it returns nothing. Any other table it lists needs the same `DELETE ... WHERE <fk_column> NOT IN (SELECT id FROM <parent>)`. PostgreSQL deployments are not affected.
 
+### Object-store cache: orphaned keys after the key-derivation fix
+
+Cache keys in the S3, Azure Blob and GCS backends are now derived from the
+artifact ID alone (see [Object Key Layout](configuration.md#object-key-layout)).
+Objects written by older releases under keys that the new derivation never
+produces are no longer read. They are harmless, cost only storage, and the next
+request for the artifact re-downloads, re-scans and stores it under the new key.
+Cleanup is optional; with the gate stopped or idle, delete objects whose key
+(after the configured `prefix`) matches:
+
+- `maven*/…` with a `:` anywhere in the key (old `maven/group:artifact/…` layout),
+- `npm*/@*/…` (old scoped-package layout, the ID uses `scope_pkg`),
+- `docker/{name}/sha256:{digest}/…` (old digest-reference layout; the new key
+  is `docker/{name}/sha256/{digest}/…`).
+
 ## Local Development (without Docker)
 
 ### Prerequisites

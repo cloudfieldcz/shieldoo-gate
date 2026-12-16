@@ -40,6 +40,16 @@ func TestArtifactObjectKey_UnderGetPrefix_MatchesForEveryIDShape(t *testing.T) {
 			artifact: scanner.Artifact{ID: "pypi:cffi:2.0.0:cffi-2.0.0-cp312-manylinux.whl", Ecosystem: scanner.EcosystemPyPI, Name: "cffi", Version: "2.0.0"},
 			wantKey:  "cache/pypi/cffi/2.0.0/cffi-2.0.0-cp312-manylinux.whl/sha",
 		},
+		{
+			label:    "npm scoped",
+			artifact: scanner.Artifact{ID: "npm:babel_core:7.24.0", Ecosystem: scanner.EcosystemNPM, Name: "@babel/core", Version: "7.24.0"},
+			wantKey:  "cache/npm/babel_core/7.24.0/sha",
+		},
+		{
+			label:    "docker digest ref",
+			artifact: scanner.Artifact{ID: "docker:docker_io_library_nginx:sha256:abc123", Ecosystem: scanner.EcosystemDocker, Name: "docker.io/library/nginx", Version: "sha256:abc123"},
+			wantKey:  "cache/docker/docker_io_library_nginx/sha256/abc123/sha",
+		},
 	}
 	store := &GCSCacheStore{prefix: "cache"}
 	for _, tc := range cases {
