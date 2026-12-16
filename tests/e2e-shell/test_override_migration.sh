@@ -25,7 +25,7 @@ _mig_run_file() {
 # _mig_seed_override project_id_or_NULL name kind expires_sql revoked reason → id
 _mig_seed_override() {
     db_exec "INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, expires_at, revoked)
-             VALUES ('npm', '$2', '', 'package', $1, '$3', '$6', 'e2e-seed', NOW() - INTERVAL '1 day', $4, $5) RETURNING id" | head -n1
+             VALUES ('npm', '$2', '', 'package', $1, '$3', '$6', 'e2e-seed', NOW() - INTERVAL '1 day', $4, $5) RETURNING id" | sed -n 1p
 }
 
 # _mig_rows project_id name → "kind|revoked|reason|expires_set" lines for that project
