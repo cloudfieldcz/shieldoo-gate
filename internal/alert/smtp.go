@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/smtp"
 	"strings"
@@ -123,7 +124,8 @@ func buildMIME(from string, to []string, subject, body string) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", headerSafe(from))
 	fmt.Fprintf(&b, "To: %s\r\n", headerSafe(strings.Join(to, ", ")))
-	fmt.Fprintf(&b, "Subject: %s\r\n", headerSafe(subject))
+	// Q-encoding (RFC 2047) leaves pure ASCII untouched.
+	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", headerSafe(subject)))
 	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")

@@ -82,19 +82,9 @@ type pendingRun struct {
 // call never mails it again; a failed send releases the claim for the next cycle.
 // Returns the joined per-project errors.
 func (n *CriticalNotifier) RunCycle(ctx context.Context) error {
-	var runs []pendingRun
-	if err := n.db.SelectContext(ctx, &runs,
-		`SELECT sr.id AS run_id, c.id AS component_id, c.name AS component_name,
-		        p.id AS project_id, p.label AS project_label
-		   FROM scan_runs sr
-		   JOIN components c ON c.id = sr.component_id
-		   JOIN projects p ON p.id = c.project_id
-		  WHERE sr.trigger = 'rescan' AND sr.status = 'done' AND sr.new_critical_count > 0
-		    AND sr.started_at > ?
-		    AND NOT EXISTS (SELECT 1 FROM scan_run_notifications n WHERE n.scan_run_id = sr.id)
-		  ORDER BY p.id, sr.id`,
-		time.Now().UTC().Add(-n.cfg.Lookback)); err != nil {
-		return fmt.Errorf("notification: selecting pending runs: %w", err)
+	runs, err := n.pendingRuns(ctx)
+	if err != nil {
+		return err
 	}
 
 	byProject := map[int64][]pendingRun{}
@@ -114,6 +104,45 @@ func (n *CriticalNotifier) RunCycle(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// MarkPendingHandled claims every pending run without sending anything. It runs after
+// each rescan sweep while delivery is disabled, so turning delivery on later does not
+// mail findings from the time it was off. Returns the number of runs marked.
+func (n *CriticalNotifier) MarkPendingHandled(ctx context.Context) (int, error) {
+	runs, err := n.pendingRuns(ctx)
+	if err != nil {
+		return 0, err
+	}
+	marked := 0
+	for _, r := range runs {
+		ok, err := n.claim(ctx, r.RunID)
+		if err != nil {
+			return marked, err
+		}
+		if ok {
+			marked++
+		}
+	}
+	return marked, nil
+}
+
+func (n *CriticalNotifier) pendingRuns(ctx context.Context) ([]pendingRun, error) {
+	var runs []pendingRun
+	if err := n.db.SelectContext(ctx, &runs,
+		`SELECT sr.id AS run_id, c.id AS component_id, c.name AS component_name,
+		        p.id AS project_id, p.label AS project_label
+		   FROM scan_runs sr
+		   JOIN components c ON c.id = sr.component_id
+		   JOIN projects p ON p.id = c.project_id
+		  WHERE sr.trigger = 'rescan' AND sr.status = 'done' AND sr.new_critical_count > 0
+		    AND sr.started_at > ?
+		    AND NOT EXISTS (SELECT 1 FROM scan_run_notifications n WHERE n.scan_run_id = sr.id)
+		  ORDER BY p.id, sr.id`,
+		time.Now().UTC().Add(-n.cfg.Lookback)); err != nil {
+		return nil, fmt.Errorf("notification: selecting pending runs: %w", err)
+	}
+	return runs, nil
 }
 
 func (n *CriticalNotifier) notifyProject(ctx context.Context, runs []pendingRun) error {
@@ -190,12 +219,14 @@ func (n *CriticalNotifier) notifyProject(ctx context.Context, runs []pendingRun)
 	return nil
 }
 
-// claim marks a run handled. False means someone else already did.
+// claim marks a run handled. False means someone else already did; a concurrent claim
+// from another replica hits the conflict clause, not an error. ON CONFLICT DO NOTHING
+// works on SQLite and PostgreSQL alike (same pattern as migrations 018 and 042).
 func (n *CriticalNotifier) claim(ctx context.Context, runID int64) (bool, error) {
 	res, err := n.db.ExecContext(ctx,
-		`INSERT INTO scan_run_notifications (scan_run_id, handled_at)
-		 SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM scan_run_notifications WHERE scan_run_id = ?)`,
-		runID, time.Now().UTC(), runID)
+		`INSERT INTO scan_run_notifications (scan_run_id, handled_at) VALUES (?, ?)
+		 ON CONFLICT (scan_run_id) DO NOTHING`,
+		runID, time.Now().UTC())
 	if err != nil {
 		return false, fmt.Errorf("notification: claiming run %d: %w", runID, err)
 	}

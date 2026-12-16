@@ -323,3 +323,62 @@ func TestFormatCriticalMessage_SingleFinding_SingularSubject(t *testing.T) {
 	assert.Contains(t, body, "https://gate.example.com/projects/7")
 	assert.NotContains(t, body, "fixed in", "no fixed version, no hint")
 }
+
+func TestCriticalNotifier_MarkPendingHandled_ThenEnable_DoesNotReplay(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	p := seedProject(t, h.db, "shop")
+	h.setRecipients(t, p, "ops@example.com")
+	c := seedComponent(t, h.db, p, "api")
+	seedRun(t, h.db, c, "upload", 0)
+	seedRun(t, h.db, c, "rescan", 1, finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"})
+
+	// Delivery disabled: the cycle only marks runs handled.
+	n, err := h.n.MarkPendingHandled(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Empty(t, h.mailer.sent)
+
+	// Operator enables delivery later: old runs are not mailed.
+	require.NoError(t, h.n.RunCycle(ctx))
+	assert.Empty(t, h.mailer.sent)
+
+	// A run from after the switch is mailed.
+	seedRun(t, h.db, c, "rescan", 1,
+		finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"},
+		finding{"CVE-2026-2222", "jinja2", "3.0.0", "CRITICAL"})
+	require.NoError(t, h.n.RunCycle(ctx))
+	require.Len(t, h.mailer.sent, 1)
+	assert.Contains(t, h.mailer.sent[0].Body, "CVE-2026-2222")
+	assert.NotContains(t, h.mailer.sent[0].Body, "CVE-2026-1111")
+}
+
+func TestCriticalNotifier_RestartWithDeliveryEnabled_StillMailsUnsentRuns(t *testing.T) {
+	h := newHarness(t)
+	p := seedProject(t, h.db, "shop")
+	h.setRecipients(t, p, "ops@example.com")
+	c := seedComponent(t, h.db, p, "api")
+	seedRun(t, h.db, c, "upload", 0)
+	seedRun(t, h.db, c, "rescan", 1, finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"})
+
+	// Process restarted before the cycle ran: a fresh notifier must still send.
+	fresh := NewCriticalNotifier(CriticalNotifierConfig{UIBaseURL: "https://gate.example.com"},
+		h.db, component.NewStore(h.db), h.rcpt, h.mailer, h.audit)
+	require.NoError(t, fresh.RunCycle(context.Background()))
+	assert.Len(t, h.mailer.sent, 1)
+}
+
+func TestCriticalNotifier_Claim_AlreadyClaimed_ReturnsFalseNoError(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	p := seedProject(t, h.db, "shop")
+	c := seedComponent(t, h.db, p, "api")
+	run := seedRun(t, h.db, c, "rescan", 1)
+
+	ok, err := h.n.claim(ctx, run)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = h.n.claim(ctx, run)
+	require.NoError(t, err, "a concurrent claim is not an error")
+	assert.False(t, ok)
+}

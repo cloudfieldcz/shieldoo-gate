@@ -75,6 +75,16 @@ is what makes the notifier idempotent:
   not replay old findings.
 - Migration 042 marks every run that existed before the upgrade as handled, so the first
   cycle after an upgrade does not mail history.
+- While `vuln_scan.notifications.enabled` is `false`, the same hook still runs after each
+  rescan sweep and only marks the sweep's runs handled (nothing is sent). Turning delivery
+  on later therefore mails only runs from sweeps after the switch, never findings from the
+  time it was off (some of which a later run may already have resolved). A restart with
+  delivery on does not mark anything: runs that were never mailed are still sent.
+- Runs are claimed with `INSERT ... ON CONFLICT (scan_run_id) DO NOTHING`, so a claim
+  that loses a race to another replica is a normal "already handled", not an error.
+- With several replicas sweeping at the same time, the claims for one project's runs can
+  be split between them, so that project can get **two messages in one cycle**, each
+  listing part of the findings. No finding is ever mailed twice.
 
 ## Audit
 

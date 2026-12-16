@@ -123,3 +123,14 @@ func TestBuildMIME_HeaderInjection_StripsLineBreaks(t *testing.T) {
 	assert.NotContains(t, msg, "\r\nBcc:")
 	assert.Contains(t, msg, "Subject: evil  Bcc: x@evil.test\r\n")
 }
+
+func TestBuildMIME_NonASCIISubject_RFC2047Encoded(t *testing.T) {
+	msg := string(buildMIME("from@example.com", []string{"to@example.com"}, "Zranitelnost v projektu žluťoučký", "body"))
+	assert.Contains(t, msg, "Subject: =?utf-8?q?")
+	assert.NotContains(t, msg, "žluťoučký")
+}
+
+func TestBuildMIME_ASCIISubject_Unchanged(t *testing.T) {
+	msg := string(buildMIME("from@example.com", []string{"to@example.com"}, "plain subject", "body"))
+	assert.Contains(t, msg, "Subject: plain subject\r\n")
+}

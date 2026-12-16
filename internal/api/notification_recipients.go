@@ -107,13 +107,16 @@ func (s *Server) handlePutNotificationRecipients(w http.ResponseWriter, r *http.
 	}
 	if added+removed > 0 {
 		// Counts only: the addresses are personal data and the list itself is readable via GET.
-		_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
+		if err := adapter.WriteAuditLog(s.db, model.AuditEntry{
 			EventType:    model.EventNotificationRecipientsChanged,
 			ProjectID:    &id,
 			UserEmail:    actor,
 			Reason:       fmt.Sprintf("notification recipients changed: +%d -%d, %d total", added, removed, len(emails)),
 			MetadataJSON: fmt.Sprintf(`{"added":%d,"removed":%d,"total":%d}`, added, removed, len(emails)),
-		})
+		}); err != nil {
+			log.Error().Err(err).Int64("project_id", id).Int("added", added).Int("removed", removed).
+				Msg("api: audit write for notification recipients change failed")
+		}
 	}
 	s.writeRecipientsView(w, r, id)
 }

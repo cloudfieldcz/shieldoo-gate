@@ -155,14 +155,22 @@ func setupVulnScan(ctx context.Context, cfg *config.Config, db *config.GateDB, b
 		Timeout:       parseDurationOr(cfg.VulnScan.Rescan.Timeout, 5*time.Minute),
 	}
 	rescanScheduler := scheduler.NewManifestRescanScheduler(rescanCfg, db, store, scanSvc)
+	notifier := newCriticalNotifier(cfg, db, store, auditWriter)
 	if cfg.VulnScan.Notifications.Enabled {
-		notifier := newCriticalNotifier(cfg, db, store, auditWriter)
 		rescanScheduler.WithAfterCycle(func(ctx context.Context) {
 			// RunCycle logs per-project failures itself and retries them next cycle.
 			_ = notifier.RunCycle(ctx)
 		})
 		apiServer.SetNotificationsEnabled(true)
 		log.Info().Msg("vuln scan: per-project new-critical e-mail notifications enabled")
+	} else {
+		// Delivery off: still mark each cycle's runs handled, so enabling delivery
+		// later does not mail findings from the time it was off.
+		rescanScheduler.WithAfterCycle(func(ctx context.Context) {
+			if _, err := notifier.MarkPendingHandled(ctx); err != nil {
+				log.Warn().Err(err).Msg("notification: marking runs handled while delivery is disabled")
+			}
+		})
 	}
 	rescanScheduler.Start(ctx)
 
