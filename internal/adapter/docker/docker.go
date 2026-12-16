@@ -76,7 +76,7 @@ func NewDockerAdapter(
 	}
 	if cfg.Push.Enabled {
 		a.blobStore = NewBlobStore(blobBackend, "docker-push")
-		a.pushHandler = newPushHandler(a.blobStore)
+		a.pushHandler = newPushHandler(a.blobStore, db)
 	}
 	a.router = a.buildRouter()
 	return a
@@ -105,7 +105,7 @@ func NewDockerAdapterWithPush(
 		blobStore:  blobStore,
 	}
 	if cfg.Push.Enabled && blobStore != nil {
-		a.pushHandler = newPushHandler(blobStore)
+		a.pushHandler = newPushHandler(blobStore, db)
 	}
 	a.router = a.buildRouter()
 	return a
@@ -381,17 +381,6 @@ func (a *DockerAdapter) handleV2WildcardHead(w http.ResponseWriter, r *http.Requ
 	blobsIdx := strings.LastIndex(wildcardPath, "/blobs/")
 	if blobsIdx > 0 {
 		digest := wildcardPath[blobsIdx+len("/blobs/"):]
-
-		// Check if this is a push blob (internal namespace) with a push handler.
-		if a.pushHandler != nil && a.cfg.Push.Enabled {
-			name := wildcardPath[:blobsIdx]
-			if a.resolver.IsPushAllowed(name) {
-				a.pushHandler.handleBlobHead(w, r, digest)
-				return
-			}
-		}
-
-		// Fall through to upstream proxy for pull-through HEAD.
 		name := wildcardPath[:blobsIdx]
 		if err := validateDockerName(name); err != nil {
 			adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{
@@ -400,6 +389,15 @@ func (a *DockerAdapter) handleV2WildcardHead(w http.ResponseWriter, r *http.Requ
 			})
 			return
 		}
+
+		// A push-allowed name answers from the internal store, scoped to the
+		// repository (handleBlobHead).
+		if a.pushHandler != nil && a.cfg.Push.Enabled && a.resolver.IsPushAllowed(name) {
+			a.pushHandler.handleBlobHead(w, r, name, digest)
+			return
+		}
+
+		// Fall through to upstream proxy for pull-through HEAD.
 		registry, imagePath, upstreamURL, err := a.resolver.Resolve(name)
 		if err != nil {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
@@ -439,6 +437,20 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Every referenced blob (config, layers, child manifests) must have been
+	// uploaded to this repository. The blob store is global, so without this a
+	// manifest could mount another repository's layer by digest (#414).
+	missing, err := MissingRepoBlobs(r.Context(), a.db, repo.ID, parseManifestBlobDigests(body))
+	if err != nil {
+		log.Error().Err(err).Str("name", name).Msg("docker push: failed to check referenced blobs")
+		http.Error(w, "internal error", http.StatusServiceUnavailable)
+		return
+	}
+	if len(missing) > 0 {
+		writeManifestBlobUnknown(w, missing[0])
+		return
+	}
+
 	// Store manifest as blob (detached context: manifest persistence must survive
 	// client disconnect, like the scan below).
 	mctx, mcancel := adapter.PipelineContextFrom(r.Context())
@@ -446,6 +458,12 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 	if err := a.pushHandler.blobStore.Put(mctx, manifestDigest, body); err != nil {
 		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker push: failed to store manifest blob")
 		http.Error(w, "failed to store manifest", http.StatusInternalServerError)
+		return
+	}
+	// A manifest list may reference this manifest as a child.
+	if err := RecordBlobUpload(mctx, a.db, repo.ID, manifestDigest); err != nil {
+		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker push: failed to record manifest upload")
+		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
@@ -563,6 +581,21 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Docker-Content-Digest", manifestDigest)
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/manifests/%s", name, ref))
 	w.WriteHeader(http.StatusCreated)
+}
+
+// writeManifestBlobUnknown answers a manifest PUT that references a blob not
+// uploaded to the repository: 400 with the distribution-spec error code
+// MANIFEST_BLOB_UNKNOWN and the digest as detail.
+func writeManifestBlobUnknown(w http.ResponseWriter, digest string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"errors": []map[string]string{{
+			"code":    "MANIFEST_BLOB_UNKNOWN",
+			"message": "blob unknown to registry",
+			"detail":  digest,
+		}},
+	})
 }
 
 // serveBackendTimeout bounds blobstore reads on the serve path so a slow or hung

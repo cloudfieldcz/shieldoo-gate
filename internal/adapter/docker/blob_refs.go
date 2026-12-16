@@ -3,6 +3,7 @@ package docker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -12,24 +13,75 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
 )
 
-// RecordBlobRefs records, idempotently, that manifestArtifactID references each of
-// the given blob digests in repo repoID. Called at manifest-allow time.
+// RecordBlobRefs sets the blob digests that manifestArtifactID references in
+// repo repoID, replacing any refs recorded for it before. Called at
+// manifest-allow time. Replacing matters when a tag moves to a new manifest:
+// the artifact id (docker:name:tag) keeps one status, so the previous
+// manifest's layers must stop being served through it (#414). Idempotent; runs
+// in one transaction so a concurrent layer GET never sees an empty set.
 func RecordBlobRefs(db *config.GateDB, repoID int64, manifestArtifactID string, digests []string) error {
+	tx, err := db.Beginx()
+	if err != nil {
+		return fmt.Errorf("docker blob refs: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(
+		tx.Rebind(`DELETE FROM docker_blob_refs WHERE repo_id = ? AND manifest_artifact_id = ?`),
+		repoID, manifestArtifactID,
+	); err != nil {
+		return fmt.Errorf("docker blob refs: clearing %s: %w", manifestArtifactID, err)
+	}
 	now := time.Now().UTC()
 	for _, d := range digests {
 		if d == "" {
 			continue
 		}
-		if _, err := db.Exec(
-			db.Rebind(`INSERT INTO docker_blob_refs (repo_id, blob_digest, manifest_artifact_id, created_at)
+		if _, err := tx.Exec(
+			tx.Rebind(`INSERT INTO docker_blob_refs (repo_id, blob_digest, manifest_artifact_id, created_at)
 			           VALUES (?, ?, ?, ?)
 			           ON CONFLICT (repo_id, blob_digest, manifest_artifact_id) DO NOTHING`),
 			repoID, d, manifestArtifactID, now,
 		); err != nil {
-			return err
+			return fmt.Errorf("docker blob refs: recording %s: %w", d, err)
 		}
 	}
+	return tx.Commit()
+}
+
+// RecordBlobUpload records, idempotently, that blobDigest (a layer, config or
+// manifest) was uploaded to repo repoID (#414).
+func RecordBlobUpload(ctx context.Context, db *config.GateDB, repoID int64, blobDigest string) error {
+	_, err := db.ExecContext(ctx,
+		db.Rebind(`INSERT INTO docker_blob_uploads (repo_id, blob_digest, created_at)
+		           VALUES (?, ?, ?)
+		           ON CONFLICT (repo_id, blob_digest) DO NOTHING`),
+		repoID, blobDigest, time.Now().UTC(),
+	)
+	if err != nil {
+		return fmt.Errorf("docker blob uploads: recording %s: %w", blobDigest, err)
+	}
 	return nil
+}
+
+// MissingRepoBlobs returns the digests that were not uploaded to repo repoID,
+// in input order. A manifest PUT that references any of them is rejected with
+// MANIFEST_BLOB_UNKNOWN, so a digest known from another repository cannot be
+// mounted by reference (#414).
+func MissingRepoBlobs(ctx context.Context, db *config.GateDB, repoID int64, digests []string) ([]string, error) {
+	var missing []string
+	for _, d := range digests {
+		var n int
+		if err := db.GetContext(ctx, &n,
+			db.Rebind(`SELECT COUNT(*) FROM docker_blob_uploads WHERE repo_id = ? AND blob_digest = ?`),
+			repoID, d,
+		); err != nil {
+			return nil, fmt.Errorf("docker blob uploads: checking %s: %w", d, err)
+		}
+		if n == 0 {
+			missing = append(missing, d)
+		}
+	}
+	return missing, nil
 }
 
 // recordManifestBlobRefs parses the manifest body for config/layer/sub-manifest

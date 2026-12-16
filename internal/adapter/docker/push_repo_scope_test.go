@@ -1,0 +1,114 @@
+package docker_test
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+)
+
+// uploadBlob pushes content as a blob to repo name and returns its digest.
+func (f *pushedImage) uploadBlob(t *testing.T, name string, content []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(content)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	w := f.serve(t, http.MethodPost, "/v2/"+name+"/blobs/uploads/", nil, nil)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	w = f.serve(t, http.MethodPut, w.Header().Get("Location")+"?digest="+digest, nil, content)
+	require.Equal(t, http.StatusCreated, w.Code)
+	return digest
+}
+
+func imageManifest(layers ...string) []byte {
+	body := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","layers":[`
+	for i, l := range layers {
+		if i > 0 {
+			body += ","
+		}
+		body += fmt.Sprintf(`{"digest":%q}`, l)
+	}
+	return []byte(body + "]}")
+}
+
+// HEAD right after an upload (the push client's post-commit stat) answers 200.
+func TestDockerPushBlobHead_AfterUploadSameRepo_Returns200(t *testing.T) {
+	f := setupPushedImage(t)
+	d := f.uploadBlob(t, "myteam/other", []byte("fresh layer"))
+	w := f.serve(t, http.MethodHead, "/v2/myteam/other/blobs/"+d, nil, nil)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, d, w.Header().Get("Docker-Content-Digest"))
+}
+
+// #414 PoC: a layer pushed to myteam/myapp is not visible from another repo,
+// and a manifest there cannot reference it without uploading it.
+func TestDockerPushCrossRepo_ForeignLayer_HeadNotFoundAndManifestRejected(t *testing.T) {
+	f := setupPushedImage(t)
+
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodHead, "/v2/evil/x/blobs/"+f.layer, nil, nil).Code, "blob HEAD is not a global oracle")
+
+	w := f.serve(t, http.MethodPut, "/v2/evil/x/manifests/1", nil, imageManifest(f.layer))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "MANIFEST_BLOB_UNKNOWN")
+	assert.Contains(t, w.Body.String(), f.layer)
+
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/evil/x/blobs/"+f.layer, nil, nil).Code)
+	var n int
+	require.NoError(t, f.db.QueryRow(`SELECT COUNT(*) FROM docker_tags WHERE tag = '1'`).Scan(&n))
+	assert.Zero(t, n, "rejected manifest must not create a tag")
+}
+
+// Uploading the same bytes to the second repo makes the layer usable there.
+func TestDockerPushCrossRepo_LayerUploadedToTarget_Accepted(t *testing.T) {
+	f := setupPushedImage(t)
+	d := f.uploadBlob(t, "evil/x", []byte("pushed layer bytes"))
+	require.Equal(t, f.layer, d)
+	assert.Equal(t, http.StatusOK, f.serve(t, http.MethodHead, "/v2/evil/x/blobs/"+d, nil, nil).Code)
+	assert.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/evil/x/manifests/1", nil, imageManifest(d)).Code)
+	assert.Equal(t, http.StatusOK, f.serve(t, http.MethodGet, "/v2/evil/x/blobs/"+d, nil, nil).Code)
+}
+
+// Re-pushing a fixed image that shares a base layer with a quarantined image
+// in the same repo: HEAD of the base layer answers 200 (client skips the
+// upload) and the manifest is accepted.
+func TestDockerPushSharedBaseLayer_QuarantinedSibling_RepushWorks(t *testing.T) {
+	f := setupPushedImage(t)
+	f.setStatus(t, model.StatusQuarantined, model.SoftReason("flagged"))
+
+	assert.Equal(t, http.StatusOK, f.serve(t, http.MethodHead, "/v2/myteam/myapp/blobs/"+f.layer, nil, nil).Code)
+	top := f.uploadBlob(t, "myteam/myapp", []byte("fixed top layer"))
+	assert.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/v2.0", nil, imageManifest(f.layer, top)).Code)
+	assert.Equal(t, http.StatusOK, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+f.layer, f.projectB, nil).Code, "base layer served through the clean v2.0")
+}
+
+// A manifest list may reference child manifests pushed by digest to the repo.
+func TestDockerPushManifestList_ChildPushedByDigest_Accepted(t *testing.T) {
+	f := setupPushedImage(t)
+	index := []byte(fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":%q}]}`, f.digest))
+	assert.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/multi", nil, index).Code)
+
+	w := f.serve(t, http.MethodPut, "/v2/evil/x/manifests/multi", nil, index)
+	assert.Equal(t, http.StatusBadRequest, w.Code, "child manifest of another repo")
+}
+
+// #414 part 2: moving a tag to a new manifest drops the old manifest's layer
+// refs, so the old layers are not served through the new tag's status.
+func TestDockerPushTagMove_OldLayersNotServable(t *testing.T) {
+	f := setupPushedImage(t)
+	newLayer := f.uploadBlob(t, "myteam/myapp", []byte("replacement layer"))
+	require.Equal(t, http.StatusCreated, f.serve(t, http.MethodPut, "/v2/myteam/myapp/manifests/v1.0", nil, imageManifest(newLayer)).Code)
+
+	assert.Equal(t, http.StatusNotFound, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+f.layer, f.projectB, nil).Code)
+	assert.Equal(t, http.StatusOK, f.serve(t, http.MethodGet, "/v2/myteam/myapp/blobs/"+newLayer, f.projectB, nil).Code)
+}
+
+func TestDockerPushBlobHead_InvalidName_Returns400(t *testing.T) {
+	f := setupPushedImage(t)
+	w := f.serve(t, http.MethodHead, "/v2/myteam/My..App/blobs/"+f.layer, nil, nil)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}

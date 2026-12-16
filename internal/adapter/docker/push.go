@@ -2,6 +2,8 @@ package docker
 
 import (
 	"crypto/sha256"
+	"database/sql"
+	"errors"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 )
 
 // uploadSession tracks an in-progress blob upload.
@@ -25,10 +28,11 @@ type uploadSession struct {
 type pushHandler struct {
 	sessions  sync.Map // uuid → *uploadSession
 	blobStore *BlobStore
+	db        *config.GateDB
 }
 
-func newPushHandler(blobStore *BlobStore) *pushHandler {
-	return &pushHandler{blobStore: blobStore}
+func newPushHandler(blobStore *BlobStore, db *config.GateDB) *pushHandler {
+	return &pushHandler{blobStore: blobStore, db: db}
 }
 
 // handleBlobUploadInit handles POST /v2/{name}/blobs/uploads/
@@ -124,20 +128,58 @@ func (ph *pushHandler) handleBlobUploadComplete(w http.ResponseWriter, r *http.R
 		http.Error(w, "failed to store blob", http.StatusInternalServerError)
 		return
 	}
+	// The blob store is global and content-addressed; record the repository the
+	// blob was uploaded to, which scopes blob HEAD and manifest references (#414).
+	repo, err := EnsureRepository(ph.db, "", name, true)
+	if err == nil {
+		err = RecordBlobUpload(putCtx, ph.db, repo.ID, digest)
+	}
+	if err != nil {
+		log.Error().Err(err).Str("digest", digest).Str("name", name).Msg("docker push: failed to record blob upload")
+		http.Error(w, "failed to record blob", http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Docker-Content-Digest", digest)
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/blobs/%s", name, digest))
 	w.WriteHeader(http.StatusCreated)
 }
 
-// handleBlobHead handles HEAD /v2/{name}/blobs/{digest}
-func (ph *pushHandler) handleBlobHead(w http.ResponseWriter, r *http.Request, digest string) {
-	size, err := ph.blobStore.Stat(r.Context(), digest)
-	if err == nil {
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
-		w.Header().Set("Docker-Content-Digest", digest)
-		w.WriteHeader(http.StatusOK)
+// handleBlobHead handles HEAD /v2/{name}/blobs/{digest} for a push-allowed
+// name. It answers 200 only for a blob uploaded to this repository (a layer,
+// config or manifest pushed here, see docker_blob_uploads): the push client
+// stats a blob right after uploading it and before deciding to skip an upload,
+// so this stays an existence probe within the repository. A digest that exists
+// only in another repository answers 404, so HEAD is not a global oracle for
+// cross-repository mounts (#414). No bytes are delivered; layer GET is gated by
+// serveInternalBlob.
+func (ph *pushHandler) handleBlobHead(w http.ResponseWriter, r *http.Request, name, digest string) {
+	repo, err := GetRepository(ph.db, "", name)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		log.Error().Err(err).Str("name", name).Msg("docker push: repo lookup failed, failing closed")
+		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
 		return
 	}
-	http.NotFound(w, r)
+	missing, err := MissingRepoBlobs(r.Context(), ph.db, repo.ID, []string{digest})
+	if err != nil {
+		log.Error().Err(err).Str("digest", digest).Msg("docker push: blob upload lookup failed, failing closed")
+		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
+		return
+	}
+	if len(missing) > 0 {
+		http.NotFound(w, r)
+		return
+	}
+	size, err := ph.blobStore.Stat(r.Context(), digest)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
+	w.Header().Set("Docker-Content-Digest", digest)
+	w.WriteHeader(http.StatusOK)
 }

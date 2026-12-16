@@ -53,6 +53,7 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 - `042_project_notification_recipients.sql` — Per-project e-mail recipients (`project_notification_recipients`) and the notifier's idempotency marker `scan_run_notifications`; backfills existing runs with new criticals as handled (see [New-CRITICAL notifications](vuln-notifications.md))
 - `043_component_packages.sql` — Vuln-scan `component_packages` inventory (packages of each component's latest SBOM) for the artifact list Components column/filter
 - `044_mark_soft_quarantines.sql` — Data-only: adds the `soft quarantine: ` marker to legacy `QUARANTINED` reasons from scanner verdicts, license policy (mapped to `soft quarantine: license policy:`), typosquat and scanner outages; leaves hard sources (integrity, tag mutability, sandbox, manual, empty/NULL reason, threat feed / hash verifier MALICIOUS, and any artifact whose latest `QUARANTINED` audit event is a manual quarantine, even with a stale scanner reason) unchanged; idempotent (ADR-023)
+- `045_docker_blob_uploads.sql` — `docker_blob_uploads`: which internal repository a pushed blob (layer, config, manifest) was uploaded to; scopes blob `HEAD` and manifest references to the repository (#414). Backfilled from `docker_blob_refs`; idempotent
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
 
@@ -727,7 +728,7 @@ Sidecar table that holds parsed Docker/OCI manifest metadata 1:1 with `artifacts
 
 ### `docker_blob_refs`
 
-Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
+Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time; a manifest artifact's refs are **replaced** (delete + insert in one transaction) each time it is recorded, so moving a tag to a new manifest drops the previous manifest's layers (#414). `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
 
 | Column | Type | Description |
 |---|---|---|
@@ -738,6 +739,19 @@ Maps a pushed blob digest to the manifest (artifact) that references it (migrati
 | `created_at` | DATETIME NOT NULL | When the reference was recorded |
 
 **Indexes:** `idx_docker_blob_refs_lookup ON (repo_id, blob_digest)`; UNIQUE `idx_docker_blob_refs_uniq ON (repo_id, blob_digest, manifest_artifact_id)`.
+
+### `docker_blob_uploads`
+
+Records which internal repository a pushed blob was uploaded to (migration 045, #414). Written on blob upload completion and when a manifest is stored. Blob `HEAD` answers `200` and a manifest PUT may reference a blob only when a row exists for `(repo_id, blob_digest)`; otherwise `404` / `MANIFEST_BLOB_UNKNOWN`. The migration backfills a row for every `(repo_id, blob_digest)` already in `docker_blob_refs`.
+
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK AUTOINCREMENT (SERIAL on PostgreSQL) | Row ID |
+| `repo_id` | INTEGER NOT NULL REFERENCES docker_repositories(id) | Repository the blob was uploaded to |
+| `blob_digest` | TEXT NOT NULL | The blob's `sha256:...` digest |
+| `created_at` | DATETIME NOT NULL | First upload time |
+
+**Indexes:** UNIQUE `idx_docker_blob_uploads_uniq ON (repo_id, blob_digest)`.
 
 ### `project_license_policy`
 
