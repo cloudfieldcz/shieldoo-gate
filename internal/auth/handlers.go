@@ -340,14 +340,15 @@ func writeLogoutOK(w http.ResponseWriter, logoutURL string) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// HandleRefresh slides the session expiry server-side and re-sets the cookie MaxAge.
+// HandleRefresh slides the session expiry server-side (capped at the absolute lifetime)
+// and re-sets the cookie MaxAge to match the new expiry.
 func (h *AuthHandlers) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
 		writeAuthError(w, http.StatusUnauthorized, "no session to refresh")
 		return
 	}
-	ok, err := h.store.Refresh(cookie.Value)
+	exp, ok, err := h.store.Refresh(cookie.Value)
 	if err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "failed to refresh session")
 		return
@@ -356,7 +357,11 @@ func (h *AuthHandlers) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusUnauthorized, "session expired or invalid")
 		return
 	}
-	http.SetCookie(w, h.authCookie(sessionCookieName, cookie.Value, "/", int(h.store.TTL()/time.Second)))
+	maxAge := int(time.Until(exp) / time.Second)
+	if maxAge < 1 {
+		maxAge = 1 // MaxAge 0 would make the cookie a browser-session cookie
+	}
+	http.SetCookie(w, h.authCookie(sessionCookieName, cookie.Value, "/", maxAge))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

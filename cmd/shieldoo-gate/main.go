@@ -566,7 +566,9 @@ func main() {
 		}
 		// Server-side session store: the cookie carries an opaque session ID, so
 		// logout/expiry are enforced server-side and a captured cookie can be revoked.
-		sessionStore = auth.NewSessionStore(db, parseDuration(cfg.Auth.SessionTTL, 15*time.Minute))
+		sessionStore = auth.NewSessionStore(db,
+			parseDuration(cfg.Auth.SessionTTL, 15*time.Minute),
+			parseDuration(cfg.Auth.SessionMaxLifetime, 12*time.Hour))
 		oidcMw = auth.NewOIDCMiddleware(sessionStore)
 		authHandlers, err := auth.NewAuthHandlers(authCfg, sessionStore)
 		if err != nil {

@@ -19,7 +19,7 @@ func newTestSessionStore(t *testing.T) *auth.SessionStore {
 	db, err := config.InitDB(config.SQLiteMemoryConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
-	s := auth.NewSessionStore(db, time.Hour)
+	s := auth.NewSessionStore(db, time.Hour, 12*time.Hour)
 	t.Cleanup(s.Stop)
 	return s
 }
