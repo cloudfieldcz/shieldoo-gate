@@ -415,7 +415,7 @@ func migrateOverrideCanonicalNames(ctx context.Context, db *sqlx.DB) error {
 // the representation changes. PostgreSQL stores TIMESTAMPTZ and compares
 // instants, so this is a no-op there. Idempotent.
 func migrateCVEIgnoreExpiryUTC(ctx context.Context, db *sqlx.DB) error {
-	if db.DriverName() != "sqlite3" {
+	if db.DriverName() == "postgres" {
 		return nil
 	}
 	type row struct {
