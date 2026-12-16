@@ -48,6 +48,7 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 - `037_docker_blob_refs.sql` — Maps a pushed blob digest → referencing manifest artifact so blob serving is gated against manifest quarantine status (not an enforced FK on `artifact_id`)
 - `038_sessions.sql` — Server-side admin UI `sessions` table (opaque session ID, not raw ID token; ADR-011)
 - `039_sessions_id_token.sql` — Adds `id_token` to `sessions` for RP-initiated logout `id_token_hint` (ADR-016); table-recreation pattern for idempotency
+- `043_component_packages.sql` — Vuln-scan `component_packages` inventory (packages of each component's latest SBOM) for the artifact list Components column/filter
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
 
@@ -782,6 +783,23 @@ in 100-row VALUES batches.
 | `suppressed_by` | INTEGER | `cve_ignores.id` when suppressed; **no FK** (forward reference avoidance — managed application-side by IgnoreService) |
 
 **Indexes:** `(scan_run_id)`, `(component_id, cve_id, package_name)`.
+
+### `component_packages` (vuln-scan)
+
+Package inventory of each component's latest successful SBOM scan. Fully
+replaced by `ScanService.Run` (after `last_scan_id` moves) from the already
+SHA-256-verified SBOM body, so readers never touch SBOM blobs. Informational
+only — see [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping).
+
+| Column | Type | Description |
+|---|---|---|
+| `component_id` | INTEGER NOT NULL REFERENCES components(id) ON DELETE CASCADE | Owning component |
+| `ecosystem` | TEXT NOT NULL | Gate ecosystem id (`pypi`, `npm`, `maven`, `nuget`, `rubygems`, `go`) |
+| `name` | TEXT NOT NULL | Lowercased match key in `artifacts.name` shape (PEP 503 for pypi, `group:artifact` for maven, `@scope/name` for npm) |
+| `version` | TEXT NOT NULL | Exact version from the purl |
+
+**Keys:** PK `(component_id, ecosystem, name, version)` (component filter probe);
+index `(name, ecosystem, version)` (page batch lookup).
 
 ### `cve_ignores` (vuln-scan)
 

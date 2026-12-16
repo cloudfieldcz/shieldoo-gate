@@ -233,6 +233,30 @@ paths:
       parameters:
         - $ref: "#/components/parameters/page"
         - $ref: "#/components/parameters/per_page"
+        - in: query
+          name: ecosystem
+          schema: { type: string }
+          description: Exact ecosystem match (pypi, npm, docker, ...).
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [CLEAN, SUSPICIOUS, QUARANTINED, PENDING_SCAN]
+        - in: query
+          name: name
+          schema: { type: string, maxLength: 256 }
+          description: Substring match on name or artifact id.
+        - in: query
+          name: version
+          schema: { type: string, maxLength: 256 }
+          description: Substring match on version.
+        - in: query
+          name: component_id
+          schema: { type: integer, format: int64, minimum: 1 }
+          description: |
+            Only artifacts whose exact (ecosystem, name, version) is listed in the
+            latest successful SBOM scan of this vulnerability-scan component
+            (`component_packages` inventory). See docs/features/artifact-components.md.
       responses:
         "200":
           description: Paginated list of artifacts
@@ -240,6 +264,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ArtifactPage"
+        "400":
+          description: Filter too long or invalid component_id
 
   /api/v1/artifacts/{id}:
     parameters:
@@ -2234,6 +2260,25 @@ components:
               example: "pypi:requests:2.31.0"
             status:
               $ref: "#/components/schemas/ArtifactStatusObject"
+            components:
+              type: array
+              description: |
+                List endpoint only. Enabled components whose latest successful SBOM
+                scan lists this exact package version, ordered by project label and
+                component name. Omitted when none (e.g. the project has no scans).
+                Informational only — never used for policy decisions.
+              items:
+                $ref: "#/components/schemas/ArtifactComponentRef"
+
+    ArtifactComponentRef:
+      type: object
+      required: [id, project_id, project_label, name]
+      properties:
+        id: { type: integer, format: int64, description: Component id }
+        project_id: { type: integer, format: int64 }
+        project_label: { type: string }
+        name: { type: string }
+        display_name: { type: string }
 
     ArtifactDetail:
       description: Artifact detail response (returned by GET /api/v1/artifacts/{id})
