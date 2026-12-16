@@ -75,6 +75,8 @@ policy:
 
 Parsed at engine initialization into `AllowlistEntry` structs. If the artifact matches an allowlist entry, it is **allowed** immediately. Note: the `==` prefix is optional — `"pypi:litellm:1.82.6"` works the same as `"pypi:litellm:==1.82.6"`.
 
+Names are matched in canonical form on both sides (`scanner.CanonicalPackageName`, keyed on the base ecosystem): NuGet ids match case-insensitively (also for a namespaced `nuget__<index>` ecosystem), PyPI names match in either PEP 503 / PEP 427 spelling (`strawberry_graphql` = `strawberry-graphql`). All other ecosystems (npm, Maven, Docker, …) match the name exactly. The ecosystem segment must equal the artifact ecosystem exactly. A NuGet or PyPI entry with a non-ASCII name is invalid; invalid entries are logged (`policy: ignoring invalid allowlist entry`) and allowlist nothing.
+
 ### Step 3: License Policy
 
 The SBOM-derived SPDX licenses are evaluated against the effective license policy (global, or the per-project override). A blocked license is an **authoritative block** at this stage. See [Policy Overrides](#policy-overrides) for per-project license releases and [Configuration → `policy.licenses`](configuration.md). Skipped entirely when `policy.licenses.enabled` is false.
@@ -220,6 +222,7 @@ Override names use the ecosystem's canonical form (`scanner.CanonicalPackageName
 
 - **NuGet** — lowercased (NuGet ids are case-insensitive).
 - **PyPI** — PEP 503 (`Strawberry_GraphQL` → `strawberry-graphql`).
+- Case folding covers ASCII `A`–`Z` only (no Unicode case mapping, so look-alikes such as the Kelvin sign U+212A never fold to `k`). NuGet and PyPI names must be ASCII: `POST /api/v1/overrides` and `POST /api/v1/projects/{id}/overrides` answer 400 for a non-ASCII name (`scanner.ValidatePackageName`), because Go and SQL `LOWER` (Unicode-aware on PostgreSQL) would fold such a name differently.
 - **Every other ecosystem** — as typed (npm, Maven, Go, RubyGems and Docker names are case-sensitive).
 - **Extra upstream indexes** (`nuget__<index>`, `pypi__<index>`) follow their base ecosystem's rules (`scanner.BaseEcosystem`).
 
@@ -227,8 +230,10 @@ Where it applies:
 
 - **Writes** store the canonical name: `POST /api/v1/overrides`, `POST /api/v1/projects/{id}/overrides`, `POST /api/v1/artifacts/{id}/release`, `POST /api/v1/artifacts/{id}/override`.
 - **Policy lookups** canonicalise the request or stored artifact name before comparing: the policy engine (`lookupOverride` — fresh scan, cache-hit gate via `LookupOverrideForArtifact`, license-only check, typosquat pre-scan `HasOverride`), the release DENY check, the artifact detail `active_overrides` and the artifact list `has_override`. NuGet comparisons use `LOWER(name)`.
-- **Legacy rows** written as typed before this change are rewritten once at startup by the `025_override_canonical_names` data migration. When two active rows collapse onto the same key (ecosystem, name, version, scope, project, kind), one is kept — no expiry first, then the later expiry, then the row already in canonical form, then the lowest id — and the others are revoked (not deleted) with `(revoked by migration 025: duplicate of override #N …)` appended to their reason. ALLOW and DENY rows never collide.
-- **Not normalised:** the version of a version-scoped override (compared exactly), the duplicate check of `POST /api/v1/projects/{id}/overrides`, and the project artifacts pane, which merges pulled artifacts and overrides by the stored name (a mixed-case NuGet artifact and its override can show as two rows).
+- **Legacy rows** written as typed before this change are rewritten once at startup by the `025_override_canonical_names` data migration. When two active rows collapse onto the same key (ecosystem, name, version, scope, project, kind), one is kept — no expiry first, then the later expiry, then the row already in canonical form, then the lowest id — and the others are revoked (not deleted) with `(revoked by migration 025: duplicate of override #N …)` appended to their reason, and each revocation writes an `OVERRIDE_REVOKED` audit row (`user_email = migration:025`, metadata names the revoked and the kept override). ALLOW and DENY rows never collide.
+- **Display and duplicates** use the same form: the artifact detail `has_override` (any entry in `active_overrides`), the project artifacts pane (`GET /api/v1/projects/{id}/artifacts` merges pulled artifacts, license blocks and overrides on the canonical name, so a pulled `Contoso.Lib` and its `contoso.lib` override are one row that keeps the artifact's id and spelling), and the duplicate check of `POST /api/v1/projects/{id}/overrides` (a legacy mixed-case NuGet row answers 409).
+- **Unique index.** `idx_policy_overrides_unique_active` compares NuGet names case-insensitively (`LOWER(name)` for `nuget` and `nuget__<index>`), so two active NuGet rows that differ only in case are rejected by the database itself. It is rebuilt by the `045_override_unique_index_canonical_name` data migration, which first re-runs the canonicalisation above (revocation suffix `migration 045`). PyPI relies on the write paths (PEP 503 is not expressible in portable SQL).
+- **Not normalised:** the version of a version-scoped override (compared exactly).
 
 ### Override Tiers
 
@@ -265,7 +270,7 @@ Where it applies:
 | hard | cache or upstream SHA-256 mismatch | `INTEGRITY VIOLATION: ...` |
 | hard | upstream content changed under a cached tag | `tag mutability detected: ...` |
 | hard | async sandbox found malicious behaviour | `sandbox behavioral analysis: ...` |
-| hard | admin `POST /api/v1/artifacts/{id}/quarantine` | `manual quarantine via API` |
+| hard | admin `POST /api/v1/artifacts/{id}/quarantine` (a Maven artifact is one file; `{"scope":"version"}` quarantines the version row, which blocks every file of the version, see [Maven artifact ID](adapters.md#maven-artifact-id-format)) | `manual quarantine via API` (`… (all files of the version)` for scope `version`) |
 | hard | anything else, empty, rows written before ADR-023 | unchanged |
 
 A hard quarantine cannot be released (`release` → 409), cannot be rescanned (`rescan` → 409; `admin/rescan-quarantined` skips it) and is never overwritten by a later scan. To lift it, delete the artifact; the next request fetches and scans it again.

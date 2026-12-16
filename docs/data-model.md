@@ -61,7 +61,9 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-level data backfills (see [`data_migrations`](#data_migrations) below). These run after schema migrations and use independent numbering. Current entries:
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
+- `045_override_unique_index_canonical_name` — re-runs the `025` canonicalisation (idempotent; catches rows written since), then rebuilds `idx_policy_overrides_unique_active` with a case-insensitive NuGet name expression. A Go data migration rather than an SQL file because SQL migrations run before data migrations, and the new index would fail on a legacy NuGet `Foo` + `foo` pair that `025` has not yet merged. Runs inside `runDataMigrations` (db-only).
 - `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
+- `047_maven_artifact_file_ids` — copies every legacy Maven GAV artifact row (`maven[__<index>]:{groupId}:{artifactId}:{version}`) and its `artifact_status` to the per-file ID of the file named in its `upstream_url` (main jar when unusable), so quarantines and the SHA-256 pin keep applying. Inserts only: legacy rows, their scan results and audit rows are kept, an existing per-file row is never overwritten, typosquat placeholders are skipped. Each copy that inherits a `QUARANTINED` status gets a `QUARANTINED` audit row in the same transaction (`user_email` `migration:047`, no alert). Idempotent. See [Maven artifact ID](adapters.md#maven-artifact-id-format).
 - `048_npm_scoped_artifact_ids` — rewrites scoped npm artifact IDs from the colliding legacy segment (`npm:foo_bar:1.0.0` for `@foo/bar`) to the collision-free encoding (`npm:_3_foo_bar:1.0.0`). Quarantined legacy IDs stay blocked (stub renamed to the legacy segment). Legacy overrides named after the segment are renamed to the scoped name or revoked if ambiguous, with audit rows. `audit_log` is not rewritten. See [npm scoped artifact IDs (migration 048)](#npm-scoped-artifact-ids-migration-048).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
@@ -421,7 +423,7 @@ Key method: `Matches(ecosystem, name, version string) bool` — checks if the ov
 
 **Indexes:**
 - `idx_policy_overrides_lookup ON (ecosystem, name, version, revoked)` — fast override lookup
-- `idx_policy_overrides_unique_active ON (ecosystem, name, version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Replaces the pre-026 unique index, which did not include `project_id` or `kind`.
+- `idx_policy_overrides_unique_active ON (ecosystem, (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END), version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. NuGet names (also `nuget__<index>`) are compared case-insensitively; every other ecosystem compares the stored name exactly. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Created by migration 026 with a case-exact `name`; rebuilt in its current form by data migration `045_override_unique_index_canonical_name`. The canonical definition is the `overrideUniqueActiveIndexSQL` constant in `internal/config/data_migrations.go` (the 026 SQL files are kept as applied, with a pointer comment).
 - `idx_policy_overrides_project_lookup ON (project_id, ecosystem, name, version, revoked)` — fast per-project override lookup (added by migration 026)
 
 #### License-block releases live per-project (migration 036)
@@ -728,7 +730,7 @@ Sidecar table that holds parsed Docker/OCI manifest metadata 1:1 with `artifacts
 
 ### `docker_blob_refs`
 
-Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's quarantine status with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
+Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
 
 | Column | Type | Description |
 |---|---|---|
@@ -977,7 +979,11 @@ Tracks which SQL migrations have been applied. Prevents re-running migrations.
 
 ### `data_migrations`
 
-Tracks Go-level data backfills run after SQL migrations (see `internal/config/data_migrations.go`). Used when the rewrite logic is more natural in Go than in cross-dialect SQL — for example reusing existing canonicalization helpers. Numbering is independent of `schema_migrations`.
+Tracks Go-level data backfills run after SQL migrations (see `internal/config/data_migrations.go`). Used when the rewrite logic is more natural in Go than in cross-dialect SQL — for example reusing existing canonicalization helpers. Rows are keyed by **name**, independently of `schema_migrations`. A new data migration takes the next number after the latest SQL migration file at the time it is written, but that number is only part of the name: execution order is the order of the `dataMigrations` slice (e.g. `045_…` must stay after `025_…`).
+
+**Concurrent replicas.** On PostgreSQL, `initPostgres` wraps both `runMigrations` and `runDataMigrations` in `withPostgresMigrationLock`: a session advisory lock (key `0x7367772d6d6967`, ASCII "sgw-mig") taken with a `pg_try_advisory_lock` poll on a dedicated connection outside the application pool (dial timeout 30 s). Replicas that start together therefore migrate one after another instead of racing on the `schema_migrations` / `data_migrations` primary keys. A waiting replica logs the holder pid every 30 s and fails startup after 15 minutes. Requires a direct connection or a session-mode pooler — see [Deployment → HA Setup](deployment.md#ha-setup-with-postgresql--s3). SQLite is single-node and takes no lock.
+
+**Audit.** A data migration that revokes an override (`025_override_canonical_names`, `045_override_unique_index_canonical_name`) writes one `OVERRIDE_REVOKED` audit row per revoked override in the same transaction (`user_email = migration:<n>`, `project_id` of the override, `metadata_json = {"override_id", "kept_override_id", "migration"}`); `audit_log` stays INSERT-only. These rows are written with a plain INSERT inside the migration transaction, not through `adapter.WriteAuditLog`, so they **do not trigger alerts** (webhook / Slack / email). Filter them by `user_email LIKE 'migration:%'`. The ids of renamed and revoked rows are also logged.
 
 | Column | Type | Description |
 |---|---|---|
@@ -993,7 +999,7 @@ Throughout the system, artifacts are identified by the composite string `"{ecosy
 - `npm:_7_angular_core:17.0.0` — scoped `@angular/core`; see npm note below
 - `nuget:Newtonsoft.Json:13.0.3`
 - `docker:docker_io_library_postgres:18.2-alpine` — see Docker note below
-- `maven:org.apache.commons:commons-lang3:3.14.0` (4-part: `ecosystem:groupId:artifactId:version`)
+- `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar` (5-part: `ecosystem:groupId:artifactId:version:filename`, one ID per repository file; legacy rows written before #411 use the 4-part GAV form, see [Maven artifact ID](adapters.md#maven-artifact-id-format))
 - `rubygems:rake:13.2.1`
 - `go:golang.org/x/text:v0.14.0`
 
@@ -1005,7 +1011,7 @@ Throughout the system, artifacts are identified by the composite string `"{ecosy
 
 The same image can therefore appear as multiple rows: one per tag pull and one per manifest digest accessed by clients. The Docker UI groups these by repository name (see `docker_repositories`), and the resolved tag→digest mapping lives in `docker_tags`.
 
-**npm:** scoped packages encode the name segment as `_<len(scope)>_<scope>_<name>` (`@foo/bar` → `_3_foo_bar`); unscoped names are verbatim. npm forbids unscoped names starting with `_`, so the two never collide. `artifacts.name` keeps the real name (`@foo/bar`). Helpers: `scanner.EncodeNPMArtifactName` / `DecodeNPMArtifactName`. See [npm Artifact ID Format](adapters.md#artifact-id-format).
+**npm:** scoped packages encode the name segment as `_<len(scope)>_<scope>_<name>` (`@foo/bar` → `_3_foo_bar`); unscoped names are verbatim. npm forbids unscoped names starting with `_`, so the two never collide. `artifacts.name` keeps the real name (`@foo/bar`). Helpers: `scanner.EncodeNPMArtifactName` / `DecodeNPMArtifactName`. See [npm Artifact ID Format](adapters.md#npm-artifact-id-format).
 
 #### npm scoped artifact IDs (migration 048)
 

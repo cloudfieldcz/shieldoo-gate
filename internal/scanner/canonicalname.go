@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -28,9 +29,9 @@ var pypiNameSeparatorRe = regexp.MustCompile(`[-_.]+`)
 func CanonicalPackageName(eco Ecosystem, name string) string {
 	switch BaseEcosystem(eco) {
 	case EcosystemPyPI:
-		return strings.ToLower(pypiNameSeparatorRe.ReplaceAllString(name, "-"))
+		return asciiLower(pypiNameSeparatorRe.ReplaceAllString(name, "-"))
 	case EcosystemNuGet:
-		return strings.ToLower(name)
+		return asciiLower(name)
 	default:
 		return name
 	}
@@ -45,4 +46,33 @@ func BaseEcosystem(eco Ecosystem) Ecosystem {
 		return Ecosystem(base)
 	}
 	return eco
+}
+
+// asciiLower folds ASCII A-Z only. Unicode case mapping (strings.ToLower)
+// would turn look-alikes such as the Kelvin sign U+212A into "k" and differs
+// from SQL LOWER (ASCII-only in SQLite, locale-aware in PostgreSQL).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// ValidatePackageName rejects names that cannot be canonicalised safely:
+// for NuGet and PyPI (also `__<index>` ecosystems) the name must be ASCII —
+// both registries only allow ASCII ids, and outside ASCII the Go canonical
+// form and SQL LOWER fold case differently. Other ecosystems are not checked.
+func ValidatePackageName(eco Ecosystem, name string) error {
+	switch BaseEcosystem(eco) {
+	case EcosystemNuGet, EcosystemPyPI:
+		for i := 0; i < len(name); i++ {
+			if name[i] >= 0x80 {
+				return fmt.Errorf("%s package name %q must be ASCII", BaseEcosystem(eco), name)
+			}
+		}
+	}
+	return nil
 }

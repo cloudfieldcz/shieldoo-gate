@@ -370,8 +370,34 @@ paths:
       - $ref: "#/components/parameters/artifactId"
     post:
       summary: Manually quarantine an artifact
+      description: |
+        Writes a hard manual quarantine (blocks every project, cannot be released,
+        see [ADR-023](../adr/ADR-023-per-project-override-precedence.md)). Returns
+        409 `hard_quarantine` when the target already holds a hard quarantine.
+
+        `scope` selects the target. `file` (default, also when the body is
+        omitted) quarantines the artifact itself; a Maven artifact is one
+        repository file, so this blocks only that file. `version` is accepted
+        only for a per-file Maven artifact
+        (`maven[__<index>]:{groupId}:{artifactId}:{version}:{filename}`): the
+        quarantine goes on the version row `maven[__<index>]:{groupId}:{artifactId}:{version}`
+        (created when missing, with an empty `sha256`), which the Maven proxy
+        enforces for every file of the version (jar, sources, javadoc, natives)
+        on cache hits and misses. `artifact_id` in the response names the row
+        that was quarantined; delete that row to lift the block.
       operationId: quarantineArtifact
       tags: [artifacts]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scope:
+                  type: string
+                  enum: [file, version]
+                  default: file
       responses:
         "200":
           description: Artifact quarantined
@@ -379,8 +405,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StatusUpdate"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The target already holds a hard quarantine (`error` = `hard_quarantine`).
 
   /api/v1/artifacts/{id}/release:
     parameters:
@@ -585,6 +615,8 @@ paths:
         Creates an override for one project. `project_id` is required; the API
         never creates a global override. The shared artifact status does not
         change. See [ADR-023](../adr/ADR-023-per-project-override-precedence.md).
+        The name is stored in canonical form; a NuGet or PyPI name must be
+        ASCII (400 otherwise).
       operationId: createOverride
       tags: [overrides]
       requestBody:
@@ -642,6 +674,10 @@ paths:
       summary: Create a project ALLOW override from an artifact
       description: |
         Requires `project_id`. The shared artifact status does not change.
+        The override's ecosystem, name and version come from the artifact row,
+        not from splitting the ID: for a Maven file
+        (`maven:{groupId}:{artifactId}:{version}:{filename}`) the override is
+        on `{groupId}:{artifactId}` and covers every file of the version.
       operationId: createArtifactOverride
       tags: [overrides]
       requestBody:
@@ -1592,9 +1628,9 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ProjectOverride" }
-        "400": { description: Invalid request body }
+        "400": { description: "Invalid request body, or a non-ASCII NuGet / PyPI name" }
         "404": { description: Project not found }
-        "409": { description: Duplicate active override }
+        "409": { description: "Duplicate active override (NuGet names compared case-insensitively)" }
 
   /api/v1/projects/{id}/exceptions:
     parameters:
@@ -2199,7 +2235,11 @@ components:
       name: id
       in: path
       required: true
-      description: Artifact identifier in the form `ecosystem:name:version`
+      description: |
+        Artifact identifier in the form `ecosystem:name:version[:...]`. Some
+        ecosystems append segments: a PyPI file ID adds the filename, a Maven
+        ID is `maven:{groupId}:{artifactId}:{version}:{filename}` (one ID per
+        repository file).
       schema:
         type: string
         example: "pypi:requests:2.31.0"
@@ -2468,6 +2508,14 @@ components:
               example: "pypi:requests:2.31.0"
             status:
               $ref: "#/components/schemas/ArtifactStatusObject"
+            has_override:
+              type: boolean
+              description: |
+                TRUE when at least one active (not revoked, not expired)
+                per-project override (ALLOW or DENY) covers this artifact —
+                version-scoped for this version or package-scoped. Names are
+                compared in canonical form (NuGet case-insensitive, PyPI
+                PEP 503). Set on both the list and the detail endpoint.
             components:
               type: array
               description: |
@@ -2686,6 +2734,10 @@ components:
           enum: [CLEAN, QUARANTINED]
         artifact_id:
           type: string
+        scope:
+          type: string
+          enum: [file, version]
+          description: Quarantine only — what was quarantined (see POST /artifacts/{id}/quarantine).
 
     AuditEntry:
       type: object

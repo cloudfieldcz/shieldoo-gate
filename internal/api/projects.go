@@ -164,7 +164,15 @@ type projectArtifactRow struct {
 
 // rowKey identifies a project artifact row across the three source tables.
 // version="" is the package-scope key used by package-scoped overrides.
+// Name is canonical (see newRowKey), so a NuGet artifact `Contoso.Lib` and
+// its override `contoso.lib` land on the same row.
 type rowKey struct{ Ecosystem, Name, Version string }
+
+// newRowKey builds a rowKey with the name in canonical form
+// (scanner.CanonicalPackageName on the base ecosystem).
+func newRowKey(ecosystem, name, version string) rowKey {
+	return rowKey{ecosystem, scanner.CanonicalPackageName(scanner.Ecosystem(ecosystem), name), version}
+}
 
 // handleListProjectArtifacts returns the project's per-package decisions —
 // pulled artifacts, license-blocked attempts (from audit_log), and active
@@ -238,7 +246,7 @@ func (s *Server) loadProjectPulledArtifacts(r *http.Request, projectID int64, me
 			log.Warn().Err(err).Msg("api: scan pulled artifact row failed")
 			continue
 		}
-		key := rowKey{ecosystem, name, version}
+		key := newRowKey(ecosystem, name, version)
 		merged[key] = &projectArtifactRow{
 			ID:          id,
 			Ecosystem:   ecosystem,
@@ -293,7 +301,7 @@ func (s *Server) loadProjectBlockedAttempts(r *http.Request, projectID int64, me
 		if eco == "" {
 			continue // unparseable — skip rather than poison the list
 		}
-		key := rowKey{eco, name, ver}
+		key := newRowKey(eco, name, ver)
 
 		reason := coerceString(reasonAny)
 		blockedLicense := extractLicenseFromReason(reason)
@@ -353,7 +361,7 @@ func (s *Server) loadProjectOverrides(r *http.Request, projectID int64, merged m
 			log.Warn().Err(err).Msg("api: scan override row failed")
 			continue
 		}
-		key := rowKey{ecosystem, name, version}
+		key := newRowKey(ecosystem, name, version)
 		row, exists := merged[key]
 		if !exists {
 			row = &projectArtifactRow{
@@ -482,9 +490,19 @@ func (s *Server) resolveArtifactTuple(r *http.Request, artifactID string) (strin
 	if err == nil {
 		return eco, name, ver
 	}
-	// Fallback: parse the ID. Format is "<eco>:<name>:<version>" (3 segments)
-	// or 4+ segments for maven group:artifact:version or pypi tarball IDs.
-	// Take first segment as eco, last as version, middle as name.
+	return parseArtifactTuple(artifactID)
+}
+
+// parseArtifactTuple is resolveArtifactTuple's fallback when the artifact row
+// is gone: it recovers (ecosystem, name, version) from the ID alone. A
+// per-file Maven ID (<eco>:<group>:<artifact>:<version>:<filename>, #411)
+// goes through model.ParseMavenArtifactID; any other ID takes the first
+// segment as eco, the last as version and the middle as name, which is right
+// for "<eco>:<name>:<version>" and legacy Maven GAV IDs.
+func parseArtifactTuple(artifactID string) (string, string, string) {
+	if m, ok := model.ParseMavenArtifactID(artifactID); ok {
+		return m.Ecosystem, m.Name(), m.Version
+	}
 	first := strings.IndexByte(artifactID, ':')
 	if first < 0 {
 		return "", "", ""
@@ -493,7 +511,7 @@ func (s *Server) resolveArtifactTuple(r *http.Request, artifactID string) (strin
 	if last <= first {
 		return "", "", ""
 	}
-	eco = artifactID[:first]
+	eco := artifactID[:first]
 	return eco, scanner.ArtifactIDPackageName(scanner.Ecosystem(eco), artifactID[first+1:last]), artifactID[last+1:]
 }
 

@@ -192,7 +192,7 @@ Scoped packages are registered as the three explicit `/@{scope}/...` routes abov
 
 3. Scoped packages (`@org/package`) are supported via the dedicated `/@{scope}/...` routes plus `%2f`-decoding middleware.
 
-### Artifact ID Format
+### npm Artifact ID Format
 
 npm artifact IDs are `npm:<name-segment>:<version>` (`npm__<index>:...` for an extra index). The name segment is built by `scanner.EncodeNPMArtifactName` and is collision-free (issue #412):
 
@@ -207,7 +207,7 @@ npm artifact IDs are `npm:<name-segment>:<version>` (`npm__<index>:...` for an e
 - Scoped names become `_<len(scope)>_<scope>_<name>`. The decimal scope length keeps the boundary unambiguous when the scope or name contains `_` (`@a_b/c` → `_3_a_b_c`, `@a/b_c` → `_1_a_b_c`).
 - npm forbids package names starting with `_` or `.`, and the adapter rejects such unscoped names with `400` on every unscoped route. An unscoped request therefore can never address a scoped package's ID, verdict, override or cache entry.
   - **Known limitation:** a private `npm__<index>` registry that accepts unscoped names starting with `_` or `.` (outside npm's naming rules) cannot serve them through the gate. Those requests get `400`.
-- The segment contains no `:` or `/` and stays within the cache backends' `[a-zA-Z0-9._-]` charset. The adapter hands it to `cache.Put` as the artifact name, so scoped tarballs are stored at the same key `cache.Get(artifactID)` reads.
+- The segment contains no `:` or `/` and stays within the cache backends' `[a-zA-Z0-9._-]` charset. Cache keys derive from the artifact ID (`cache.ArtifactKeySegments`), so a scoped tarball gets its own cache entry.
 - `artifacts.name` keeps the real package name (`@foo/bar`). Overrides, policy and the UI use that name. `scanner.ArtifactIDPackageName` decodes the segment where only an ID is available (artifact override endpoint, project blocked-attempts fallback).
 
 - A cached blob with no `artifacts` row (for example a leftover under a legacy ID) counts as a cache miss. It is re-fetched, scanned and persisted, not refused with `403 integrity_violation`.
@@ -371,9 +371,10 @@ When `push.enabled: true` is set in config, the Docker adapter supports `docker 
 
 - **Enabling push requires a durable backend.** With the `local` backend, `cache.local.path` must be a persistent directory (not `/tmp`); the gate **fails fast at startup** otherwise. Remote backends (S3/Azure/GCS) are always durable.
 - **Pushed images survive restarts.** Blob HEAD uses `StatBlob` (size, no download) and layer serving streams via `GetBlobStream` to avoid buffering whole layers in memory.
-- **Quarantine gate:** a pushed layer is servable by digest only if referenced by a non-quarantined manifest (`docker_blob_refs`). Layers of a quarantined image are not servable. On a backend/transport error for a known internal repo the serve path **fails closed** (`503`/`404`) and never falls through to the upstream registry.
+- **Serve gates (same as pull-through):** every pushed-image manifest `HEAD`/`GET` (by tag or digest) runs the pull-through cache-hit gates for the requesting project: `adapter.QuarantineBlocks` (a hard quarantine blocks every project; a soft quarantine or a `PENDING_SCAN` row waiting for a required scanner blocks unless the project holds an ALLOW override), answered by `WriteQuarantineRefusal` (`403`, or `503` + `Retry-After` for a scanner outage under `on_scan_error: quarantine`), then `CheckCacheHitLicensePolicy` (project DENY override and the project license policy, `403`). A refused manifest `GET` writes a `BLOCKED` audit row.
+- **Layer gate:** a pushed layer is servable by digest (`GET`) only if referenced (`docker_blob_refs`) by at least one manifest that passes the same gates for the requesting project; otherwise `404`. Layers of a quarantined, scan-pending, DENY'd or license-blocked image are not served. Blob `HEAD` stays a pure existence probe (no bytes delivered): the push client stats every blob it has just uploaded, before any manifest references it, so gating it would break `docker push`. On a backend/transport error for a known internal repo the serve path **fails closed** (`503`/`404`) and never falls through to the upstream registry.
 - **Manifest `HEAD` is served from the internal store** for push-allowed names (mirrors `GET`): the docker push/pull client issues a manifest `HEAD` existence probe, so an already-pushed image is answered locally and never proxied upstream. For a push-allowed name that misses the internal store (a fresh push target, or a pull-through the gate cannot authenticate to), an upstream `401`/`403` is mapped to **`404`** — the gate never forwards client credentials upstream, so "cannot verify upstream" means "not present here", and the push client proceeds to `PUT`. Genuine upstream `200`/`404` pass through unchanged. (Without this, the manifest `HEAD` leaked an upstream `401` that aborted `docker push`.)
-- **Internal manifests resolve by digest as well as by tag** (`HEAD` and `GET`). `docker pull` resolves a tag and then re-fetches/verifies the manifest by digest; the digest path looks the manifest up via `docker_tags.manifest_digest` (a digest is treated as quarantined if any tag pointing at it is quarantined) and serves the content-addressed body from the durable store. Without by-digest resolution the pull of a pushed image fell through to upstream and failed.
+- **Internal manifests resolve by digest as well as by tag** (`HEAD` and `GET`). `docker pull` resolves a tag and then re-fetches/verifies the manifest by digest; the digest path looks the manifest up via `docker_tags.manifest_digest` (a digest is refused if any tag pointing at it is refused by the serve gates) and serves the content-addressed body from the durable store. Without by-digest resolution the pull of a pushed image fell through to upstream and failed.
 
 ### Migrating existing push blobs (one-time, on upgrade)
 
@@ -641,11 +642,42 @@ the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32]
   digit may mis-resolve a *version listing* (never an artifact download: the `.jar`
   always resolves on the exact parsed coordinate, so this is never a scan bypass).
 
-### Artifact ID Format
+### Maven Artifact ID Format
 
-`maven:{groupId}:{artifactId}:{version}` for the default index;
-`maven__<index>:{groupId}:{artifactId}:{version}` for an extra index
-(e.g., `maven:org.apache.commons:commons-lang3:3.14.0`, `maven__corp:com.mycompany:lib:1.0.0`)
+`maven:{groupId}:{artifactId}:{version}:{filename}` for the default index;
+`maven__<index>:{groupId}:{artifactId}:{version}:{filename}` for an extra index
+(e.g., `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0.jar`,
+`maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar`,
+`maven__corp:com.mycompany:lib:1.0.0:lib-1.0.0.jar`).
+
+One ID names **one repository file**. `{filename}` is the requested file name,
+so it carries the classifier and extension: the main jar, `-sources.jar`,
+`-javadoc.jar` and natives jars of one version each get their own artifact row,
+`artifact_status`, scan verdict and cache slot. A quarantine, release or cache
+hit of one file never applies to another (#411). A manual quarantine
+(`POST /api/v1/artifacts/{id}/quarantine`, the **Quarantine** button) therefore
+blocks only that file. To block **every file of a version**, quarantine with
+`{"scope": "version"}` (UI: **Quarantine all files of version**): the hard
+manual quarantine goes on the version row `{eco}:{groupId}:{artifactId}:{version}`
+(created when missing), which the proxy checks before the per-file row on every
+request, cache hit or miss. Like any hard quarantine it cannot be released;
+delete the version row to lift it. Format and parse go through
+`model.MavenArtifactID` / `model.ParseMavenArtifactID`.
+
+The artifact row's `name` stays `{groupId}:{artifactId}` and its `version` the
+GAV version, so an override on `{groupId}:{artifactId}` (version- or
+package-scoped) still covers **every file** of the version. Version-diff only
+compares a file with an earlier file of the same kind (classifier + extension,
+e.g. `-sources.jar` with the previous version's `-sources.jar`).
+
+**Legacy GAV IDs.** Releases before #411 used `maven[__<index>]:{groupId}:{artifactId}:{version}`
+for every file of a version. Data migration `047_maven_artifact_file_ids` copies
+each such row and its status to the per-file ID of the file named in its
+`upstream_url` (the main jar when the URL has no usable filename); the legacy row
+stays as history. A **hard** quarantine on a legacy GAV row additionally keeps
+blocking **every** file of that GAV at serve time, because the legacy row cannot
+say which file it meant; delete the legacy artifact to lift it. Soft legacy
+verdicts are ignored: each file is scanned on its own.
 
 ### Security
 

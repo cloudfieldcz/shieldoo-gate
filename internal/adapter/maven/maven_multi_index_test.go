@@ -105,7 +105,7 @@ func TestMavenAdapter_ExtraIndexJarDownload_ScansAndNamespaces(t *testing.T) {
 	a.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code) // no scanners → clean → served
 	assert.Equal(t, "Bearer tok-xyz", sentAuth)
-	status, err := adapter.GetArtifactStatus(a.DB(), "maven__corp:com.mycompany:lib:1.0.0")
+	status, err := adapter.GetArtifactStatus(a.DB(), "maven__corp:com.mycompany:lib:1.0.0:lib-1.0.0.jar")
 	require.NoError(t, err)
 	require.NotNil(t, status)
 }

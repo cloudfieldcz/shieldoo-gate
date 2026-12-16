@@ -253,6 +253,46 @@ DELETE FROM scan_findings WHERE scan_run_id NOT IN (SELECT id FROM scan_runs);
 
 Re-run `PRAGMA foreign_key_check;` to confirm it returns nothing. Any other table it lists needs the same `DELETE ... WHERE <fk_column> NOT IN (SELECT id FROM <parent>)`. PostgreSQL deployments are not affected.
 
+### Maven: one artifact per repository file
+
+A Maven artifact ID now names one file
+(`maven:{groupId}:{artifactId}:{version}:{filename}`, see
+[Maven artifact ID](adapters.md#maven-artifact-id-format)); before, every file of a
+version shared the GAV ID, so a `-sources.jar` could be served from the main
+jar's cache slot or inherit its verdict. On startup data migration
+`047_maven_artifact_file_ids` copies each legacy GAV row and its status to the
+per-file ID of the file named in its `upstream_url`. Expect after the upgrade:
+
+- Every Maven file is fetched and scanned once more under its new ID; the
+  artifact list shows the legacy GAV rows next to the new per-file rows (the
+  legacy rows keep their scan history and can be deleted once no longer needed).
+- A **hard** quarantine on a legacy GAV row blocks **every** file of that GAV
+  (fail closed). Before this release, fetching a second file of a GAV whose
+  first file was cached tripped the upstream integrity check and hard-quarantined
+  the GAV (`INTEGRITY VIOLATION: upstream content changed`); those quarantines
+  are artefacts of the old ID collision. Review them
+  (`SELECT a.id, s.quarantine_reason FROM artifacts a JOIN artifact_status s ON s.artifact_id = a.id WHERE a.ecosystem LIKE 'maven%' AND s.status = 'QUARANTINED' AND s.quarantine_reason LIKE 'INTEGRITY VIOLATION%'`)
+  and delete the legacy artifact and its per-file copy (`DELETE /api/v1/artifacts/{id}`)
+  for false ones; the next fetch re-scans the files.
+
+### Object-store cache: orphaned keys after the key-derivation fix
+
+Cache keys in the S3, Azure Blob and GCS backends are now derived from the
+artifact ID alone (see [Object Key Layout](configuration.md#object-key-layout)).
+Objects written by older releases under keys that the new derivation never
+produces are no longer read. They are harmless, cost only storage, and the next
+request for the artifact re-downloads, re-scans and stores it under the new key.
+Cleanup is optional; with the gate stopped or idle, delete objects whose key
+(after the configured `prefix`) matches:
+
+- `maven*/…` with a `:` anywhere in the key (old `maven/group:artifact/…`
+  layout); keys of the form `maven*/{group}/{artifact}/{version}/{sha256}` from a
+  build between #402 and #411 are orphaned too, the per-file layout adds the
+  filename level,
+- `npm*/@*/…` (old scoped-package layout, the ID uses `scope_pkg`),
+- `docker/{name}/sha256:{digest}/…` (old digest-reference layout; the new key
+  is `docker/{name}/sha256/{digest}/…`).
+
 ## Local Development (without Docker)
 
 ### Prerequisites
@@ -636,6 +676,13 @@ curl http://localhost:8080/api/v1/health
 ### HA Setup with PostgreSQL + S3
 
 For production with multiple replicas, you must use PostgreSQL and a shared cache backend (S3, Azure Blob, or GCS). SQLite and local cache do not support multi-replica deployments -- the chart will fail validation if you try.
+
+Replicas may start (or roll) at the same time: on PostgreSQL the schema and data migrations run under a session advisory lock (`pg_try_advisory_lock`, held on a dedicated connection), so one replica applies pending migrations while the others wait and then start against the migrated schema. See [Data Model → Migrations](data-model.md#data_migrations).
+
+- A waiting replica logs `waiting for migration lock held by another replica` (with the holder's backend pid) every 30 s. It gives up after **15 minutes** and fails startup with `timed out … waiting for the database migration lock (held by backend pid N …)`; the orchestrator restarts it. If that happens, look up the pid in `pg_stat_activity` — the holder is either still migrating or hung.
+- The lock connection is dialled with a 30 s timeout, so an unreachable database fails startup instead of hanging.
+- **Direct connection or session-mode pooler only.** The DSN must reach PostgreSQL directly or through a pooler in *session* mode. PgBouncer in *transaction* (or statement) mode hands each statement to a different server connection, so a session advisory lock is not held where it was taken and the replicas are no longer serialised.
+- **`idle_session_timeout` / `idle_in_transaction_session_timeout`.** The lock connection sits idle while migrations run on the pool connections. If the server (or a proxy) closes idle sessions faster than your longest migration takes, the lock is silently released mid-migration. Keep these timeouts unset (`0`) for the gate's role, or longer than the slowest expected migration.
 
 ```bash
 # Create a secret with credentials

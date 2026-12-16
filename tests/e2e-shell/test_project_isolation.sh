@@ -76,8 +76,13 @@ _iso_status() {
 }
 
 # _iso_db_artifact_id ecosystem name_sql_like version → newest artifact id
+# Optional 4th arg: the file name the ID must end with. Maven IDs name one
+# file (maven:g:a:v:<filename>, #411) and the jar and -sources.jar of a GAV
+# share name and version, so the Maven case passes the fetched file name.
 _iso_db_artifact_id() {
-    db_exec "SELECT id FROM artifacts WHERE ecosystem='$1' AND LOWER(name) LIKE LOWER('$2') AND version='$3' ORDER BY cached_at DESC LIMIT 1" || true
+    local file_clause=""
+    [ -n "${4:-}" ] && file_clause=" AND id LIKE '%:${4//\'/\'\'}'"
+    db_exec "SELECT id FROM artifacts WHERE ecosystem='$1' AND LOWER(name) LIKE LOWER('$2') AND version='$3'${file_clause} ORDER BY cached_at DESC LIMIT 1" || true
 }
 
 # _iso_seed_soft artifact_id — make the shared verdict a soft scanner
@@ -313,22 +318,15 @@ test_project_isolation_seeded() {
             log_skip "Seeded ${key}: artifact URL not resolvable upstream"
             continue
         fi
-        if [ "$key" = "maven" ] && [ -n "${SGW_CACHE_BACKEND:-}" ] && [ "${SGW_CACHE_BACKEND}" != "local" ]; then
-            # Known pre-existing defect: the object-store caches (S3, Azure
-            # Blob) store a Maven artifact under its name but split the id
-            # maven:group:artifact:version as eco:name:version:filename on
-            # Get, so a Maven artifact never hits the cache and every request
-            # re-scans (parseArtifactID in internal/cache/{s3,azureblob}).
-            log_skip "Seeded maven: ${SGW_CACHE_BACKEND} cache never hits Maven ids (known defect), no cache-hit path to test"
-            continue
-        fi
         # 1. A fetches the clean artifact: fresh scan, cached, shared CLEAN.
         code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 300 -u "${la}:${SGW_PROXY_TOKEN}" "$url") || true
         if [ "$code" != "200" ]; then
             log_skip "Seeded ${key}: first fetch returned HTTP ${code} (upstream or scanner unavailable)"
             continue
         fi
-        aid=$(_iso_db_artifact_id "$eco" "$like" "$ver")
+        local file=""
+        [ "$key" = "maven" ] && file="${url##*/}"
+        aid=$(_iso_db_artifact_id "$eco" "$like" "$ver" "$file")
         if [ -z "$aid" ]; then
             log_fail "Seeded ${key}: no artifacts row for ${eco}/${like}/${ver}"
             continue

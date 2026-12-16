@@ -447,13 +447,6 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	}
 
 	// 4. Scan.
-	// Cache backends build the Put key from artifact.Name but the Get key from
-	// the artifact ID. Hand Put the encoded ID name segment so a scoped
-	// package is stored where Get(artifactID) looks (the raw "@scope/name" is
-	// rejected by the local backend and lands on an unreachable object key).
-	cacheArtifact := scanArtifact
-	cacheArtifact.Name = safeNamePart
-
 	log.Info().Str("artifact", artifactID).Str("client", r.RemoteAddr).Msg("npm: starting scan pipeline")
 	scanReport, _ := a.scanEngine.ScanAll(pctx, scanArtifact)
 	scanResults := scanReport.Results
@@ -506,7 +499,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.cache.Put(pctx, cacheArtifact, tmpPath)
+		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
 		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
@@ -522,7 +515,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	}
 
 	// 7. Allow.
-	_ = a.cache.Put(pctx, cacheArtifact, tmpPath)
+	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
 	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 	adapter.ApplyPolicyWarnings(w, r.Context(), a.db, artifactID, policyResult.Warnings)
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
