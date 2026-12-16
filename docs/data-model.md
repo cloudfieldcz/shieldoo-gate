@@ -63,12 +63,14 @@ In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
-SQLite PRAGMAs applied at startup:
+SQLite PRAGMAs applied to **every pooled connection**:
 ```sql
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 ```
+
+`foreign_keys` and `busy_timeout` are per-connection settings, and `database/sql` keeps a pool of connections, so running them once at startup would configure only one connection. `initSQLite` therefore opens the database through its own driver name, `sqlite3_gate`: the `mattn/go-sqlite3` driver registered with a `ConnectHook` that runs the three PRAGMAs on each new connection. The hook works with any `database.sqlite.path` form (a plain path, a `file:` URI with query parameters, `:memory:`), and it runs after the driver's DSN parameters, so a DSN such as `?_foreign_keys=off` cannot turn enforcement off. `journal_mode=WAL` persists in the database file; repeating it per connection is a no-op. Before this change (issue #410), only `foreign_keys` was actually missing on the other connections: the driver already sets `busy_timeout=5000` on every connection by default, while it leaves `foreign_keys` at SQLite's compiled-in default (off). The regression tests are in `internal/config/db_sqlite_pragmas_test.go`. The `audit_log` extension columns stay without foreign keys (see [`audit_log` (vuln-scan extensions)](#audit_log-vuln-scan-extensions)).
 
 ## Entity Relationship Diagram
 

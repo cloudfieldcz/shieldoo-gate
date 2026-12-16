@@ -10,7 +10,7 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	_ "github.com/lib/pq"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 	"github.com/rs/zerolog/log"
 )
 
@@ -235,23 +235,48 @@ func InitDB(cfg DatabaseConfig) (*GateDB, error) {
 	}
 }
 
+// sqliteDriverName is the database/sql driver used by initSQLite. It is the
+// mattn/go-sqlite3 driver with a ConnectHook that applies sqliteConnPragmas
+// to every new connection the pool opens.
+const sqliteDriverName = "sqlite3_gate"
+
+// sqliteConnPragmas are applied to every SQLite connection. foreign_keys and
+// busy_timeout are per-connection settings: executing them once through the
+// pool would configure a single connection only. journal_mode=WAL persists in
+// the database file, so repeating it is a cheap no-op (an in-memory database
+// reports "memory" and ignores it).
+var sqliteConnPragmas = []string{
+	"PRAGMA journal_mode=WAL",
+	"PRAGMA foreign_keys=ON",
+	"PRAGMA busy_timeout=5000",
+}
+
+func init() {
+	sql.Register(sqliteDriverName, &sqlite3.SQLiteDriver{ConnectHook: applySQLiteConnPragmas})
+	// sqlx does not know the custom driver name; give it SQLite's "?" bindvar.
+	sqlx.BindDriver(sqliteDriverName, sqlx.QUESTION)
+}
+
+// applySQLiteConnPragmas is the ConnectHook of sqliteDriverName.
+func applySQLiteConnPragmas(conn *sqlite3.SQLiteConn) error {
+	for _, pragma := range sqliteConnPragmas {
+		if _, err := conn.Exec(pragma, nil); err != nil {
+			return fmt.Errorf("config: setting sqlite pragma %q: %w", pragma, err)
+		}
+	}
+	return nil
+}
+
 func initSQLite(cfg SQLiteConfig) (*GateDB, error) {
-	db, err := sqlx.Open("sqlite3", cfg.Path)
+	db, err := sqlx.Open(sqliteDriverName, cfg.Path)
 	if err != nil {
 		return nil, fmt.Errorf("config: opening database %s: %w", cfg.Path, err)
 	}
-
-	// Set SQLite PRAGMAs
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA busy_timeout=5000",
-	}
-	for _, pragma := range pragmas {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("config: setting pragma %q: %w", pragma, err)
-		}
+	// Open is lazy: force the first connection so a bad path or a failing
+	// pragma surfaces here rather than on the first query.
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("config: connecting to database %s: %w", cfg.Path, err)
 	}
 
 	if err := runMigrations(db, sqliteMigrationFS, "migrations/sqlite"); err != nil {
