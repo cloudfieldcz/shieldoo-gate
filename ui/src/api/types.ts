@@ -138,7 +138,20 @@ interface OverrideInfo {
   expires_at?: string
 }
 
-export type ArtifactWithStatus = Artifact & { status: ArtifactStatus; licenses?: string[] }
+// Vulnerability-scan component whose latest SBOM lists the artifact (list endpoint only).
+export interface ArtifactComponentRef {
+  id: number
+  project_id: number
+  project_label: string
+  name: string
+  display_name?: string
+}
+
+export type ArtifactWithStatus = Artifact & {
+  status: ArtifactStatus
+  licenses?: string[]
+  components?: ArtifactComponentRef[]
+}
 export type ArtifactDetail = Artifact & { status: ArtifactStatus; scan_results: ScanResult[]; active_overrides: OverrideInfo[] }
 
 export interface DockerRepository {
