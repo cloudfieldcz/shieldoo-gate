@@ -27,6 +27,7 @@ import type {
   GlobalLicensePolicyView,
   GlobalLicensePolicyUpdate,
   ArtifactLicenses,
+  ReleaseArtifactRequest,
 } from './types'
 
 // Custom header asserting the request is same-origin. The backend CSRF guard accepts
@@ -80,8 +81,9 @@ export const artifactsApi = {
   quarantine: (id: string) =>
     api.post(`/artifacts/${encodeURIComponent(id)}/quarantine`).then((r) => r.data),
 
-  release: (id: string) =>
-    api.post(`/artifacts/${encodeURIComponent(id)}/release`).then((r) => r.data),
+  /** Per-project release (ADR-023): creates an ALLOW override for one project. */
+  release: (id: string, body: ReleaseArtifactRequest) =>
+    api.post(`/artifacts/${encodeURIComponent(id)}/release`, body).then((r) => r.data),
 
   delete: (id: string) =>
     api.delete(`/artifacts/${encodeURIComponent(id)}`).then((r) => r.data),
@@ -101,14 +103,23 @@ export const auditApi = {
 }
 
 export const overridesApi = {
-  list: (page = 1, perPage = 50, active?: boolean, ecosystem?: string, name?: string) =>
+  /** `project` filters by project label (exact match). */
+  list: (page = 1, perPage = 50, active?: boolean, ecosystem?: string, name?: string, project?: string) =>
     api
       .get<PaginatedResponse<PolicyOverride>>('/overrides', {
-        params: { page, per_page: perPage, active: active ? 'true' : undefined, ecosystem, name },
+        params: { page, per_page: perPage, active: active ? 'true' : undefined, ecosystem, name, project },
       })
       .then((r) => r.data),
 
-  create: (data: { ecosystem: string; name: string; version: string; scope: string; reason: string }) =>
+  create: (data: {
+    project_id: number
+    ecosystem: string
+    name: string
+    version: string
+    scope: string
+    kind?: 'allow' | 'deny'
+    reason: string
+  }) =>
     api.post('/overrides', data).then((r) => r.data),
 
   revoke: (id: number) =>

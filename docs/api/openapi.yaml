@@ -424,6 +424,7 @@ paths:
                   example: 3
                 reason:
                   type: string
+                  description: Stored as the override reason. Defaults to `manual release` when empty.
                   example: "False positive: safe package"
       responses:
         "200":
@@ -531,13 +532,26 @@ paths:
         - name: project_id
           in: query
           required: false
-          description: Filter by owning project
+          description: Filter by owning project id
           schema:
             type: integer
             format: int64
+        - name: project
+          in: query
+          required: false
+          description: |
+            Filter by owning project label (exact match). The admin UI uses it
+            for the `?project=<label>` filter of the Overrides page. Legacy
+            global rows have no label and never match.
+          schema:
+            type: string
+            example: team-a
       responses:
         "200":
-          description: Paginated list of policy overrides
+          description: |
+            Paginated list of policy overrides. Each row carries `project_label`.
+            Rows are ordered by ecosystem, name, project label and id; the same
+            package appears once per project that holds an override for it.
           content:
             application/json:
               schema:
@@ -2427,6 +2441,21 @@ components:
               type: array
               items:
                 $ref: "#/components/schemas/ScanResult"
+            used_by_projects:
+              type: array
+              description: |
+                Enabled projects that requested this artifact (from
+                `artifact_project_usage`), most recently used first, at most
+                100. The admin UI offers them first in the release dialog's
+                project picker.
+              items:
+                type: object
+                required: [id, label, display_name, last_used_at]
+                properties:
+                  id: { type: integer, format: int64, example: 3 }
+                  label: { type: string, example: team-a }
+                  display_name: { type: string, example: Team A }
+                  last_used_at: { type: string, format: date-time }
 
     ArtifactPage:
       type: object
@@ -2656,6 +2685,12 @@ components:
           format: int64
           description: Owning project. `null` marks a legacy global row, which never matches.
           example: 3
+        project_label:
+          type: string
+          description: |
+            Label of the owning project (list endpoint only). Empty for a
+            legacy global row.
+          example: team-a
         kind:
           type: string
           enum: [allow, deny]
@@ -2683,8 +2718,12 @@ components:
           example: "False positive: safe package"
         created_by:
           type: string
-          description: User ID or API key that created the override
-          example: admin
+          description: |
+            E-mail of the signed-in user who created the override, or `api`
+            when the request carried no e-mail (auth disabled, or the global
+            super-token, which has no e-mail). Rows copied by
+            migration 041 keep the author of their source row.
+          example: alice@example.com
         created_at:
           type: string
           format: date-time

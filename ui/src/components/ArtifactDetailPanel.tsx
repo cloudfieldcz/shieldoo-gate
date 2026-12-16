@@ -1,18 +1,14 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import axios from 'axios'
-import { artifactsApi, artifactLicensesApi } from '../api/client'
+import { artifactsApi, artifactLicensesApi, projectsApi } from '../api/client'
 import StatusBadge from './StatusBadge'
 import ScanResultCard from './ScanResultCard'
+import ReleaseDialog from './ReleaseDialog'
+import { OverrideReason, OverrideKindBadge } from './overrides/OverridesTable'
 import { X, RefreshCw, ShieldX, ShieldCheck, Trash2, FileText, Info } from 'lucide-react'
 import { formatBytes } from '../utils/format'
-
-// Mirrors the Go-side `isLicenseQuarantineReason` predicate. Keep in sync with
-// `licenseQuarantineReasonPrefix = "license policy:"` in license_reevaluation.go.
-function isLicenseQuarantine(reason: string | undefined): boolean {
-  if (!reason) return false
-  return reason.toLowerCase().startsWith('license policy:')
-}
+import { parseQuarantineReason } from '../utils/overrides'
 
 interface ArtifactDetailByIdProps {
   artifactId: string
@@ -32,6 +28,7 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
   const qc = useQueryClient()
   const [showScanHistory, setShowScanHistory] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [releaseOpen, setReleaseOpen] = useState(false)
 
   // When search props are provided, resolve the real artifact ID via list API.
   const searchQuery = useQuery({
@@ -42,6 +39,15 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
   })
 
   const resolvedId = artifactId ?? searchQuery.data?.data?.[0]?.id ?? null
+
+  // Labels for the active overrides' projects. The project registry may be off.
+  const projectsQuery = useQuery({
+    queryKey: ['projects'],
+    queryFn: () => projectsApi.list(),
+    retry: false,
+  })
+  const projectLabel = (id: number) =>
+    projectsQuery.data?.find((p) => p.id === id)?.label ?? `#${id}`
 
   const detailQuery = useQuery({
     queryKey: ['artifact-detail', resolvedId],
@@ -66,30 +72,6 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
     },
   })
 
-  const releaseMutation = useMutation({
-    mutationFn: (id: string) => artifactsApi.release(id),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['artifacts'] })
-      void qc.invalidateQueries({ queryKey: ['artifact-detail', resolvedId] })
-    },
-    onError: (e: unknown) => {
-      // The backend returns 409 with `{error, next_action}` for license-flavoured
-      // quarantines (see internal/api/artifacts.go: handleReleaseArtifact). The
-      // UI normally hides the Release button in that case; this is the belt-
-      // and-braces fallback if a stale page state slipped through.
-      if (axios.isAxiosError(e)) {
-        const data = e.response?.data as
-          | { error?: string; next_action?: { hint?: string } }
-          | undefined
-        if (data?.error === 'license_block_requires_project_scope' && data?.next_action?.hint) {
-          window.alert(`Cannot release globally: ${data.next_action.hint}`)
-          return
-        }
-      }
-      window.alert('Release failed: ' + (e instanceof Error ? e.message : 'unknown error'))
-    },
-  })
-
   const deleteMutation = useMutation({
     mutationFn: (id: string) => artifactsApi.delete(id),
     onSuccess: () => {
@@ -101,6 +83,7 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
 
   const detail = detailQuery.data
   const status = detail?.status?.status
+  const quarantine = parseQuarantineReason(detail?.status?.quarantine_reason)
   const isLoading = (search && searchQuery.isLoading) || (resolvedId && detailQuery.isLoading)
   const isError = (search && searchQuery.isError) || detailQuery.isError
   const noMatch = search && searchQuery.isSuccess && !resolvedId
@@ -178,10 +161,30 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
             <span className="text-gray-500">Status</span>
             <StatusBadge status={detail.status.status} />
           </div>
-          {detail.status.quarantine_reason && (
+          {status === 'QUARANTINED' && (
+            <div className="flex justify-between text-sm">
+              <span className="text-gray-500">Quarantine</span>
+              {quarantine.soft ? (
+                <span
+                  className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200"
+                  title="Soft quarantine: a project ALLOW override (Release) lets one project use it"
+                >
+                  soft
+                </span>
+              ) : (
+                <span
+                  className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-red-50 text-red-800 border border-red-200"
+                  title="Hard quarantine: blocks every project and cannot be released"
+                >
+                  hard
+                </span>
+              )}
+            </div>
+          )}
+          {quarantine.text && (
             <div className="text-sm">
               <span className="text-gray-500">Reason: </span>
-              <span className="text-red-700">{detail.status.quarantine_reason}</span>
+              <span className="text-red-700" data-testid="quarantine-reason">{quarantine.text}</span>
             </div>
           )}
           <div className="flex justify-between text-sm">
@@ -201,14 +204,29 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
             {detail.active_overrides.map((o) => (
               <div key={o.id} className="text-sm text-amber-900 space-y-1">
                 <div className="flex items-center justify-between">
-                  <span className="inline-block bg-amber-100 text-amber-800 text-xs font-medium px-2 py-0.5 rounded">
-                    {o.scope === 'package' ? 'All versions' : 'Exact version'}
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block bg-amber-100 text-amber-800 text-xs font-medium px-2 py-0.5 rounded">
+                      {o.scope === 'package' ? 'All versions' : 'Exact version'}
+                    </span>
+                    <OverrideKindBadge kind={o.kind} />
                   </span>
                   {o.created_by && (
                     <span className="text-xs text-amber-600">by {o.created_by}</span>
                   )}
                 </div>
-                {o.reason && <p className="text-xs text-amber-700">{o.reason}</p>}
+                {o.project_id != null && (
+                  <p className="text-xs text-amber-700">
+                    Project:{' '}
+                    <Link to={`/projects/${o.project_id}`} className="underline hover:text-amber-900">
+                      {projectLabel(o.project_id)}
+                    </Link>
+                  </p>
+                )}
+                {o.reason && (
+                  <p className="text-xs text-amber-700">
+                    <OverrideReason reason={o.reason} />
+                  </p>
+                )}
                 {o.expires_at && (
                   <p className="text-xs text-amber-600">Expires: {new Date(o.expires_at).toLocaleString()}</p>
                 )}
@@ -240,26 +258,21 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
           )}
 
           {status === 'QUARANTINED' &&
-            (isLicenseQuarantine(detail.status.quarantine_reason) ? (
-              // License-policy blocks are project-scoped: a global release has
-              // the wrong blast radius. Point the operator at Project Detail
-              // instead, where they can release for one project at a time.
-              <div className="flex items-start gap-1.5 px-3 py-1.5 text-xs rounded-md border border-amber-300 bg-amber-50 text-amber-900">
-                <Info className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
-                <span>
-                  Blocked by a project's license policy. Open the project to release
-                  for that project specifically.
-                </span>
-              </div>
-            ) : (
+            (quarantine.soft ? (
               <button
-                onClick={() => releaseMutation.mutate(resolvedId!)}
-                disabled={releaseMutation.isPending}
+                onClick={() => setReleaseOpen(true)}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-green-300 text-green-700 hover:bg-green-50 disabled:opacity-50"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
                 Release
               </button>
+            ) : (
+              // A hard quarantine blocks every project and cannot be released
+              // (ADR-023); the server answers 409 hard_quarantine.
+              <div className="flex items-start gap-1.5 px-3 py-1.5 text-xs rounded-md border border-red-200 bg-red-50 text-red-900">
+                <Info className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+                <span>Hard quarantine: blocks every project and cannot be released. Delete the artifact to re-fetch it.</span>
+              </div>
             ))}
 
           {!confirmDelete ? (
@@ -289,6 +302,20 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
             </div>
           )}
         </div>
+
+        {releaseOpen && (
+          <ReleaseDialog
+            artifact={{ id: detail.id, ecosystem: detail.ecosystem, name: detail.name, version: detail.version }}
+            usedByProjects={detail.used_by_projects}
+            onClose={() => setReleaseOpen(false)}
+            onReleased={() => {
+              setReleaseOpen(false)
+              void qc.invalidateQueries({ queryKey: ['artifacts'] })
+              void qc.invalidateQueries({ queryKey: ['artifact-detail', resolvedId] })
+              void qc.invalidateQueries({ queryKey: ['overrides'] })
+            }}
+          />
+        )}
 
         {/* Licenses (from SBOM) */}
         <LicensesSection artifactId={resolvedId!} />

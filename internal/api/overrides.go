@@ -47,7 +47,18 @@ func (req createOverrideRequest) validate() error {
 	return nil
 }
 
+// overrideListRow is one row of GET /api/v1/overrides: the override plus the
+// label of its project ("" for a legacy global row).
+type overrideListRow struct {
+	model.PolicyOverride
+	ProjectLabel string `db:"project_label" json:"project_label"`
+}
+
 // handleListOverrides handles GET /api/v1/overrides.
+//
+// Filters: active=true, ecosystem, name (substring), project_id, project
+// (exact project label). Each row carries project_label. The projects join is
+// on the primary key, so it never multiplies rows.
 func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 	page, perPage := parsePagination(r.URL.Query())
 	offset := (page - 1) * perPage
@@ -55,19 +66,20 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 	ecosystemFilter := r.URL.Query().Get("ecosystem")
 	nameFilter := r.URL.Query().Get("name")
 	projectFilter := r.URL.Query().Get("project_id")
+	projectLabelFilter := r.URL.Query().Get("project")
 
 	// Build WHERE clauses
 	var conditions []string
 	var countArgs []any
 	if activeOnly {
-		conditions = append(conditions, `revoked = FALSE`)
+		conditions = append(conditions, `po.revoked = FALSE`)
 	}
 	if ecosystemFilter != "" {
-		conditions = append(conditions, `ecosystem = ?`)
+		conditions = append(conditions, `po.ecosystem = ?`)
 		countArgs = append(countArgs, ecosystemFilter)
 	}
 	if nameFilter != "" {
-		conditions = append(conditions, `name LIKE ? ESCAPE '\'`)
+		conditions = append(conditions, `po.name LIKE ? ESCAPE '\'`)
 		countArgs = append(countArgs, "%"+escapeLike(nameFilter)+"%")
 	}
 	if projectFilter != "" {
@@ -76,24 +88,31 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid project_id")
 			return
 		}
-		conditions = append(conditions, `project_id = ?`)
+		conditions = append(conditions, `po.project_id = ?`)
 		countArgs = append(countArgs, pid)
+	}
+	if projectLabelFilter != "" {
+		conditions = append(conditions, `p.label = ?`)
+		countArgs = append(countArgs, projectLabelFilter)
 	}
 
 	where := ""
 	if len(conditions) > 0 {
 		where = ` WHERE ` + strings.Join(conditions, ` AND `)
 	}
+	from := ` FROM policy_overrides po LEFT JOIN projects p ON p.id = po.project_id`
 
 	var total int
-	countQuery := `SELECT COUNT(*) FROM policy_overrides` + where
+	countQuery := `SELECT COUNT(*)` + from + where
 	if err := s.db.QueryRowContext(r.Context(), countQuery, countArgs...).Scan(&total); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to count overrides")
 		return
 	}
 
-	query := `SELECT id, project_id, kind, ecosystem, name, version, scope, reason, created_by, created_at, expires_at, revoked, revoked_at
-	          FROM policy_overrides` + where + ` ORDER BY ecosystem ASC, name ASC LIMIT ? OFFSET ?`
+	query := `SELECT po.id, po.project_id, po.kind, po.ecosystem, po.name, po.version, po.scope, po.reason,
+	                 po.created_by, po.created_at, po.expires_at, po.revoked, po.revoked_at,
+	                 COALESCE(p.label, '') AS project_label` + from + where +
+		` ORDER BY po.ecosystem ASC, po.name ASC, project_label ASC, po.id ASC LIMIT ? OFFSET ?`
 	args := append(countArgs, perPage, offset)
 
 	rows, err := s.db.QueryxContext(r.Context(), query, args...)
@@ -103,9 +122,9 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	items := make([]model.PolicyOverride, 0, perPage)
+	items := make([]overrideListRow, 0, perPage)
 	for rows.Next() {
-		var row model.PolicyOverride
+		var row overrideListRow
 		if err := rows.StructScan(&row); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to scan override row")
 			return
@@ -123,6 +142,15 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 		PerPage: perPage,
 		Total:   total,
 	})
+}
+
+// overrideAuthor returns the e-mail of the signed-in user, or "api" for a
+// request without a user (auth disabled, or a token without an e-mail).
+func overrideAuthor(r *http.Request) string {
+	if email := userEmailFromRequest(r); email != "" {
+		return email
+	}
+	return "api"
 }
 
 // handleCreateOverride handles POST /api/v1/overrides. The body must name a
@@ -168,7 +196,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 
 	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
 		ProjectID: req.ProjectID, Ecosystem: req.Ecosystem, Name: req.Name, Version: version,
-		Scope: req.Scope, Kind: req.Kind, Reason: req.Reason, CreatedBy: "api", CreatedAt: now,
+		Scope: req.Scope, Kind: req.Kind, Reason: req.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")
@@ -344,7 +372,7 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 
 	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
 		ProjectID: body.ProjectID, Ecosystem: parts[0], Name: parts[1], Version: version,
-		Scope: body.Scope, Kind: "allow", Reason: body.Reason, CreatedBy: "api", CreatedAt: now,
+		Scope: body.Scope, Kind: "allow", Reason: body.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")

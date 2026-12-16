@@ -79,6 +79,11 @@ export interface RescanQuarantinedResponse {
 
 export interface PolicyOverride {
   id: number
+  /** Owning project; null only for a revoked legacy global row (ADR-023). */
+  project_id: number | null
+  /** Label of the owning project; empty for a legacy global row. */
+  project_label: string
+  kind: 'allow' | 'deny'
   ecosystem: string
   name: string
   version: string
@@ -131,6 +136,8 @@ export interface PaginatedResponse<T> {
 
 interface OverrideInfo {
   id: number
+  project_id: number | null
+  kind: 'allow' | 'deny'
   scope: 'version' | 'package'
   reason: string
   created_by: string
@@ -152,7 +159,27 @@ export type ArtifactWithStatus = Artifact & {
   licenses?: string[]
   components?: ArtifactComponentRef[]
 }
-export type ArtifactDetail = Artifact & { status: ArtifactStatus; scan_results: ScanResult[]; active_overrides: OverrideInfo[] }
+// A project that requested an artifact (artifact detail only), most recently used first.
+export interface ArtifactProjectUsage {
+  id: number
+  label: string
+  display_name: string
+  last_used_at: string
+}
+
+export type ArtifactDetail = Artifact & {
+  status: ArtifactStatus
+  scan_results: ScanResult[]
+  active_overrides: OverrideInfo[]
+  used_by_projects?: ArtifactProjectUsage[]
+}
+
+/** Body of POST /artifacts/{id}/release. */
+export interface ReleaseArtifactRequest {
+  project_id: number
+  /** Empty or omitted -> the server stores "manual release". */
+  reason?: string
+}
 
 export interface DockerRepository {
   id: number

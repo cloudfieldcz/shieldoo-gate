@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -434,17 +435,62 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		activeOverrides = append(activeOverrides, o)
 	}
 
+	usedBy, err := s.artifactUsedByProjects(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to query project usage")
+		return
+	}
+
 	resp := toArtifactResponse(row)
 	type detailResponse struct {
 		artifactResponse
-		ScanResults     []model.ScanResult    `json:"scan_results"`
+		ScanResults     []model.ScanResult     `json:"scan_results"`
 		ActiveOverrides []overrideInfoResponse `json:"active_overrides"`
+		UsedByProjects  []projectUsageResponse `json:"used_by_projects"`
 	}
 	writeJSON(w, http.StatusOK, detailResponse{
 		artifactResponse: resp,
 		ScanResults:      scanResults,
 		ActiveOverrides:  activeOverrides,
+		UsedByProjects:   usedBy,
 	})
+}
+
+// projectUsageResponse names a project that requested an artifact.
+type projectUsageResponse struct {
+	ID          int64     `json:"id" db:"id"`
+	Label       string    `json:"label" db:"label"`
+	DisplayName string    `json:"display_name" db:"display_name"`
+	LastUsedAt  time.Time `json:"last_used_at" db:"last_used_at"`
+}
+
+// artifactUsedByProjects returns the enabled projects that requested the
+// artifact, most recently used first (from artifact_project_usage). The release dialog
+// offers them first in its project picker.
+func (s *Server) artifactUsedByProjects(ctx context.Context, artifactID string) ([]projectUsageResponse, error) {
+	rows, err := s.db.QueryxContext(ctx,
+		`SELECT p.id, p.label, p.display_name, u.last_used_at
+		   FROM artifact_project_usage u
+		   JOIN projects p ON p.id = u.project_id
+		  WHERE u.artifact_id = ? AND p.enabled = TRUE
+		  ORDER BY u.last_used_at DESC, p.label ASC
+		  LIMIT 100`, artifactID)
+	if err != nil {
+		return nil, fmt.Errorf("querying project usage of %s: %w", artifactID, err)
+	}
+	defer rows.Close()
+	out := make([]projectUsageResponse, 0)
+	for rows.Next() {
+		var u projectUsageResponse
+		if err := rows.StructScan(&u); err != nil {
+			return nil, fmt.Errorf("scanning project usage of %s: %w", artifactID, err)
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating project usage of %s: %w", artifactID, err)
+	}
+	return out, nil
 }
 
 // handleGetArtifactScanResults handles GET /api/v1/artifacts/{id}/scan-results.
@@ -736,7 +782,7 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 	userEmail := userEmailFromRequest(r)
 	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
 		ProjectID: body.ProjectID, Ecosystem: artEcosystem, Name: artName, Version: overrideVersion,
-		Scope: overrideScope, Kind: "allow", Reason: body.Reason, CreatedBy: userEmail, CreatedAt: now,
+		Scope: overrideScope, Kind: "allow", Reason: body.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")
