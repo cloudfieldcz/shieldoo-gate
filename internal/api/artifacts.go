@@ -540,10 +540,10 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	defer tx.Rollback() //nolint:errcheck
 
 	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO artifact_status (artifact_id, status, quarantined_at)
-		 VALUES (?, 'QUARANTINED', ?)
-		 ON CONFLICT(artifact_id) DO UPDATE SET status='QUARANTINED', quarantined_at=excluded.quarantined_at`,
-		id, now)
+		`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at)
+		 VALUES (?, 'QUARANTINED', ?, ?)
+		 ON CONFLICT(artifact_id) DO UPDATE SET status='QUARANTINED', quarantine_reason=excluded.quarantine_reason, quarantined_at=excluded.quarantined_at`,
+		id, manualQuarantineReason, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to quarantine artifact")
 		return
@@ -552,8 +552,8 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	userEmail := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
-		 VALUES (?, 'QUARANTINED', ?, 'manual quarantine via API', ?)`,
-		now, id, userEmail)
+		 VALUES (?, 'QUARANTINED', ?, ?, ?)`,
+		now, id, manualQuarantineReason, userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -566,7 +566,7 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventQuarantined,
 		ArtifactID: id,
-		Reason:     "manual quarantine via API",
+		Reason:     manualQuarantineReason,
 		UserEmail:  userEmail,
 	})
 
@@ -576,16 +576,37 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// manualQuarantineReason marks an admin quarantine as hard (ADR-023).
+const manualQuarantineReason = model.HardQuarantinePrefixManual + " via API"
+
 // handleReleaseArtifact handles POST /api/v1/artifacts/{id}/release.
 //
-// License-block guard: if the artifact's current quarantine_reason matches
-// isLicenseQuarantineReason, the global release is refused with 409. License
-// decisions are project-scoped (project A may block GPL-3.0, project B may
-// allow it), so a global override has the wrong blast radius. The response
-// body's `next_action` points the operator at the per-project override flow.
+// Release is per project (ADR-023). The body must name a project:
+// {"project_id": N, "reason": "..."}. The handler creates a project ALLOW
+// override for the artifact and leaves the shared artifact_status unchanged,
+// so other projects stay blocked. A hard quarantine (integrity, tag
+// mutability, sandbox, manual) cannot be released: the handler returns 409.
 func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 	id := artifactID(r)
 	now := time.Now().UTC()
+
+	var body struct {
+		ProjectID int64  `json:"project_id"`
+		Reason    string `json:"reason"`
+	}
+	if r.ContentLength > 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if body.ProjectID <= 0 {
+		writeError(w, http.StatusBadRequest, errProjectRequired.Error())
+		return
+	}
+	if body.Reason == "" {
+		body.Reason = "manual release"
+	}
 
 	// Look up the artifact's canonical ecosystem, name, and version from the DB
 	// (not from the ID string, which uses sanitized names like "remix-run_router"
@@ -598,22 +619,23 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
+	if !s.requireProject(w, r, body.ProjectID) {
+		return
+	}
 
-	// License-block branch: refuse the global release with a project-scope hint.
-	// The caller is expected to open the project that pulled this artifact and
-	// release it from there via POST /api/v1/projects/{id}/overrides.
-	var quarReason sql.NullString
+	var (
+		curStatus  sql.NullString
+		quarReason sql.NullString
+	)
 	_ = s.db.QueryRowContext(r.Context(),
-		`SELECT quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
-	).Scan(&quarReason)
-	if quarReason.Valid && isLicenseQuarantineReason(quarReason.String) {
+		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
+	).Scan(&curStatus, &quarReason)
+	if curStatus.String == string(model.StatusQuarantined) && model.IsHardQuarantine(quarReason.String) {
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "license_block_requires_project_scope",
+			"error":  "hard_quarantine",
+			"reason": quarReason.String,
 			"next_action": map[string]string{
-				"type":     "release_per_project",
-				"endpoint": "/api/v1/projects/{id}/overrides",
-				"method":   "POST",
-				"hint":     "open the project that pulled this artifact and release from there",
+				"hint": "a hard quarantine blocks every project; rescan the artifact (POST /api/v1/artifacts/{id}/rescan) or delete it",
 			},
 		})
 		return
@@ -636,42 +658,21 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// Create policy override (unique index prevents duplicates for active overrides)
 	userEmail := userEmailFromRequest(r)
-	var overrideID int64
-	_, _ = tx.ExecContext(r.Context(),
-		`INSERT INTO policy_overrides (ecosystem, name, version, scope, reason, created_by, created_at, revoked)
-		 VALUES (?, ?, ?, ?, 'manual release', ?, ?, FALSE)
-		 ON CONFLICT DO NOTHING`,
-		artEcosystem, artName, overrideVersion, overrideScope, userEmail, now)
-	err = tx.QueryRowxContext(r.Context(),
-		`SELECT id FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND version = ? AND scope = ? AND revoked = FALSE`,
-		artEcosystem, artName, overrideVersion, overrideScope).Scan(&overrideID)
+	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
+		ProjectID: body.ProjectID, Ecosystem: artEcosystem, Name: artName, Version: overrideVersion,
+		Scope: overrideScope, Kind: "allow", Reason: body.Reason, CreatedBy: userEmail, CreatedAt: now,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")
 		return
 	}
 
+	reason := fmt.Sprintf("released for project %d, override #%d", body.ProjectID, overrideID)
 	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO artifact_status (artifact_id, status, released_at)
-		 VALUES (?, 'CLEAN', ?)
-		 ON CONFLICT(artifact_id) DO UPDATE SET
-		     status='CLEAN',
-		     released_at=excluded.released_at,
-		     quarantine_reason='',
-		     quarantined_at=NULL,
-		     rescan_due_at=NULL`,
-		id, now)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to release artifact")
-		return
-	}
-
-	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
-		 VALUES (?, 'RELEASED', ?, ?, ?)`,
-		now, id, fmt.Sprintf("manual release, override #%d", overrideID), userEmail)
+		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
+		 VALUES (?, 'RELEASED', ?, ?, ?, ?)`,
+		now, id, body.ProjectID, reason, userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -681,16 +682,23 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to commit transaction")
 		return
 	}
+	projectID := body.ProjectID
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventReleased,
 		ArtifactID: id,
-		Reason:     fmt.Sprintf("manual release, override #%d", overrideID),
+		ProjectID:  &projectID,
+		Reason:     reason,
 		UserEmail:  userEmail,
 	})
 
+	status := curStatus.String
+	if status == "" {
+		status = string(model.StatusPendingScan)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "CLEAN",
+		"status":      status,
 		"artifact_id": id,
+		"project_id":  body.ProjectID,
 		"override_id": overrideID,
 	})
 }

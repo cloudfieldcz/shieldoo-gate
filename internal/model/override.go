@@ -10,20 +10,23 @@ const (
 	ScopePackage OverrideScope = "package"
 )
 
-// PolicyOverride represents a user-created exception that allows an artifact
-// through the policy engine despite scanner findings.
+// PolicyOverride represents a user-created, project-scoped exception. Kind
+// "allow" lets an artifact through despite a block; kind "deny" blocks it.
+// ProjectID is nil only for legacy global rows, which never match (ADR-023).
 type PolicyOverride struct {
-	ID        int64          `db:"id" json:"id"`
-	Ecosystem string         `db:"ecosystem" json:"ecosystem"`
-	Name      string         `db:"name" json:"name"`
-	Version   string         `db:"version" json:"version"`
-	Scope     OverrideScope  `db:"scope" json:"scope"`
-	Reason    string         `db:"reason" json:"reason"`
-	CreatedBy string         `db:"created_by" json:"created_by"`
-	CreatedAt time.Time      `db:"created_at" json:"created_at"`
-	ExpiresAt *time.Time     `db:"expires_at" json:"expires_at,omitempty"`
-	Revoked   bool           `db:"revoked" json:"revoked"`
-	RevokedAt *time.Time     `db:"revoked_at" json:"revoked_at,omitempty"`
+	ID        int64         `db:"id" json:"id"`
+	ProjectID *int64        `db:"project_id" json:"project_id"`
+	Kind      string        `db:"kind" json:"kind"`
+	Ecosystem string        `db:"ecosystem" json:"ecosystem"`
+	Name      string        `db:"name" json:"name"`
+	Version   string        `db:"version" json:"version"`
+	Scope     OverrideScope `db:"scope" json:"scope"`
+	Reason    string        `db:"reason" json:"reason"`
+	CreatedBy string        `db:"created_by" json:"created_by"`
+	CreatedAt time.Time     `db:"created_at" json:"created_at"`
+	ExpiresAt *time.Time    `db:"expires_at" json:"expires_at,omitempty"`
+	Revoked   bool          `db:"revoked" json:"revoked"`
+	RevokedAt *time.Time    `db:"revoked_at" json:"revoked_at,omitempty"`
 }
 
 // Matches returns true if this override applies to the given artifact coordinates.
