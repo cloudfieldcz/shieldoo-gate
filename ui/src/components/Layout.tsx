@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import UserMenu from './UserMenu'
 import SidebarBadge from './vuln/SidebarBadge'
+import { useSessionKeepAlive } from '../api/sessionKeepAlive'
 
 const navItems = [
   { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, badge: false },
@@ -27,6 +28,7 @@ const navItems = [
 ]
 
 export default function Layout() {
+  useSessionKeepAlive()
   return (
     <div className="flex h-screen bg-gray-50">
       {/* Sidebar */}

@@ -143,6 +143,8 @@ export const userApi = {
   me: () => authApi.get<UserInfo>('/auth/userinfo').then((r) => r.data),
   logout: () =>
     authApi.post<{ status: string; logout_url?: string }>('/auth/logout'),
+  /** Slides the session idle expiry (capped server-side at the absolute lifetime). */
+  refreshSession: () => authApi.post<{ status: string }>('/auth/refresh'),
 }
 
 export const apiKeysApi = {
