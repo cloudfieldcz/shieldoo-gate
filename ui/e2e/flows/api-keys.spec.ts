@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 
-// Editing API keys on /profile. The gate under test runs without auth, where the
+// Editing API keys and regenerating their tokens on /profile. The gate under test runs without auth, where the
 // /api-keys routes are not registered, so this spec mocks them with page.route and
 // covers only the UI's side: what it shows and what it sends. The server side is
 // covered by the Go tests in internal/api.
@@ -11,11 +11,19 @@ const KEYS = [
   { id: 2, name: 'retired', scopes: 'proxy:fetch', enabled: false },
 ].map((k) => ({ ...k, owner_email: 'user@example.com', created_at: '2026-01-01T00:00:00Z' }))
 
+// Obviously fake: CI uploads traces of failed runs.
+const FAKE_TOKEN = 'sgw_FAKE-not-a-real-token'
+
 type MockServer = {
   keys: typeof KEYS
   listStatus: number
+  listRequests: number
   patchReply: { status: number; json: object }
   patches: { path: string; body: unknown }[]
+  regenerateReply: { status: number; json: object }
+  /** Awaited before the regenerate reply is sent, to keep the request pending. */
+  regenerateGate: Promise<void>
+  regenerations: string[]
 }
 
 /** Mocks the key endpoints. Tests change the returned state to simulate edits made elsewhere. */
@@ -23,12 +31,18 @@ async function mockAPIKeys(page: Page): Promise<MockServer> {
   const server: MockServer = {
     keys: structuredClone(KEYS),
     listStatus: 200,
+    listRequests: 0,
     patchReply: { status: 200, json: KEYS[0] },
     patches: [],
+    // The scopes differ from the cached row on purpose: the server's answer must be shown.
+    regenerateReply: { status: 200, json: { ...KEYS[0], scopes: ['proxy:fetch', 'admin:read'], token: FAKE_TOKEN } },
+    regenerateGate: Promise.resolve(),
+    regenerations: [],
   }
   await page.route('**/api/v1/api-keys**', async (route) => {
     const req = route.request()
     if (req.method() === 'GET') {
+      server.listRequests++
       return server.listStatus === 200
         ? route.fulfill({ json: server.keys })
         : route.fulfill({ status: server.listStatus, json: { error: 'failed to list keys' } })
@@ -36,6 +50,11 @@ async function mockAPIKeys(page: Page): Promise<MockServer> {
     if (req.method() === 'PATCH') {
       server.patches.push({ path: new URL(req.url()).pathname, body: req.postDataJSON() })
       return route.fulfill(server.patchReply)
+    }
+    if (req.method() === 'POST' && req.url().endsWith('/regenerate')) {
+      server.regenerations.push(new URL(req.url()).pathname)
+      await server.regenerateGate
+      return route.fulfill(server.regenerateReply)
     }
     return route.abort()
   })
@@ -100,11 +119,12 @@ test('toggling one scope keeps keys:manage', async ({ page }) => {
   ])
 })
 
-test('revoked rows have no edit button', async ({ page }) => {
+test('revoked rows have no edit or regenerate button', async ({ page }) => {
   await mockAPIKeys(page)
   await page.goto('/profile')
 
   await expect(keyRow(page, 'deploy').getByRole('button', { name: 'Edit key' })).toBeVisible()
+  await expect(keyRow(page, 'deploy').getByRole('button', { name: 'Regenerate token' })).toBeVisible()
   await expect(keyRow(page, 'retired')).toContainText('Revoked')
   await expect(keyRow(page, 'retired').getByRole('button')).toHaveCount(0)
 })
@@ -240,11 +260,15 @@ test('row actions are disabled while a dialog is open', async ({ page }) => {
   const dialog = await openEditor(page, 'ci')
   const actions = keyRow(page, 'deploy').getByRole('button')
 
-  await expect(actions).toHaveCount(2)
+  await expect(actions).toHaveCount(3)
   for (const action of await actions.all()) await expect(action).toBeDisabled()
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   for (const action of await actions.all()) await expect(action).toBeEnabled()
+
+  await keyRow(page, 'ci').getByRole('button', { name: 'Regenerate token' }).click()
+  for (const action of await actions.all()) await expect(action).toBeDisabled()
+  await page.keyboard.press('Escape')
 
   await keyRow(page, 'ci').getByRole('button', { name: 'Revoke key' }).click()
   for (const action of await actions.all()) await expect(action).toBeDisabled()
@@ -278,4 +302,102 @@ test('scope help texts fit inside their boxes', async ({ page }) => {
     labels.filter((l) => l.scrollWidth > l.clientWidth).map((l) => l.textContent),
   )
   expect(overflowing).toEqual([])
+})
+
+async function openRegenerate(page: Page, name: string) {
+  await page.goto('/profile')
+  await keyRow(page, name).getByRole('button', { name: 'Regenerate token' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Regenerate token' })
+  await expect(dialog).toBeVisible()
+  return dialog
+}
+
+const tokenDialog = (page: Page) => page.getByRole('dialog', { name: 'New token for "ci"' })
+
+test('regenerate asks for confirmation, then shows the new token once', async ({ page }) => {
+  const server = await mockAPIKeys(page)
+  const confirm = await openRegenerate(page, 'ci')
+
+  await expect(confirm).toContainText('the current one stops working immediately')
+  await expect(confirm.getByRole('alert')).toContainText('This key holds keys:manage')
+  expect(server.regenerations).toEqual([])
+  await confirm.getByRole('button', { name: 'Regenerate token' }).click()
+
+  const shown = tokenDialog(page)
+  await expect(shown.getByText(FAKE_TOKEN, { exact: true })).toBeVisible()
+  await expect(shown).toContainText('The previous token no longer works')
+  // The scopes come from the response, not from the cached row.
+  await expect(shown.getByText('admin:read', { exact: true })).toBeVisible()
+  await expect(shown.getByText('keys:manage', { exact: true })).toHaveCount(0)
+  expect(server.regenerations).toEqual(['/api/v1/api-keys/3/regenerate'])
+
+  // The list is refreshed only once the token is no longer needed on screen.
+  const listRequests = server.listRequests
+  await page.waitForTimeout(300)
+  expect(server.listRequests).toBe(listRequests)
+  await shown.getByRole('button', { name: 'I have copied this token' }).click()
+  await expect(shown).toBeHidden()
+  await expect(page.getByText(FAKE_TOKEN)).toHaveCount(0)
+  await expect.poll(() => server.listRequests).toBe(listRequests + 1)
+})
+
+test('cancelling the regenerate confirmation sends nothing', async ({ page }) => {
+  const server = await mockAPIKeys(page)
+  const confirm = await openRegenerate(page, 'deploy')
+
+  await expect(confirm.getByRole('alert')).toHaveCount(0)
+  await confirm.getByRole('button', { name: 'Cancel' }).click()
+  await expect(confirm).toBeHidden()
+
+  await keyRow(page, 'deploy').getByRole('button', { name: 'Regenerate token' }).click()
+  await expect(confirm).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(confirm).toBeHidden()
+  expect(server.regenerations).toEqual([])
+})
+
+test('a regenerate 409 shows the server error and no token', async ({ page }) => {
+  const server = await mockAPIKeys(page)
+  server.regenerateReply = { status: 409, json: { error: 'revoked keys cannot be regenerated' } }
+  const confirm = await openRegenerate(page, 'deploy')
+  changeKeyElsewhere(server, 'deploy', { enabled: false })
+  await confirm.getByRole('button', { name: 'Regenerate token' }).click()
+
+  await expect(confirm.getByRole('alert')).toContainText('revoked keys cannot be regenerated')
+  await expect(confirm.getByRole('button', { name: 'Regenerate token' })).toBeDisabled()
+  await expect(page.getByRole('dialog', { name: /New token/ })).toHaveCount(0)
+  await expect(keyRow(page, 'deploy')).toContainText('Revoked')
+  await confirm.getByRole('button', { name: 'Cancel' }).click()
+  await expect(confirm).toBeHidden()
+})
+
+test('a pending regeneration cannot be dismissed and the token is shown once', async ({ page }) => {
+  const server = await mockAPIKeys(page)
+  let reply = () => {}
+  server.regenerateGate = new Promise((resolve) => { reply = resolve })
+  const confirm = await openRegenerate(page, 'ci')
+
+  // Two clicks in one task, before the button can be rendered as disabled.
+  await confirm.getByRole('button', { name: 'Regenerate token' }).evaluate((b: HTMLButtonElement) => { b.click(); b.click() })
+  await expect(confirm.getByRole('button', { name: 'Regenerating…' })).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(confirm.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+  await confirm.getByRole('button', { name: 'Cancel' }).click({ force: true })
+  await expect(confirm).toBeVisible()
+
+  reply()
+  await expect(tokenDialog(page).getByText(FAKE_TOKEN, { exact: true })).toHaveCount(1)
+  await expect(page.getByRole('dialog')).toHaveCount(1)
+  expect(server.regenerations).toHaveLength(1)
+})
+
+test('the token dialog cannot be dismissed with Escape', async ({ page }) => {
+  await mockAPIKeys(page)
+  const confirm = await openRegenerate(page, 'ci')
+  await confirm.getByRole('button', { name: 'Regenerate token' }).click()
+  await expect(tokenDialog(page)).toBeVisible()
+
+  await page.keyboard.press('Escape')
+  await page.waitForTimeout(200)
+  await expect(tokenDialog(page).getByText(FAKE_TOKEN, { exact: true })).toBeVisible()
 })
