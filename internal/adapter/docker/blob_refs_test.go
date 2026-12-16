@@ -55,18 +55,18 @@ func TestBlobRefs_RecordAndCheck(t *testing.T) {
 	}
 
 	// Clean manifest → layer servable.
-	ok, err := docker.BlobServable(context.Background(), db, repoID, "sha256:layer1")
+	ok, err := docker.BlobServable(context.Background(), db, nil, repoID, "sha256:layer1")
 	if err != nil || !ok {
 		t.Fatalf("BlobServable clean = %v, %v; want true", ok, err)
 	}
 	// Unknown blob → not servable.
-	ok, _ = docker.BlobServable(context.Background(), db, repoID, "sha256:nope")
+	ok, _ = docker.BlobServable(context.Background(), db, nil, repoID, "sha256:nope")
 	if ok {
 		t.Fatal("unknown blob must not be servable")
 	}
 	// Quarantine the manifest → its layers no longer servable.
 	mustQuarantine(t, db, "docker:internal_app:1.0")
-	ok, _ = docker.BlobServable(context.Background(), db, repoID, "sha256:layer1")
+	ok, _ = docker.BlobServable(context.Background(), db, nil, repoID, "sha256:layer1")
 	if ok {
 		t.Fatal("layer of quarantined manifest must not be servable")
 	}

@@ -727,7 +727,7 @@ Sidecar table that holds parsed Docker/OCI manifest metadata 1:1 with `artifacts
 
 ### `docker_blob_refs`
 
-Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's quarantine status with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
+Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
 
 | Column | Type | Description |
 |---|---|---|
