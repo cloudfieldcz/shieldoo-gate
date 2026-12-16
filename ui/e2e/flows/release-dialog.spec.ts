@@ -64,6 +64,8 @@ async function mockGate(page: Page): Promise<MockServer> {
     }
     if (path === `/api/v1/artifacts/${ARTIFACT_ID}/release` && req.method() === 'POST') {
       server.releases.push(req.postDataJSON())
+      // A 409 means the artifact became hard-quarantined meanwhile.
+      if (server.releaseReply.status === 409) server.reason = 'threat feed: known malicious'
       return route.fulfill(server.releaseReply)
     }
     if (path === `/api/v1/artifacts/${ARTIFACT_ID}/licenses`) {
@@ -151,6 +153,11 @@ test('409 hard_quarantine is shown in the dialog', async ({ page }) => {
   await expect(dialog.getByRole('alert')).toContainText('hard quarantine')
   await expect(dialog.getByRole('alert')).toContainText('cannot be released')
   await expect(dialog).toBeVisible()
+
+  // The panel behind the dialog refetches and drops the soft badge.
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page.getByText('hard', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Release' })).toHaveCount(0)
 })
 
 test('hard quarantine offers no Release button', async ({ page }) => {

@@ -464,15 +464,15 @@ type projectUsageResponse struct {
 	LastUsedAt  time.Time `json:"last_used_at" db:"last_used_at"`
 }
 
-// artifactUsedByProjects returns the projects that requested the artifact,
-// most recently used first (from artifact_project_usage). The release dialog
+// artifactUsedByProjects returns the enabled projects that requested the
+// artifact, most recently used first (from artifact_project_usage). The release dialog
 // offers them first in its project picker.
 func (s *Server) artifactUsedByProjects(ctx context.Context, artifactID string) ([]projectUsageResponse, error) {
 	rows, err := s.db.QueryxContext(ctx,
 		`SELECT p.id, p.label, p.display_name, u.last_used_at
 		   FROM artifact_project_usage u
 		   JOIN projects p ON p.id = u.project_id
-		  WHERE u.artifact_id = ?
+		  WHERE u.artifact_id = ? AND p.enabled = TRUE
 		  ORDER BY u.last_used_at DESC, p.label ASC
 		  LIMIT 100`, artifactID)
 	if err != nil {

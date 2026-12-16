@@ -212,3 +212,28 @@ func TestHandleGetArtifact_NoUsage_ReturnsEmptyUsedByProjects(t *testing.T) {
 	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &body))
 	assert.Equal(t, []any{}, body["used_by_projects"])
 }
+
+func TestHandleGetArtifact_DisabledProjectUsage_OmittedFromUsedByProjects(t *testing.T) {
+	srv, db := newTestServer(t)
+	a := insertProjectRow(t, db, "team-a")
+	off := insertProjectRow(t, db, "team-off")
+	_, err := db.Exec(`UPDATE projects SET enabled = 0 WHERE id = ?`, off)
+	require.NoError(t, err)
+	insertTestArtifact(t, db, "pypi:requests:2.32.3", "pypi", "requests", "2.32.3")
+	now := time.Now().UTC()
+	_, err = db.Exec(`INSERT INTO artifact_project_usage (artifact_id, project_id, first_used_at, last_used_at, use_count)
+		VALUES ('pypi:requests:2.32.3', ?, ?, ?, 1), ('pypi:requests:2.32.3', ?, ?, ?, 1)`,
+		a, now, now, off, now, now.Add(time.Minute))
+	require.NoError(t, err)
+
+	resp := doJSON(t, srv, http.MethodGet, "/api/v1/artifacts/pypi:requests:2.32.3", nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	var body struct {
+		UsedByProjects []struct {
+			Label string `json:"label"`
+		} `json:"used_by_projects"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &body))
+	require.Len(t, body.UsedByProjects, 1)
+	assert.Equal(t, "team-a", body.UsedByProjects[0].Label)
+}

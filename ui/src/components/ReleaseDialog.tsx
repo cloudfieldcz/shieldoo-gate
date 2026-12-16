@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 import { X } from 'lucide-react'
 import { artifactsApi, projectsApi } from '../api/client'
@@ -42,6 +42,7 @@ function releaseErrorMessage(e: unknown): string {
 export default function ReleaseDialog({ artifact, usedByProjects = [], onClose, onReleased }: Props) {
   const [projectId, setProjectId] = useState('')
   const [reason, setReason] = useState('')
+  const qc = useQueryClient()
 
   const projectsQuery = useQuery({
     queryKey: ['projects'],
@@ -60,6 +61,14 @@ export default function ReleaseDialog({ artifact, usedByProjects = [], onClose, 
         reason: reason.trim() || DEFAULT_RELEASE_REASON,
       }),
     onSuccess: onReleased,
+    onError: (e) => {
+      // A 409 means the status changed to a hard quarantine since the panel
+      // loaded: refresh it so it stops offering Release.
+      if (axios.isAxiosError(e) && e.response?.status === 409) {
+        void qc.invalidateQueries({ queryKey: ['artifact-detail', artifact.id] })
+        void qc.invalidateQueries({ queryKey: ['artifacts'] })
+      }
+    },
   })
 
   const label = (p: { label: string; display_name: string }) =>

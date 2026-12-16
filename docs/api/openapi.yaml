@@ -2444,7 +2444,7 @@ components:
             used_by_projects:
               type: array
               description: |
-                Projects that requested this artifact (from
+                Enabled projects that requested this artifact (from
                 `artifact_project_usage`), most recently used first, at most
                 100. The admin UI offers them first in the release dialog's
                 project picker.
@@ -2720,7 +2720,8 @@ components:
           type: string
           description: |
             E-mail of the signed-in user who created the override, or `api`
-            when the request carried no user (auth disabled). Rows copied by
+            when the request carried no e-mail (auth disabled, or the global
+            super-token, which has no e-mail). Rows copied by
             migration 041 keep the author of their source row.
           example: alice@example.com
         created_at:
