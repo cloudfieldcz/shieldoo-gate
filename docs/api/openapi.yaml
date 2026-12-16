@@ -1513,8 +1513,10 @@ paths:
         `created_at DESC, id DESC`. Both active and revoked rows are included so
         the audit-trail panel on Project Detail can render history.
 
-        Backs the **Project license overrides** panel on Project Detail (see
-        [ADR-008](../adr/ADR-008-license-overrides-per-project.md)).
+        Each row carries `components`: the enabled components of this project
+        whose latest SBOM lists the overridden package (one batch lookup per
+        response). The Project Detail **Overrides** tab reads
+        `GET /projects/{id}/exceptions` instead, which adds the CVE ignores.
 
         `auto_added=true` returns only rows that migration 041 copied into this
         project (their `reason` ends with
@@ -1572,6 +1574,29 @@ paths:
         "400": { description: Invalid request body }
         "404": { description: Project not found }
         "409": { description: Duplicate active override }
+
+  /api/v1/projects/{id}/exceptions:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: integer, format: int64 } }
+    get:
+      summary: List every active exception of a project
+      operationId: getProjectExceptions
+      tags: [projects, overrides]
+      description: |
+        Backs the **Overrides** tab of Project Detail. Returns, in one
+        response, the project's non-revoked policy overrides (each with the
+        components that pull the package in) and the active CVE ignores of
+        all its components. CVE ignores stay per component and are read-only
+        here; manage them under `/vulnerabilities/components/{id}/ignores`.
+        A constant number of queries, no per-row lookups.
+      responses:
+        "200":
+          description: Active exceptions of the project
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProjectExceptions" }
+        "400": { description: Invalid project id }
+        "404": { description: Project not found }
 
   /api/v1/projects/{id}/overrides/{overrideId}/revoke:
     parameters:
@@ -2691,6 +2716,19 @@ components:
             Label of the owning project (list endpoint only). Empty for a
             legacy global row.
           example: team-a
+        components:
+          type: array
+          description: |
+            List endpoint only. Enabled components of the owning project whose
+            latest SBOM scan lists the overridden package (any version for a
+            package-scope override, the exact version for a version-scope
+            override). Always an array; empty when the project has no
+            vulnerability scan, for docker packages (no purl mapping) and for
+            legacy global rows. Informational only — overrides stay per
+            project, and a new component with the same dependency uses the
+            project override automatically.
+          items:
+            $ref: "#/components/schemas/ArtifactComponentRef"
         kind:
           type: string
           enum: [allow, deny]
@@ -2803,6 +2841,47 @@ components:
         expires_at: { type: [string, "null"], format: date-time }
         revoked:    { type: boolean }
         revoked_at: { type: [string, "null"], format: date-time }
+        components:
+          type: array
+          description: |
+            List responses only (`GET /projects/{id}/overrides` and
+            `GET /projects/{id}/exceptions`). Enabled components of this
+            project whose latest SBOM scan lists the overridden package.
+            Always an array; empty without a vulnerability scan.
+          items: { $ref: "#/components/schemas/ArtifactComponentRef" }
+
+    ProjectCVEIgnore:
+      type: object
+      description: An active CVE ignore of one of the project's components (read-only here).
+      required: [id, component_id, component_name, component_enabled, cve_id, package_name, reason, created_by_email, created_at]
+      properties:
+        id:                     { type: integer, format: int64 }
+        component_id:           { type: integer, format: int64, description: "Link target: /vulnerabilities/components/{component_id} in the UI" }
+        component_name:         { type: string }
+        component_display_name: { type: string }
+        component_enabled:      { type: boolean, description: "False for a disabled component; its ignores are listed, marked, not hidden" }
+        cve_id:                 { type: string, example: CVE-2024-0001 }
+        package_name:           { type: string }
+        package_version:        { type: string, description: Empty for a per-package ignore }
+        reason:                 { type: string }
+        created_by_email:       { type: string }
+        created_at:             { type: string, format: date-time }
+        expires_at:             { type: [string, "null"], format: date-time }
+
+    ProjectExceptions:
+      type: object
+      required: [project_id, project_label, overrides, cve_ignores]
+      properties:
+        project_id:    { type: integer, format: int64 }
+        project_label: { type: string }
+        overrides:
+          type: array
+          description: Non-revoked policy overrides of the project, newest first (expired rows included; check `expires_at`).
+          items: { $ref: "#/components/schemas/ProjectOverride" }
+        cve_ignores:
+          type: array
+          description: Active (not revoked) CVE ignores of every component of the project (disabled components included, flagged by `component_enabled`), ordered by component name and CVE id.
+          items: { $ref: "#/components/schemas/ProjectCVEIgnore" }
 
     PolicyOverridePage:
       type: object

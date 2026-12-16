@@ -83,7 +83,11 @@ not leave recipients on the shared default project. [`flows/overrides.spec.ts`](
 [`flows/release-dialog.spec.ts`](../../ui/e2e/flows/release-dialog.spec.ts) (per-project release:
 project required, reason sent, 409 `hard_quarantine` message) mock the override, project and
 artifact endpoints, because the open API cannot produce quarantined artifacts, author e-mails or
-migration 041 markers. Mocked tokens must be obviously fake, because
+migration 041 markers. [`flows/project-overrides.spec.ts`](../../ui/e2e/flows/project-overrides.spec.ts)
+(Project Detail Overrides tab: ecosystem groups collapse/expand, revoke dialog sends the POST and
+the list refreshes, read-only CVE ignores with a component link, Components column on both the tab
+and the Overrides page) mocks `/projects/{id}/exceptions` and the revoke endpoint for the same
+reason: component SBOM inventories and CVE ignores need a scan-upload token. Mocked tokens must be obviously fake, because
 CI uploads the traces of failed runs. Use this pattern only when the real
 endpoint is unreachable here, and cover the server side with Go tests: a mock does not
 notice when the API contract changes.

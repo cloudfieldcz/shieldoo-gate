@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
@@ -34,19 +36,22 @@ type projectOverrideRevokeRequest struct {
 
 // projectOverrideResponse mirrors a single policy_overrides row in the API surface.
 type projectOverrideResponse struct {
-	ID         int64      `json:"id"`
-	ProjectID  int64      `json:"project_id"`
-	Ecosystem  string     `json:"ecosystem"`
-	Name       string     `json:"name"`
-	Version    string     `json:"version,omitempty"`
-	Scope      string     `json:"scope"`
-	Kind       string     `json:"kind"`
-	Reason     string     `json:"reason"`
-	CreatedBy  string     `json:"created_by"`
-	CreatedAt  time.Time  `json:"created_at"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	Revoked    bool       `json:"revoked"`
-	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	ID        int64      `json:"id"`
+	ProjectID int64      `json:"project_id"`
+	Ecosystem string     `json:"ecosystem"`
+	Name      string     `json:"name"`
+	Version   string     `json:"version,omitempty"`
+	Scope     string     `json:"scope"`
+	Kind      string     `json:"kind"`
+	Reason    string     `json:"reason"`
+	CreatedBy string     `json:"created_by"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Revoked   bool       `json:"revoked"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	// Components of this project whose latest SBOM lists the overridden
+	// package (informational; empty without a vulnerability scan).
+	Components []component.ComponentRef `json:"components"`
 }
 
 // AutoAddedOverrideReasonMarker is the suffix migration 041 appends to the
@@ -91,6 +96,20 @@ func (s *Server) handleListProjectOverrides(w http.ResponseWriter, r *http.Reque
 		autoAdded = parsed
 	}
 
+	out, err := s.queryProjectOverrides(r.Context(), projectID, autoAdded, false)
+	if err != nil {
+		log.Error().Err(err).Int64("project_id", projectID).Msg("api: list project overrides failed")
+		writeError(w, http.StatusInternalServerError, "failed to list overrides")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+// queryProjectOverrides loads a project's overrides, newest first, with the
+// components that pull each package in (one batch lookup). autoAdded keeps
+// only migration 041 copies; activeOnly drops revoked rows.
+func (s *Server) queryProjectOverrides(ctx context.Context, projectID int64, autoAdded, activeOnly bool) ([]projectOverrideResponse, error) {
 	query := `SELECT id, project_id, ecosystem, name, version, scope, kind, reason,
 		        created_by, created_at, expires_at, revoked, revoked_at
 		   FROM policy_overrides
@@ -100,11 +119,12 @@ func (s *Server) handleListProjectOverrides(w http.ResponseWriter, r *http.Reque
 		query += ` AND reason LIKE ? ESCAPE '\'`
 		args = append(args, "%"+escapeLike(AutoAddedOverrideReasonMarker))
 	}
-	rows, err := s.db.QueryxContext(r.Context(), query+` ORDER BY created_at DESC, id DESC`, args...)
+	if activeOnly {
+		query += ` AND revoked = FALSE`
+	}
+	rows, err := s.db.QueryxContext(ctx, query+` ORDER BY created_at DESC, id DESC`, args...)
 	if err != nil {
-		log.Error().Err(err).Int64("project_id", projectID).Msg("api: list project overrides failed")
-		writeError(w, http.StatusInternalServerError, "failed to list overrides")
-		return
+		return nil, fmt.Errorf("listing project overrides: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck
 
@@ -121,9 +141,7 @@ func (s *Server) handleListProjectOverrides(w http.ResponseWriter, r *http.Reque
 			&po.ID, &projectIDc, &po.Ecosystem, &po.Name, &version, &po.Scope, &po.Kind, &po.Reason,
 			&po.CreatedBy, &po.CreatedAt, &expiresAt, &po.Revoked, &revokedAt,
 		); err != nil {
-			log.Error().Err(err).Msg("api: scan project override row failed")
-			writeError(w, http.StatusInternalServerError, "failed to scan override")
-			return
+			return nil, fmt.Errorf("scanning project override: %w", err)
 		}
 		if projectIDc.Valid {
 			po.ProjectID = projectIDc.Int64
@@ -142,12 +160,18 @@ func (s *Server) handleListProjectOverrides(w http.ResponseWriter, r *http.Reque
 		out = append(out, po)
 	}
 	if err := rows.Err(); err != nil {
-		log.Error().Err(err).Msg("api: iterate project overrides failed")
-		writeError(w, http.StatusInternalServerError, "failed to iterate overrides")
-		return
+		return nil, fmt.Errorf("iterating project overrides: %w", err)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+	targets := make([]overrideTarget, len(out))
+	for i := range out {
+		pid := out[i].ProjectID
+		targets[i] = overrideTarget{ProjectID: &pid, Ecosystem: out[i].Ecosystem, Name: out[i].Name, Version: out[i].Version, Scope: out[i].Scope}
+	}
+	for i, comps := range s.componentsForOverrides(ctx, targets) {
+		out[i].Components = comps
+	}
+	return out, nil
 }
 
 // handleCreateProjectOverride writes a new per-project policy override.

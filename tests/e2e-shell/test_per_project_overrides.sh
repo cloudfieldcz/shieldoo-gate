@@ -194,6 +194,32 @@ test_per_project_overrides() {
         '[.data[] | select(.project_id == null and (.name == "requestes" or .name == "six" or .name == "docker_io_library_nginxx" or .name == "ghcr_io_jitesoft_alpine"))] | length' 2>/dev/null || echo "?")
     assert_eq "Per-project overrides: no global override rows were created" "0" "$global_rows"
 
+    # Project Overrides tab data (#387, #392): A lists its own rows with a
+    # components array; B lists none of them.
+    if [ "${#created_ids[@]}" -gt 0 ]; then
+        local ids_json first_id
+        ids_json=$(printf '%s\n' "${created_ids[@]}" | jq -sc 'map(tonumber)')
+        first_id="${created_ids[0]}"
+        assert_eq "Exceptions: project A lists every override it owns" "${#created_ids[@]}" \
+            "$(api_jq "/api/v1/projects/${pid_a}/exceptions" \
+                "[.overrides[] | select(.id as \$i | ${ids_json} | index(\$i))] | length" 2>/dev/null || echo "?")"
+        assert_eq "Exceptions: every override carries a components array" "true" \
+            "$(api_jq "/api/v1/projects/${pid_a}/exceptions" \
+                '[.overrides[] | (.components | type) == "array"] | all' 2>/dev/null || echo "?")"
+        assert_eq "Exceptions: cve_ignores is an array" "array" \
+            "$(api_jq "/api/v1/projects/${pid_a}/exceptions" '.cve_ignores | type' 2>/dev/null || echo "?")"
+        assert_eq "Exceptions: project B does not see A's overrides" "0" \
+            "$(api_jq "/api/v1/projects/${pid_b}/exceptions" \
+                "[.overrides[] | select(.id as \$i | ${ids_json} | index(\$i))] | length" 2>/dev/null || echo "?")"
+
+        # Revoke one row through the project endpoint: it leaves the tab.
+        admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/projects/${pid_a}/overrides/${first_id}/revoke" \
+            -H "Content-Type: application/json" -d '{"reason":"e2e revoke from tab"}' >/dev/null 2>&1 || true
+        assert_eq "Exceptions: a revoked override leaves project A's list" "0" \
+            "$(api_jq "/api/v1/projects/${pid_a}/exceptions" \
+                "[.overrides[] | select(.id == ${first_id})] | length" 2>/dev/null || echo "?")"
+    fi
+
     # Cleanup: revoke what this test created.
     for id in "${created_ids[@]}"; do
         admin_curl -sf -X DELETE "${E2E_ADMIN_URL}/api/v1/overrides/${id}" >/dev/null 2>&1 || true

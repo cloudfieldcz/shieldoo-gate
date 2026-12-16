@@ -270,12 +270,13 @@ Every endpoint that creates an override requires a project. No endpoint writes a
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/overrides` | List overrides (paginated; filters `active`, `ecosystem`, `name`, `project_id`, `project` = project label). Rows carry `project_id`, `project_label` and `kind`. |
+| `GET` | `/api/v1/overrides` | List overrides (paginated; filters `active`, `ecosystem`, `name`, `project_id`, `project` = project label). Rows carry `project_id`, `project_label`, `kind` and `components`. |
 | `POST` | `/api/v1/overrides` | Create a project override. Body: `project_id` (required), `ecosystem`, `name`, `version`, `scope`, `kind` (`allow` default, `deny`), `reason`. 400 without `project_id`, 404 for an unknown project. |
-| `DELETE` | `/api/v1/overrides/{id}` | Revoke an override (soft-delete) |
+| `DELETE` | `/api/v1/overrides/{id}` | Revoke an override (soft-delete). The audit row carries the override's `project_id`. |
 | `POST` | `/api/v1/artifacts/{id}/override` | Create a project ALLOW override from an artifact. Body: `project_id` (required), `scope`, `reason`. |
 | `POST` | `/api/v1/artifacts/{id}/release` | Release an artifact for one project. Body: `project_id` (required), `reason` (optional). Creates a version-scoped project ALLOW override (package-scoped if the artifact's `version` is `*`). The shared status stays unchanged. **Returns 409 `hard_quarantine`** for a hard quarantine, 503 when the status read fails. |
-| `GET`  | `/api/v1/projects/{id}/overrides` | List per-project overrides (active + revoked) — feeds the **Project license overrides** panel on Project Detail |
+| `GET`  | `/api/v1/projects/{id}/overrides` | List per-project overrides (active + revoked), each with `components` |
+| `GET`  | `/api/v1/projects/{id}/exceptions` | Every active exception of the project: non-revoked overrides (with `components`) and the active CVE ignores of its components — feeds the **Overrides** tab on Project Detail |
 | `POST` | `/api/v1/projects/{id}/overrides` | Create per-project override (`kind` = `allow` or `deny`, `scope` = `package` or `version`, `reason` mandatory). |
 | `POST` | `/api/v1/projects/{id}/overrides/{overrideId}/revoke` | Revoke a per-project override (idempotent) |
 | `GET`  | `/api/v1/projects/{id}/artifacts` | Project artifacts pane data — merged list of pulled artifacts, license-block events, and active overrides with a `decision` field per row |
@@ -284,9 +285,20 @@ The release endpoint is the primary UI action for quarantined artifacts. It crea
 
 `created_by` holds the e-mail of the signed-in user who created the override. Without an e-mail (auth disabled, or a request with the global super-token, which carries no e-mail) it is `api`. Rows copied by migration 041 keep the author of their source row.
 
-### Admin UI: Overrides page and release dialog
+### Components that pull in an overridden package (#392)
 
-- **Overrides page** (`/overrides`) lists overrides of all projects. Columns: package with scope and kind (`allow` / `deny`), **Project** (links to the project), reason, **Created by** (author and date), status. The project filter is the URL query parameter `?project=<label>`, so a filtered view can be shared as a link. A row that migration 041 copied shows its original reason with an **auto-added** badge; the marker suffix is not shown. A revoked legacy global row shows *global (legacy)* in the Project column. The same package appears once per project that holds an override for it.
+Override list responses carry `components`: the enabled components **of the override's own project** whose latest SBOM scan lists the overridden package. A package-scope override matches any version of the package; a version-scope override matches the exact version. The list is informational only:
+
+- overrides stay per project, not per component — a new component with the same dependency uses the project override automatically;
+- it is empty when the project has no vulnerability scan, for docker packages (SBOM purls never map to proxied docker artifacts) and for legacy global rows;
+- it comes from the `component_packages` inventory (migration 043) via one batch lookup per response, so a page of overrides costs one extra query.
+
+### Admin UI: Overrides page, project Overrides tab and release dialog
+
+- **Overrides page** (`/overrides`) lists overrides of all projects. Columns: package with scope and kind (`allow` / `deny`), **Project** (links to the project), **Components** (link to the component page), reason, **Created by** (author and date), status. The project filter is the URL query parameter `?project=<label>`, so a filtered view can be shared as a link. A row that migration 041 copied shows its original reason with an **auto-added** badge; the marker suffix is not shown. A revoked legacy global row shows *global (legacy)* in the Project column. The same package appears once per project that holds an override for it.
+- **Project Overrides tab** (`/projects/{id}`, tab *Overrides*, #387) shows every active exception of one project on one screen, from `GET /api/v1/projects/{id}/exceptions`:
+  - *Policy overrides*, grouped by ecosystem in collapsible groups. Columns: package with scope and kind, **Components**, reason (migration 041 marker hidden, **auto-added** badge instead), **Created by** (author and date), **Expires** (`never`, or the date, red with *(expired)* once past), status (*Active*, or grey *Expired* once `expires_at` is past; the same pill is used on the Overrides page). **Revoke** opens a dialog with a mandatory reason, calls `POST /api/v1/projects/{id}/overrides/{overrideId}/revoke` and refreshes the tab. Revoked rows are not listed; the Overrides page with *Active only* off shows the history.
+  - *Ignored CVEs*, read-only: CVE, package (version or *all versions*), component (links to `/vulnerabilities/components/{id}`, where the ignore is managed; a disabled component keeps its ignores listed with a *disabled* badge), reason, author and date, expiry. CVE ignores stay per component.
 - **Release dialog.** In the artifact detail panel, a soft quarantine shows a *soft* badge and a **Release** button. The dialog requires a project: enabled projects that requested the artifact (`used_by_projects` from `GET /api/v1/artifacts/{id}`) come first, then all other enabled projects. The reason field is optional; an empty field stores `manual release`. The reason appears in the Overrides list. If the server answers 409 `hard_quarantine`, the dialog explains that a hard quarantine blocks every project and cannot be released.
 - **Hard quarantine.** The panel shows a *hard* badge and no Release button. The reason is shown without the `soft quarantine: ` marker in both cases.
 
@@ -304,7 +316,7 @@ Override operations are logged in the audit log:
 
 - `OVERRIDE_CREATED` — when a new override is created via the override endpoints. The audit row carries `project_id`.
 - `RELEASED` — when an artifact is released for a project (which also creates a project override). The audit row carries `project_id`.
-- `OVERRIDE_REVOKED` — when an override is revoked
+- `OVERRIDE_REVOKED` — when an override is revoked (both `DELETE /api/v1/overrides/{id}` and the per-project revoke endpoint). The audit row carries the override's `project_id`.
 
 ### Per-project artifacts pane
 
@@ -320,7 +332,7 @@ Override decision wins over CLEAN/BLOCKED_LICENSE when both contribute. The UI r
 - `CLEAN` → **Blacklist** (creates a deny override)
 - `WHITELISTED` / `BLACKLISTED` → **Revert** (revokes the override)
 
-Below the artifacts table, the **Project license overrides** panel lists every active per-project allow/deny row (sourced from `GET /api/v1/projects/{id}/overrides`) with a per-row Revoke. This is the audit-trail view for everything the operator has explicitly approved or banned for this project, including rows mirrored from globals by migration 036.
+The full list of the project's active overrides, including standalone rows and rows copied by migrations 036 and 041, is on the **Overrides** tab (see above). The former *Project license overrides* panel below the artifacts table is gone.
 
 ### Upgrade notes: overrides become per project (migration 041)
 

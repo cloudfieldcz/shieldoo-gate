@@ -23,6 +23,7 @@ import type {
   ProjectLicensePolicyView,
   ProjectLicensePolicyUpdate,
   ProjectOverride,
+  ProjectExceptions,
   ProjectOverrideRequest,
   GlobalLicensePolicyView,
   GlobalLicensePolicyUpdate,
@@ -239,6 +240,10 @@ export const projectsApi = {
     api
       .get<{ items: ProjectOverride[] }>(`/projects/${id}/overrides`)
       .then((r) => r.data.items ?? []),
+
+  /** Active overrides + CVE ignores of the project (Overrides tab). */
+  getExceptions: (id: number) =>
+    api.get<ProjectExceptions>(`/projects/${id}/exceptions`).then((r) => r.data),
 
   /**
    * Convenience helper for releasing a license-blocked artifact for one

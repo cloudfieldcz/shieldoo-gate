@@ -309,6 +309,7 @@ func (s *Server) Routes() chi.Router {
 				r.Get("/projects/{id}/overrides", s.handleListProjectOverrides)
 				r.Post("/projects/{id}/overrides", s.handleCreateProjectOverride)
 				r.Post("/projects/{id}/overrides/{overrideId}/revoke", s.handleRevokeProjectOverride)
+				r.Get("/projects/{id}/exceptions", s.handleGetProjectExceptions)
 				r.Get("/projects/{id}/notification-recipients", s.handleGetNotificationRecipients)
 				r.Put("/projects/{id}/notification-recipients", s.handlePutNotificationRecipients)
 			}
