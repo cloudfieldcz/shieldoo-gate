@@ -815,9 +815,11 @@ in 100-row VALUES batches.
 
 ### `component_packages` (vuln-scan)
 
-Package inventory of each component's latest successful SBOM scan. Fully
-replaced by `ScanService.Run` (after `last_scan_id` moves) from the already
-SHA-256-verified SBOM body, so readers never touch SBOM blobs. Informational
+Package inventory of each component's latest successful SBOM scan. Converged
+by `ScanService.Run` (after `last_scan_id` moves) from the already
+SHA-256-verified SBOM body, so readers never touch SBOM blobs. Only the run that
+is still `components.last_scan_id` writes it (an older run finishing late is
+skipped), and the diff is applied in short transactions of at most 500 rows. Informational
 only — see [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping).
 
 | Column | Type | Description |

@@ -88,14 +88,13 @@ func seedComponent(t *testing.T, db *config.GateDB, name string, enabled bool) i
 func TestStoreReplaceComponentPackages_SecondCall_ReplacesInventory(t *testing.T) {
 	db := newTestDB(t)
 	store := component.NewStore(db)
-	ctx := context.Background()
 	cid := seedComponent(t, db, "api", true)
 
-	require.NoError(t, store.ReplaceComponentPackages(ctx, cid, []component.PackageRef{
+	require.NoError(t, replaceInventory(t, db, store, cid, []component.PackageRef{
 		{Ecosystem: "pypi", Name: "requests", Version: "2.31.0"},
 		{Ecosystem: "pypi", Name: "flask", Version: "3.0.0"},
 	}))
-	require.NoError(t, store.ReplaceComponentPackages(ctx, cid, []component.PackageRef{
+	require.NoError(t, replaceInventory(t, db, store, cid, []component.PackageRef{
 		{Ecosystem: "pypi", Name: "requests", Version: "2.32.0"},
 	}))
 
@@ -114,9 +113,9 @@ func TestStoreComponentsForPackages_ExactAndAnyVersion_ReturnsOwningComponents(t
 
 	requests231 := component.PackageRef{Ecosystem: "pypi", Name: "requests", Version: "2.31.0"}
 	requests232 := component.PackageRef{Ecosystem: "pypi", Name: "requests", Version: "2.32.0"}
-	require.NoError(t, store.ReplaceComponentPackages(ctx, api, []component.PackageRef{requests231}))
-	require.NoError(t, store.ReplaceComponentPackages(ctx, worker, []component.PackageRef{requests231, requests232}))
-	require.NoError(t, store.ReplaceComponentPackages(ctx, retired, []component.PackageRef{requests231}))
+	require.NoError(t, replaceInventory(t, db, store, api, []component.PackageRef{requests231}))
+	require.NoError(t, replaceInventory(t, db, store, worker, []component.PackageRef{requests231, requests232}))
+	require.NoError(t, replaceInventory(t, db, store, retired, []component.PackageRef{requests231}))
 
 	anyVersion := component.PackageRef{Ecosystem: "pypi", Name: "requests"}
 	npmRequests := component.PackageRef{Ecosystem: "npm", Name: "requests", Version: "2.31.0"}
@@ -196,7 +195,7 @@ func TestStoreComponentsForPackages_ProjectFilter_ReturnsOnlyThoseProjects(t *te
 	projB, compB := seedProjectComponent(t, db, "team-b", "api")
 	_, compC := seedProjectComponent(t, db, "team-c", "api")
 	for _, cid := range []int64{compA, compB, compC} {
-		require.NoError(t, store.ReplaceComponentPackages(ctx, cid, []component.PackageRef{ref}))
+		require.NoError(t, replaceInventory(t, db, store, cid, []component.PackageRef{ref}))
 	}
 
 	ids := func(refs []component.ComponentRef) []int64 {
@@ -222,4 +221,20 @@ func TestStoreComponentsForPackages_ProjectFilter_ReturnsOnlyThoseProjects(t *te
 	got, err = store.ComponentsForPackages(ctx, []component.PackageRef{ref}, []int64{})
 	require.NoError(t, err)
 	assert.Empty(t, got, "an empty, non-nil filter matches no project")
+}
+
+// replaceInventory publishes pkgs as the inventory of a fresh finished scan run
+// of componentID, the way ScanService.Run does on success.
+func replaceInventory(t *testing.T, db *config.GateDB, store *component.Store, componentID int64, pkgs []component.PackageRef) error {
+	t.Helper()
+	ctx := context.Background()
+	runID := insertDoneRun(t, db, componentID)
+	if err := store.SetLastScanID(ctx, componentID, runID); err != nil {
+		return err
+	}
+	applied, err := store.ReplaceComponentPackages(ctx, componentID, runID, pkgs)
+	if err == nil && !applied {
+		t.Fatalf("inventory of run %d was not applied", runID)
+	}
+	return err
 }

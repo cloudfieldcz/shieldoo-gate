@@ -253,10 +253,15 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 
 	// Refresh the package inventory from the SHA-verified body so the artifact
 	// list never reads SBOM blobs. Informational only: failures are non-fatal.
+	// Only the component's newest run writes it: an older run finishing late is
+	// skipped (SetLastScanID above did not move the pointer to it).
 	if pkgs, invErr := PackageRefsFromSBOM(body); invErr != nil {
 		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory parse")
-	} else if invErr := s.store.ReplaceComponentPackages(ctx, run.ComponentID, pkgs); invErr != nil {
+	} else if applied, invErr := s.store.ReplaceComponentPackages(ctx, run.ComponentID, run.ID, pkgs); invErr != nil {
 		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory write")
+	} else if !applied {
+		log.Info().Int64("run_id", run.ID).Int64("component_id", run.ComponentID).
+			Msg("scan_service: package inventory skipped, a newer run already published")
 	}
 
 	// Emit alerts out-of-band.

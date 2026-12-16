@@ -15,6 +15,13 @@ import (
 // Store is the data-access layer for components, scan_runs, scan_findings, cve_ignores.
 type Store struct {
 	db *config.GateDB
+
+	// inventoryChunk is the most component_packages rows one
+	// ReplaceComponentPackages transaction touches (0 = defaultInventoryChunk).
+	inventoryChunk int
+	// afterInventoryChunk, when set, runs after each committed inventory chunk
+	// transaction. Test hook only.
+	afterInventoryChunk func()
 }
 
 // NewStore constructs a Store backed by the provided GateDB.
@@ -155,11 +162,16 @@ func (s *Store) DeleteComponent(ctx context.Context, id int64) error {
 	return err
 }
 
-// SetLastScanID updates components.last_scan_id pointer.
+// SetLastScanID advances components.last_scan_id to scanRunID. The pointer only
+// moves forward: when a newer run (higher scan_runs.id, i.e. a later SBOM) has
+// already published, an older run that finishes later leaves it alone. That
+// makes last_scan_id the ordering authority for everything published from a
+// run, including the package inventory (see ReplaceComponentPackages).
 func (s *Store) SetLastScanID(ctx context.Context, componentID, scanRunID int64) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE components SET last_scan_id = ? WHERE id = ?`,
-		scanRunID, componentID)
+		`UPDATE components SET last_scan_id = ?
+		  WHERE id = ? AND (last_scan_id IS NULL OR last_scan_id < ?)`,
+		scanRunID, componentID, scanRunID)
 	return err
 }
 
