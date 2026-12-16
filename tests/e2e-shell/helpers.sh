@@ -304,14 +304,19 @@ e2e_unique_label() {
 # e2e_gate_outcome label method url [extra curl args...] → one of:
 #   gate_block   the gate refused the request: 403 (410 for Go modules) with a
 #                gate error body ("blocked", "quarantined",
-#                "integrity_violation", "blocked by license policy"), or a 403
-#                on HEAD (no body).
+#                "integrity_violation", "blocked by license policy"). A HEAD
+#                answer has no body, so a HEAD 403 is probed once more with a
+#                GET (same auth and headers): only a gate body on that GET makes
+#                the HEAD a gate_block. A HEAD 403 whose GET is not a gate
+#                refusal is error_403 (an upstream 403, or HEAD and GET
+#                disagree, which a test must see).
 #   passed_<c>   the request got past the gate; <c> is the final status. A
 #                401/404/410 without a gate body is an upstream answer; 502 is
 #                the gate's "upstream fetch failed" answer after its checks
 #                passed (typosquat names usually have no upstream file).
 #   error_<c>    no usable answer (000 timeout, 503 fail-closed, other 5xx,
-#                an upstream 403).
+#                an upstream 403, the gate's own 401 {"error":"unauthorized"}
+#                for a bad proxy credential).
 # An empty label sends the request without proxy auth (no project).
 e2e_gate_outcome() {
     local label="$1" method="$2" url="$3" body code
@@ -326,10 +331,21 @@ e2e_gate_outcome() {
     else
         code=$(curl -s -o "$body" -w "%{http_code}" --max-time 300 -X "$method" "${auth[@]}" "$@" "$url") || true
     fi
+    if [ "$method" = "HEAD" ] && [ "$code" = "403" ]; then
+        # No body on HEAD: let a GET tell a gate refusal from an upstream 403.
+        local probe
+        probe=$(e2e_gate_outcome "$label" GET "$url" "$@")
+        rm -f "$body"
+        if [ "$probe" = "gate_block" ]; then echo "gate_block"; else echo "error_403"; fi
+        return
+    fi
     if { [ "$code" = "403" ] || [ "$code" = "410" ]; } && \
-        { { [ "$method" = "HEAD" ] && [ "$code" = "403" ]; } || \
-          jq -e '.error == "blocked" or .error == "quarantined" or .error == "integrity_violation" or .error == "blocked by license policy"' <"$body" >/dev/null 2>&1; }; then
+        jq -e '.error == "blocked" or .error == "quarantined" or .error == "integrity_violation" or .error == "blocked by license policy"' <"$body" >/dev/null 2>&1; then
         echo "gate_block"
+    elif [ "$code" = "401" ] && jq -e '.error == "unauthorized"' <"$body" >/dev/null 2>&1; then
+        # The gate rejected the proxy credential: the request never reached
+        # the policy, so it neither passed nor was blocked by it.
+        echo "error_401"
     elif [[ "$code" =~ ^(2..|3..|401|404|410|502)$ ]]; then
         echo "passed_${code}"
     else
@@ -385,22 +401,31 @@ e2e_artifact_field() {
 # Reads the DB in PostgreSQL passes; otherwise the newest 200 rows of the
 # audit API with this event type. Waits for the debounced audit writer.
 e2e_audit_count() {
-    local event="$1" aid="$2" pid="${3:-}" n i
-    for i in 1 2 3 4 5; do
+    local n
+    for _ in 1 2 3 4 5; do
         sleep 1
-        if db_available; then
-            local esc="${aid//\'/\'\'}"
-            if [ -n "$pid" ]; then
-                n=$(db_exec "SELECT COUNT(*) FROM audit_log WHERE event_type='${event}' AND artifact_id='${esc}' AND project_id=${pid}") || true
-            else
-                n=$(db_exec "SELECT COUNT(*) FROM audit_log WHERE event_type='${event}' AND artifact_id='${esc}'") || true
-            fi
-        else
-            n=$(api_get "/api/v1/audit?event_type=${event}&per_page=200" 2>/dev/null \
-                | jq --arg a "$aid" --arg p "$pid" \
-                    '[.data[] | select(.artifact_id == $a) | select($p == "" or ((.project_id // 0) | tostring) == $p)] | length') || true
-        fi
+        n=$(e2e_audit_count_now "$@")
         [ -n "$n" ] && [ "$n" -gt 0 ] 2>/dev/null && break
     done
+    echo "${n:-0}"
+}
+
+# e2e_audit_count_now event_type artifact_id [project_id] — like
+# e2e_audit_count but reads once, without waiting. Use it for "no such row"
+# checks after a positive e2e_audit_count has already waited for the writer.
+e2e_audit_count_now() {
+    local event="$1" aid="$2" pid="${3:-}" n=""
+    if db_available; then
+        local esc="${aid//\'/\'\'}"
+        if [ -n "$pid" ]; then
+            n=$(db_exec "SELECT COUNT(*) FROM audit_log WHERE event_type='${event}' AND artifact_id='${esc}' AND project_id=${pid}") || true
+        else
+            n=$(db_exec "SELECT COUNT(*) FROM audit_log WHERE event_type='${event}' AND artifact_id='${esc}'") || true
+        fi
+    else
+        n=$(api_get "/api/v1/audit?event_type=${event}&per_page=200" 2>/dev/null \
+            | jq --arg a "$aid" --arg p "$pid" \
+                '[.data[] | select(.artifact_id == $a) | select($p == "" or ((.project_id // 0) | tostring) == $p)] | length') || true
+    fi
     echo "${n:-0}"
 }

@@ -68,10 +68,9 @@ test_license_per_project() {
     rm -f "$resp"
     assert_eq "License per-project: project override create returns 201" "201" "$code"
     if [ "$oid" = "0" ]; then
-        # Known defect: the handler reads the new id with LastInsertId, which
-        # PostgreSQL does not support, so the response carries id 0
-        # (internal/api/project_overrides.go). Resolve the id from the list.
-        log_skip "License per-project: create response id is 0 on PostgreSQL (known defect); resolving it from the list"
+        # The create handler must return the real row id on every backend
+        # (INSERT ... RETURNING id); id 0 was the PostgreSQL LastInsertId bug.
+        log_fail "License per-project: create response carries id 0"
         oid=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/projects/${pid_a}/overrides" \
             | jq -r --arg v "$art_ver" '[.items[]? | select(.name == "qs" and .version == $v and .revoked == false)][0].id // empty' || true)
     fi

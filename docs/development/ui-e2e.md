@@ -105,7 +105,43 @@ make test-ui-update
 
 # Leave the gate running for debugging:
 bash tests/ui-e2e/run.sh --keep
+
+# Per-project release flow through the real proxy (own throwaway gate with
+# proxy auth on; local only, not in CI):
+make test-ui-proxy
 ```
+
+`make test-ui-update` regenerates **every** baseline
+(`--update-snapshots=all`). Playwright's default mode rewrites only snapshots
+that fail the comparison, and a small intended change (one new filter
+control) stays under `maxDiffPixelRatio`, so the stale baseline would be kept.
+Review every changed PNG before committing.
+
+### Proxy-backed spec (`typosquat-override.spec.ts`)
+
+The per-project release flow needs the npm proxy and creates projects, a
+typosquat block and overrides, so it cannot share the empty-state gate of
+`make test-ui`; there it self-skips. `make test-ui-proxy`
+([`tests/ui-e2e/run-proxy.sh`](../../tests/ui-e2e/run-proxy.sh)) brings up the
+same UI gate with proxy auth on and a random token, runs only this spec and
+tears the stack down. It covers: release without `project_id` → 400; the
+release dialog releases for one project, the artifact stays a soft quarantine,
+the override is listed for that project only (Overrides page with
+`?project=`), the releasing project passes the proxy and another project stays
+blocked; a DENY in the project → 409 `project_deny_override` shown in the
+dialog; a manual (hard) quarantine → 409 `hard_quarantine`, no Release
+button.
+
+| Variable | Meaning |
+|---|---|
+| `SGW_UI_E2E_PROXY` | any value enables the spec |
+| `PLAYWRIGHT_BASE_URL` / `PLAYWRIGHT_ADMIN_URL` | admin UI/API |
+| `PLAYWRIGHT_NPM_PROXY_URL` | npm proxy port (default `http://localhost:4873`) |
+| `PLAYWRIGHT_PROXY_TOKEN` | proxy Basic-auth password (the global token) |
+| `PLAYWRIGHT_ADMIN_TOKEN` | Bearer token for the admin API and the UI; needed when proxy auth is on and OIDC is off |
+
+Without proxy auth the proxy-side checks are skipped (a request without a
+project never matches an override).
 
 Baselines live in `ui/e2e/__screenshots__/` and **are committed**. A failing
 visual test in CI uploads the Playwright HTML report (diff images + traces) as a

@@ -47,7 +47,8 @@ status, so a single non-zero assertion fails the command.
 
 **Running selected suites (`E2E_ONLY`).** `run_all.sh` reads `E2E_ONLY`, a space-
 or comma-separated list of suite function names or bash glob patterns; empty runs
-everything. Suites keep their fixed order. The test-runner image COPIES the
+everything. A filter that matches no suite fails the run. `make
+test-e2e-containerized` clears `E2E_ONLY`, so it always runs every suite. Suites keep their fixed order. The test-runner image COPIES the
 scripts, so rebuild it after editing a script:
 
 ```bash
@@ -60,12 +61,14 @@ docker compose $F up --abort-on-container-exit --exit-code-from test-runner > /t
 docker compose $F down -v --remove-orphans
 ```
 
-`config.e2e.yaml` marks `ai-scanner` as a **required** scanner, so the gate only
-starts when the AI scanner is registered: a `tests/e2e-shell/.env` with
-`SGW_SCANNERS_AI_ENABLED=true` and Azure OpenAI credentials must exist (compose
-reads it automatically). Without it the gate exits with `required scanner
-"ai-scanner" is configured but not registered`. In a git worktree, link the
-`.env` of the main checkout.
+**AI scanner and `tests/e2e-shell/.env`.** The AI scanner is opt-in: without
+`tests/e2e-shell/.env` every pass runs with AI off, and `config.e2e.yaml` does
+not list `ai-scanner` as a required scanner (it is `best_effort`), so the gate
+starts without Azure OpenAI credentials. Docker Compose loads
+`tests/e2e-shell/.env` from the compose project directory automatically, so
+when the file exists (with `SGW_SCANNERS_AI_ENABLED=true`, `AI_SCANNER_ENABLED=true`
+and the Azure OpenAI credentials) AI is on in **every** pass, not only in pass 4.
+In a git worktree, link the `.env` of the main checkout if you want AI on.
 
 Always start from fresh volumes (`down -v`): migrations are recorded by sorted
 position, so a stale volume from an older branch can skip new migrations. `down -v` removes the
@@ -82,7 +85,7 @@ down with `down -v` (fresh volumes) before the next:
 | 1 | `strict` | SQLite | local FS | off | baseline |
 | 2 | `balanced` | PostgreSQL | S3 (versitygw) | on (PAT) | strict projects + license enforcement + AI triage (`docker-compose.e2e.auth.yml`) |
 | 3 | `permissive` | PostgreSQL | Azure Blob (Azurite) | on | `docker-compose.e2e.azurite.yml` |
-| 4 | `balanced` | SQLite | local FS | off | AI bridge enabled (Azure OpenAI) — exercises the version-diff LLM path; **self-skips** if `tests/e2e-shell/.env` (Azure creds) is missing |
+| 4 | `balanced` | SQLite | local FS | off | AI bridge enabled (Azure OpenAI) — exercises the version-diff LLM path; **self-skips** if `tests/e2e-shell/.env` (Azure creds) is missing. When the file exists, Compose also loads it in passes 1–3, so AI is on there too. |
 
 The multi-index tests run in **every** pass. Many auxiliary suites self-skip in
 pass 1 because they require proxy auth or PostgreSQL (see §6 on skips). Pass 4
@@ -271,16 +274,33 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 | `proxy_auth` / `admin_auth` / `policy_tiers` / `reputation` / `integrity` / `projects` / `sbom` / `license_*` | container | Their respective features (most self-skip without auth/Postgres/strict-projects). |
 | `typosquat` | container | Pre-scan blocks for all 7 ecosystems; synthetic rows; per-project release for `ci-bot` passes `ci-bot` and leaves a second project (`e2e-typo-other`) blocked. |
 | `license_per_project` | container | Self-provisioned projects A/B with a BSD-3-Clause block: BLOCKED_LICENSE listing, release without project → 400, A's override serves A only, revoke blocks A again (hard assertion — no global allow can shadow it). Strict projects + auth. |
-| `per_project_overrides` | container | Two-project ALLOW/DENY for PyPI and Docker, incl. Docker HEAD after another project cached the image. Auth passes. |
-| **`project_isolation_matrix`** | container | **ADR-023 isolation, all 7 ecosystems (typosquat lever):** ALLOW in A passes A only (gate block told apart from upstream 404/410), B stays blocked, still true after two rescan cycles, DENY in A beats ALLOW in A, expired ALLOW does not apply (Postgres), revoke blocks A, audit rows carry the requesting project. Auth passes. |
-| **`project_isolation_no_project`** | container | Pass 1 only (no proxy auth): ALLOW overrides in `default` and another project do not unblock a request without a project, all 7 ecosystems. |
-| **`project_isolation_seeded`** | container | Cached artifact whose shared verdict is set to a soft scanner quarantine in the DB (the #383 cache-hit path) for PyPI, npm, NuGet, Maven, RubyGems, Go: A without override and B blocked, A with ALLOW served before and after B's block, `SERVED_UNDER_OVERRIDE` audit for A only; manual (hard) quarantine blocks A despite its ALLOW, release/rescan → 409 `hard_quarantine`, delete + fresh fetch recovers. Postgres + auth. |
-| **`project_isolation_docker`** | container | #383 acceptance with real pulls of `gcr.io/distroless/static:nonroot`: manifest HEAD/GET, config blob and `crane digest`/`crane manifest` with a per-label `DOCKER_CONFIG`. Soft verdict + ALLOW in A: A keeps access after B's block; B-only project license policy (strict) blocks B and never A; hard quarantine blocks A, release → 409. Postgres + auth. |
+| `per_project_overrides` | container | Two-project ALLOW/DENY for PyPI and Docker, incl. Docker HEAD after another project cached the image. A typosquat name that the pre-scan does not block fails the suite (the scanner is on in `config.e2e.yaml`). Auth passes. |
+| **`project_isolation_matrix`** | container | **ADR-023 isolation, all 7 ecosystems (typosquat lever) plus a mixed-case NuGet id (`Newtonsoft.Jsin`, override created through `POST /overrides` and stored lower-cased):** ALLOW in A passes A only (gate block told apart from upstream 404/410 and from the gate's own 401), B stays blocked, B's override list stays empty, DENY in A beats ALLOW in A, expired ALLOW does not apply (Postgres), revoke blocks A. Audit: A's pass row carries A's project, B has no pass row, A has no block row while its ALLOW is active, B's block row carries B's project. A typosquat name the pre-scan does not block is a failure, not a skip. (No rescan step: a synthetic typosquat row has nothing cached to rescan; the rescan case is in `project_isolation_seeded`.) Auth passes. |
+| **`project_isolation_no_project`** | container | Pass 1 only (no proxy auth): ALLOW overrides in `default` and another project do not unblock a request without a project, all 7 ecosystems. A missing block or a failed override create is a failure. |
+| **`project_isolation_seeded`** | container | Cached artifact whose shared verdict is set to a soft scanner quarantine in the DB (the #383 cache-hit path) for PyPI, npm, NuGet, RubyGems, Go: while the artifact is CLEAN, DENY in A blocks A, B is served, A stays blocked after B's fetch, revoke restores A. Soft verdict: A without override and B blocked, A with ALLOW served before and after B's block, `SERVED_UNDER_OVERRIDE` audit for A only. A manual rescan (`POST /artifacts/{id}/rescan`, which runs without a project) writes the base verdict CLEAN, keeps A's ALLOW and creates nothing for B; with the soft verdict seeded again A is served and B blocked. Manual (hard) quarantine blocks A despite its ALLOW, release/rescan → 409 `hard_quarantine`, delete + fresh fetch recovers. **Maven never runs here:** the suite needs PostgreSQL + auth (passes 2/3), and both passes use an object-store cache (S3, Azure Blob), where Maven ids never hit the cache (pre-existing `parseArtifactID` defect in `internal/cache/{s3,azureblob}`, follow-up issue), so the Maven case is a logged SKIP. Postgres + auth. |
+| **`project_isolation_docker`** | container | #383 acceptance with real pulls of `gcr.io/distroless/static:nonroot`: manifest HEAD/GET, config blob and `crane digest`/`crane manifest` with a per-label `DOCKER_CONFIG`. Soft verdict + ALLOW in A: A keeps access after B's block; B-only project license policy (strict) blocks B's manifest GET, HEAD (cache hit) and `crane digest`/`crane manifest`, never A's; hard quarantine blocks A, release → 409. Postgres + auth. |
 | **`project_isolation_license`** | container | Scenario L for npm (`ms`) and PyPI (`iniconfig`): global license block → soft license quarantine; ALLOW in A serves A only and B's request leaves the shared status alone; revoke blocks A; unblock restores CLEAN. B-only strict project license policy: B blocked, A served on the cache hit and on fresh fetches in both orders, shared status stays CLEAN. Auth (+ strict for the project-policy half). |
 | **`project_isolation_api`** | container | Override API contract: `project_id` required (overrides, release, artifact override), unknown project 404, invalid kind/filter 400, `?project_id=` returns only that project's rows, release for A writes a `RELEASED` audit row with A's project and leaves the shared status, no active global rows. Auth passes. |
 | **`project_isolation_components`** | container | Artifact ↔ component mapping across projects (#391): SBOM uploads to component `iso-comp-a` (project A) and `iso-comp-b` (project B); each artifact lists only the component whose SBOM contains it, with the owning project; `?component_id=` filters per component; invalid id 400; re-upload replaces A's inventory and leaves B's. Runs after the `vuln_scan_*` suites because all uploads share the global token's scan-upload limit (burst 10, then 1/minute); it waits out a 429. Auth passes. |
-| **`override_migration`** | container | Runs migrations 041 and 044 again on the live PostgreSQL DB after seeding legacy rows: global ALLOW / another project's ALLOW replicated with the marker and `created_by`, shorter own expiry revoked and replaced, revoked/expired/DENY rows not copied, globals revoked, idempotent second run, proxy result per project (incl. a project created after the migration and an own DENY beating a copy); 044 marks legacy soft reasons, leaves hard ones, and turns a cached unmarked verdict into one an ALLOW can lift. **Runs last** (041 copies every active ALLOW row into every project). Postgres + auth. |
+| **`override_migration`** | container | Runs migrations 041 and 044 again on the live PostgreSQL DB after seeding legacy rows: global ALLOW / another project's ALLOW replicated with the marker and `created_by`, shorter own expiry revoked and replaced, an expired but unrevoked own ALLOW revoked and replaced by the copy, revoked/expired/DENY rows not copied, globals revoked, idempotent second run, proxy result per project (incl. a project created after the migration and an own DENY beating a copy); 044 marks legacy soft reasons, leaves hard ones, and turns a cached unmarked verdict into one an ALLOW can lift. **Runs last** (041 copies every active ALLOW row into every project). Postgres + auth. |
 | `vuln_scan_pypi` / `_npm` / `_docker` / `_log_redaction` / `_super_token_audit` / `_ai_ssrf` / `_shdg` | container | Vuln-scan ecosystem + redaction + super-token audit + SSRF + `shdg` CLI paths. |
+
+**Project isolation: what is not covered.** The suites above are the proof that
+one project's overrides and policies do not change what another project gets.
+Known gaps:
+
+- **Maven on a cached artifact.** ALLOW/DENY on a real cached Maven artifact
+  (seeded suite) never runs, see the `project_isolation_seeded` row; Maven is
+  covered only through the typosquat lever (`project_isolation_matrix`).
+- **Docker DENY on a cached image** relies on `per_project_overrides` pulling
+  `ghcr.io/jitesoft/alpine:latest`; in `balanced` mode that image is often
+  quarantined for an upstream CRITICAL vulnerability, so the case skips there.
+  The Docker ALLOW side is covered by `project_isolation_docker`.
+- **Internally pushed images** (`serveInternalManifest*`) apply neither a
+  project license policy nor a DENY override; push is disabled on production
+  and no E2E covers it.
+- **Notifications per project, OIDC session refresh and disabled projects**
+  have no E2E coverage (unit/integration tests only).
 
 ---
 
@@ -512,7 +532,7 @@ A genuine regression shows up as `Failed > 0`; grep the log for `[FAIL]`.
 | `osv` | best_effort | yes | Queried over HTTPS during scans; best-effort. (The push-from-CI vuln-scan OSV backend is separately **disabled** in `vuln_scan.scanners.osv` — CI-unreliable — so `vuln_scan_*` stays isolated from OSV.dev.) |
 | `builtin-reputation` | required | yes | `test_reputation` (container) asserts upstream-metadata risk scoring; thresholds raised in E2E (`suspicious 0.8`, `malicious 0.95`) to avoid pagination-inflated false positives. |
 | `version-diff` | required | yes (`mode: shadow`) | `test_version_diff` (both). The LLM diff step only fires when the bridge has `AI_SCANNER_ENABLED=true` (pass 4 / `.env`); otherwise it falls back to `UNKNOWN`→fail-open and only the **wiring** is exercised. `shadow` mode means the verdict never escalates to policy. |
-| `ai-scanner` | required | **no** (opt-in) | Off by default (`SGW_SCANNERS_AI_ENABLED`/`AI_SCANNER_ENABLED`). The dedicated `test_ai_scanner` is **host-only** (§3.3) and self-skips its integration checks unless AI is enabled; `test_vuln_scan_ai_ssrf` (container) self-skips when AI is off. So in the canonical containerized run the AI-scanner is present in config but its LLM path is not exercised — enable it via `tests/e2e-shell/.env` to run the malicious-`.pth` detection. |
+| `ai-scanner` | best_effort (not listed) | **no** (opt-in) | Off by default (`SGW_SCANNERS_AI_ENABLED`/`AI_SCANNER_ENABLED`). The dedicated `test_ai_scanner` is **host-only** (§3.3) and self-skips its integration checks unless AI is enabled; `test_vuln_scan_ai_ssrf` (container) self-skips when AI is off. So in the canonical containerized run the AI-scanner is present in config but its LLM path is not exercised — enable it via `tests/e2e-shell/.env` to run the malicious-`.pth` detection. |
 | `builtin-threat-feed` | required | **no** (`threat_feed.enabled: false`) | Disabled in E2E to avoid flaky TLS to the feed host; the feature's logic is unit/integration-tested. |
 
 Best-effort scanner failures are logged + counted and never escalate to
