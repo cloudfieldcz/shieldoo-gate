@@ -270,7 +270,7 @@ Every endpoint that creates an override requires a project. No endpoint writes a
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/v1/overrides` | List overrides (paginated; filters `active`, `ecosystem`, `name`, `project_id`). Rows carry `project_id` and `kind`. |
+| `GET` | `/api/v1/overrides` | List overrides (paginated; filters `active`, `ecosystem`, `name`, `project_id`, `project` = project label). Rows carry `project_id`, `project_label` and `kind`. |
 | `POST` | `/api/v1/overrides` | Create a project override. Body: `project_id` (required), `ecosystem`, `name`, `version`, `scope`, `kind` (`allow` default, `deny`), `reason`. 400 without `project_id`, 404 for an unknown project. |
 | `DELETE` | `/api/v1/overrides/{id}` | Revoke an override (soft-delete) |
 | `POST` | `/api/v1/artifacts/{id}/override` | Create a project ALLOW override from an artifact. Body: `project_id` (required), `scope`, `reason`. |
@@ -281,6 +281,16 @@ Every endpoint that creates an override requires a project. No endpoint writes a
 | `GET`  | `/api/v1/projects/{id}/artifacts` | Project artifacts pane data — merged list of pulled artifacts, license-block events, and active overrides with a `decision` field per row |
 
 The release endpoint is the primary UI action for quarantined artifacts. It creates a project ALLOW override, so the next request from that project passes the quarantine gate. Other projects stay blocked.
+
+`created_by` holds the e-mail of the signed-in user who created the override. Without a user (auth disabled) it is `api`. Rows copied by migration 041 keep the author of their source row.
+
+### Admin UI: Overrides page and release dialog
+
+- **Overrides page** (`/overrides`) lists overrides of all projects. Columns: package with scope and kind (`allow` / `deny`), **Project** (links to the project), reason, **Created by** (author and date), status. The project filter is the URL query parameter `?project=<label>`, so a filtered view can be shared as a link. A row that migration 041 copied shows its original reason with an **auto-added** badge; the marker suffix is not shown. A revoked legacy global row shows *global (legacy)* in the Project column. The same package appears once per project that holds an override for it.
+- **Release dialog.** In the artifact detail panel, a soft quarantine shows a *soft* badge and a **Release** button. The dialog requires a project: projects that requested the artifact (`used_by_projects` from `GET /api/v1/artifacts/{id}`) come first, then all other enabled projects. The reason field is optional; an empty field stores `manual release`. The reason appears in the Overrides list. If the server answers 409 `hard_quarantine`, the dialog explains that a hard quarantine blocks every project and cannot be released.
+- **Hard quarantine.** The panel shows a *hard* badge and no Release button. The reason is shown without the `soft quarantine: ` marker in both cases.
+
+**Duplicate rows (#389).** Before migration 041 the list could show the same package twice, for example `python-jose`: migration 036 copied a global `manual release` row into the project and kept the global row, and the list had no project column, so both rows looked the same. Migration 041 revokes the global row. The active list now shows one row per project, labelled with the project.
 
 **Typosquat block release.** The typosquat pre-scan persists name-only blocks (e.g. npm metadata fetches) with `version="*"` because no version is known at metadata-fetch time. Releasing such an artifact creates a **package-scoped** project override (covers all versions). The pre-scan path consults overrides via `engine.go:HasOverride()` before blocking, so a future request from the same project for the same package will pass through to upstream.
 

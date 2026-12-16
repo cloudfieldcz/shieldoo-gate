@@ -78,7 +78,12 @@ API-key edit and token regeneration dialogs anyway by mocking `/api/v1/api-keys`
 and asserting on the requests the page sends. [`flows/notification-recipients.spec.ts`](../../ui/e2e/flows/notification-recipients.spec.ts)
 mocks the project and `/notification-recipients` endpoints the same way, because the test
 gate has no SMTP configured (so `delivery_enabled: true` is unreachable) and the spec must
-not leave recipients on the shared default project. Mocked tokens must be obviously fake, because
+not leave recipients on the shared default project. [`flows/overrides.spec.ts`](../../ui/e2e/flows/overrides.spec.ts)
+(Overrides list: Project and Created-by columns, `?project=` filter, auto-added badge) and
+[`flows/release-dialog.spec.ts`](../../ui/e2e/flows/release-dialog.spec.ts) (per-project release:
+project required, reason sent, 409 `hard_quarantine` message) mock the override, project and
+artifact endpoints, because the open API cannot produce quarantined artifacts, author e-mails or
+migration 041 markers. Mocked tokens must be obviously fake, because
 CI uploads the traces of failed runs. Use this pattern only when the real
 endpoint is unreachable here, and cover the server side with Go tests: a mock does not
 notice when the API contract changes.
