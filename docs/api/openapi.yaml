@@ -1588,8 +1588,7 @@ paths:
         components that pull the package in) and the active CVE ignores of
         all its components. CVE ignores stay per component and are read-only
         here; manage them under `/vulnerabilities/components/{id}/ignores`.
-        Three queries in total (overrides, component lookup, ignores) — no
-        per-row lookups.
+        A constant number of queries, no per-row lookups.
       responses:
         "200":
           description: Active exceptions of the project
@@ -2854,12 +2853,13 @@ components:
     ProjectCVEIgnore:
       type: object
       description: An active CVE ignore of one of the project's components (read-only here).
-      required: [id, component_id, component_name, cve_id, package_name, reason, created_by_email, created_at]
+      required: [id, component_id, component_name, component_enabled, cve_id, package_name, reason, created_by_email, created_at]
       properties:
         id:                     { type: integer, format: int64 }
         component_id:           { type: integer, format: int64, description: "Link target: /vulnerabilities/components/{component_id} in the UI" }
         component_name:         { type: string }
         component_display_name: { type: string }
+        component_enabled:      { type: boolean, description: "False for a disabled component; its ignores are listed, marked, not hidden" }
         cve_id:                 { type: string, example: CVE-2024-0001 }
         package_name:           { type: string }
         package_version:        { type: string, description: Empty for a per-package ignore }
@@ -2880,7 +2880,7 @@ components:
           items: { $ref: "#/components/schemas/ProjectOverride" }
         cve_ignores:
           type: array
-          description: Active (not revoked) CVE ignores of every component of the project, ordered by component name and CVE id.
+          description: Active (not revoked) CVE ignores of every component of the project (disabled components included, flagged by `component_enabled`), ordered by component name and CVE id.
           items: { $ref: "#/components/schemas/ProjectCVEIgnore" }
 
     PolicyOverridePage:

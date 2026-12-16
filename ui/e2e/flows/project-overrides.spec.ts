@@ -47,7 +47,12 @@ const IGNORES = [
   {
     id: 7, component_id: 5, component_name: 'web', component_display_name: 'Web frontend', cve_id: 'CVE-2024-0001',
     package_name: 'lodash', package_version: '4.17.20', reason: 'not reachable from user input',
-    created_by_email: 'dave@example.com', created_at: '2026-12-01T10:00:00Z',
+    created_by_email: 'dave@example.com', created_at: '2026-12-01T10:00:00Z', component_enabled: true,
+  },
+  {
+    id: 8, component_id: 9, component_name: 'legacy', cve_id: 'CVE-2023-4444', package_name: 'urllib3',
+    reason: 'mitigated by WAF', created_by_email: 'erin@example.com', created_at: '2026-11-11T10:00:00Z',
+    component_enabled: false,
   },
 ]
 
@@ -132,6 +137,10 @@ test('rows show reason without the migration marker, author, dates, kind and exp
   const deny = page.getByTestId('override-row-103')
   await expect(deny).toContainText('deny')
   await expect(deny).toContainText('(expired)')
+  // The status pill follows expires_at: an expired row is not "Active".
+  await expect(deny).toContainText('Expired')
+  await expect(deny.getByText('Active', { exact: true })).toHaveCount(0)
+  await expect(own.getByText('Active', { exact: true })).toBeVisible()
   await expect(page.getByText('3 active · 1 auto-added by migration 041')).toBeVisible()
 })
 
@@ -194,6 +203,12 @@ test('CVE ignores are listed read-only with a link to the component', async ({ p
   await expect(row).toContainText('dave@example.com')
   await expect(row.getByRole('button')).toHaveCount(0) // read-only
   await expect(row.getByRole('link', { name: 'Web frontend' })).toHaveAttribute('href', '/vulnerabilities/components/5')
+  await expect(row.getByText('disabled', { exact: true })).toHaveCount(0)
+  // A disabled component's ignore stays listed, marked.
+  const disabled = page.getByTestId('cve-ignore-row-8')
+  await expect(disabled).toContainText('CVE-2023-4444')
+  await expect(disabled).toContainText('urllib3 (all versions)')
+  await expect(disabled.getByText('disabled', { exact: true })).toBeVisible()
 })
 
 test('empty project shows both empty states', async ({ page }) => {

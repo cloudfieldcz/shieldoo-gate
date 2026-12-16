@@ -137,10 +137,15 @@ export function ComponentsCell({ components }: { components?: OverrideComponentR
   )
 }
 
+/** True when expiresAt is set and already past. */
+function isExpired(expiresAt?: string | null): boolean {
+  return !!expiresAt && new Date(expiresAt).getTime() < Date.now()
+}
+
 /** Expiry date, flagged when already past. */
 export function ExpiryCell({ expiresAt }: { expiresAt?: string | null }) {
   if (!expiresAt) return <span className="text-xs text-gray-400">never</span>
-  const expired = new Date(expiresAt).getTime() < Date.now()
+  const expired = isExpired(expiresAt)
   return (
     <span className={`text-xs whitespace-nowrap ${expired ? 'text-red-600 font-medium' : 'text-gray-600'}`}>
       {formatDate(expiresAt)}
@@ -254,6 +259,10 @@ export default function OverridesTable({
                 {o.revoked ? (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600">
                     Revoked
+                  </span>
+                ) : isExpired(o.expires_at) ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600" title="Past expires_at: no longer applied">
+                    Expired
                   </span>
                 ) : (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-700">

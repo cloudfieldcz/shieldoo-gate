@@ -71,6 +71,9 @@ type projectCVEIgnore struct {
 	ComponentID          int64      `db:"component_id" json:"component_id"`
 	ComponentName        string     `db:"component_name" json:"component_name"`
 	ComponentDisplayName string     `db:"component_display_name" json:"component_display_name,omitempty"`
+	// ComponentEnabled is false for a disabled component: its ignores are
+	// still listed (marked, not hidden) so nothing disappears silently.
+	ComponentEnabled bool `db:"component_enabled" json:"component_enabled"`
 	CVEID                string     `db:"cve_id" json:"cve_id"`
 	PackageName          string     `db:"package_name" json:"package_name"`
 	PackageVersion       string     `db:"package_version" json:"package_version,omitempty"`
@@ -87,6 +90,7 @@ func (s *Server) listProjectCVEIgnores(ctx context.Context, projectID int64) ([]
 	err := s.db.SelectContext(ctx, &out,
 		`SELECT ci.id, ci.component_id, c.name AS component_name,
 		        COALESCE(c.display_name, '') AS component_display_name,
+		        c.enabled AS component_enabled,
 		        ci.cve_id, ci.package_name, COALESCE(ci.package_version, '') AS package_version,
 		        ci.reason, ci.created_by_email, ci.created_at, ci.expires_at
 		   FROM cve_ignores ci

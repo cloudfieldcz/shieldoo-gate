@@ -122,6 +122,7 @@ type exceptionsResponse struct {
 		ComponentID          int64  `json:"component_id"`
 		ComponentName        string `json:"component_name"`
 		ComponentDisplayName string `json:"component_display_name"`
+		ComponentEnabled     bool   `json:"component_enabled"`
 		CVEID                string `json:"cve_id"`
 		PackageName          string `json:"package_name"`
 		PackageVersion       string `json:"package_version"`
@@ -164,6 +165,24 @@ func TestHandleGetProjectExceptions_ReturnsActiveOverridesAndIgnores(t *testing.
 	assert.Equal(t, "web display", ig.ComponentDisplayName)
 	assert.Equal(t, "2.32.3", ig.PackageVersion)
 	assert.Equal(t, "bob@example.com", ig.CreatedByEmail)
+	assert.True(t, ig.ComponentEnabled)
+}
+
+func TestHandleGetProjectExceptions_DisabledComponent_IgnoreMarkedNotHidden(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	pid := seedProject(t, svc, "acme")
+	old := seedProjectComponent(t, db, pid, "legacy")
+	insertCVEIgnore(t, db, old, "CVE-2024-0009", "urllib3", "", false)
+	_, err := db.Exec(`UPDATE components SET enabled = FALSE WHERE id = ?`, old)
+	require.NoError(t, err)
+
+	rec := doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/exceptions", pid), nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body exceptionsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Len(t, body.CVEIgnores, 1)
+	assert.Equal(t, "CVE-2024-0009", body.CVEIgnores[0].CVEID)
+	assert.False(t, body.CVEIgnores[0].ComponentEnabled)
 }
 
 func TestHandleGetProjectExceptions_Empty_ReturnsEmptyArrays(t *testing.T) {

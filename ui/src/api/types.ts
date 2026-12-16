@@ -356,6 +356,8 @@ export interface ProjectCVEIgnore {
   component_id: number
   component_name: string
   component_display_name?: string
+  /** False for a disabled component (ignore still listed, marked). */
+  component_enabled: boolean
   cve_id: string
   package_name: string
   package_version?: string

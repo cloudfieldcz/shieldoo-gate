@@ -195,6 +195,14 @@ function CVEIgnoresSection({ ignores }: { ignores: ProjectCVEIgnore[] }) {
                     >
                       {ig.component_display_name || ig.component_name}
                     </Link>
+                    {!ig.component_enabled && (
+                      <span
+                        className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-medium bg-gray-100 text-gray-600 border border-gray-200"
+                        title="The component is disabled; its ignore stays on record."
+                      >
+                        disabled
+                      </span>
+                    )}
                   </td>
                   <td className="px-3 py-3 text-gray-600 max-w-[18rem]">
                     <div className="truncate" title={ig.reason}>{ig.reason}</div>
