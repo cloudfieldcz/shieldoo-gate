@@ -239,6 +239,18 @@ Example — project A holds an ALLOW override for `pypi:evil`, project B does no
 
 The order does not matter: if B pulls first, B gets 403, then A gets 200. Docker images follow the same rules, including the HEAD probe that the docker client sends before GET.
 
+### Upgrading to ADR-023
+
+- **Quarantine reasons.** Migration `044_mark_soft_quarantines` marks legacy `QUARANTINED` rows as soft, so per-project release keeps working for existing scanner, license and typosquat quarantines (for example version-diff AI false positives):
+  - `license policy: ...` (license re-evaluation) → `soft quarantine: license policy: ...`;
+  - fresh-scan license reasons (`license ...`, `license: ...`, `unknown license ...`) → `soft quarantine: license policy: ...`;
+  - a license reason on an artifact that a scanner flagged MALICIOUS or SUSPICIOUS → generic soft (needs an ALLOW override; the project's license policy alone does not lift it);
+  - every other reason → `soft quarantine: <reason>`.
+  
+  These stay hard: `INTEGRITY VIOLATION…`, `tag mutability detected…`, `sandbox behavioral analysis…`, `manual quarantine…`, `threat feed:…`, an empty or NULL reason (legacy manual quarantine), and any artifact with a MALICIOUS result from `builtin-threat-feed` or `hash-verifier`. Rows that already carry the marker are skipped, so the migration is safe to re-run.
+- **Global overrides.** Rows with `project_id IS NULL` stop matching; the override-replication migration copies them into every project.
+- **Releases** now need `project_id` (API and UI).
+
 ### Override Lifecycle
 
 ```
