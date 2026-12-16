@@ -149,7 +149,7 @@ The scanner seeds the `popular_packages` table from embedded data on first run. 
 | Ecosystem | Allowlist name format | Synthetic ID shape | Block status |
 |---|---|---|---|
 | PyPI | bare canonical name (e.g. `requests`) | `pypi:name:*` | 403 |
-| npm | bare or scoped (`lodash`, `@scope/name`) | `npm:name:*` (slashes → `_`, `@` stripped) | 403 |
+| npm | bare or scoped (`lodash`, `@scope/name`) | `npm:name:*` (scoped: `npm:_<len>_scope_name:*`, see [npm Artifact ID Format](adapters.md#artifact-id-format)) | 403 |
 | NuGet | PascalCase id (`Newtonsoft.Json`) | `nuget:Id:*` | 403 |
 | Maven | `groupId:artifactId` (`com.google.guava:guava`) | `maven:groupId:artifactId:*` (4-segment) | 403 |
 | RubyGems | bare gem name (`rails`) | `rubygems:name:*` | 403 |

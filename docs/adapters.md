@@ -192,6 +192,25 @@ Scoped packages are registered as the three explicit `/@{scope}/...` routes abov
 
 3. Scoped packages (`@org/package`) are supported via the dedicated `/@{scope}/...` routes plus `%2f`-decoding middleware.
 
+### Artifact ID Format
+
+npm artifact IDs are `npm:<name-segment>:<version>` (`npm__<index>:...` for an extra index). The name segment is built by `scanner.EncodeNPMArtifactName` and is collision-free (issue #412):
+
+| Package | Artifact ID |
+|---|---|
+| `lodash` | `npm:lodash:4.17.21` |
+| `foo_bar` | `npm:foo_bar:1.0.0` |
+| `@foo/bar` | `npm:_3_foo_bar:1.0.0` |
+| `@angular/core` | `npm:_7_angular_core:17.0.0` |
+
+- Unscoped names are used verbatim.
+- Scoped names become `_<len(scope)>_<scope>_<name>`. The decimal scope length keeps the boundary unambiguous when the scope or name contains `_` (`@a_b/c` → `_3_a_b_c`, `@a/b_c` → `_1_a_b_c`).
+- npm forbids package names starting with `_` or `.`, and the adapter rejects such unscoped names with `400` on every unscoped route. An unscoped request therefore can never address a scoped package's ID, verdict, override or cache entry.
+- The segment contains no `:` or `/` and stays within the cache backends' `[a-zA-Z0-9._-]` charset. The adapter hands it to `cache.Put` as the artifact name, so scoped tarballs are stored at the same key `cache.Get(artifactID)` reads.
+- `artifacts.name` keeps the real package name (`@foo/bar`). Overrides, policy and the UI use that name. `scanner.ArtifactIDPackageName` decodes the segment where only an ID is available (artifact override endpoint, project blocked-attempts fallback).
+
+Before this encoding, `@foo/bar` and `foo_bar` shared `npm:foo_bar:<v>`. Data migration `048_npm_scoped_artifact_ids` rewrites existing scoped rows; see [data model](data-model.md#npm-scoped-artifact-ids-migration-048).
+
 ### Multi-Upstream Indexes
 
 `upstreams.npm` accepts the structured `{ default, extra_indexes }` form (a bare

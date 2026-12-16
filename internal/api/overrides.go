@@ -216,7 +216,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, req.Name, req.Version)
+	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, scanner.ArtifactIDNameSegment(scanner.Ecosystem(req.Ecosystem), req.Name), req.Version)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
@@ -291,7 +291,7 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	artifactID := fmt.Sprintf("%s:%s:%s", override.Ecosystem, override.Name, override.Version)
+	artifactID := fmt.Sprintf("%s:%s:%s", override.Ecosystem, scanner.ArtifactIDNameSegment(scanner.Ecosystem(override.Ecosystem), override.Name), override.Version)
 	userEmail := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
@@ -369,6 +369,9 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	// The ID name segment is an encoding for npm (scoped packages, #412);
+	// overrides match on the real package name.
+	pkgName := scanner.ArtifactIDPackageName(scanner.Ecosystem(parts[0]), parts[1])
 	version := parts[2]
 	if body.Scope == "package" {
 		version = ""
@@ -385,7 +388,7 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	defer tx.Rollback() //nolint:errcheck
 
 	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
-		ProjectID: body.ProjectID, Ecosystem: parts[0], Name: parts[1], Version: version,
+		ProjectID: body.ProjectID, Ecosystem: parts[0], Name: pkgName, Version: version,
 		Scope: body.Scope, Kind: "allow", Reason: body.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
 	if err != nil {

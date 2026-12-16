@@ -62,6 +62,7 @@ In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
 - `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
+- `048_npm_scoped_artifact_ids` — rewrites scoped npm artifact IDs from the colliding legacy segment (`npm:foo_bar:1.0.0` for `@foo/bar`) to the collision-free encoding (`npm:_3_foo_bar:1.0.0`). Quarantined legacy IDs stay blocked. `audit_log` is not rewritten. See [npm scoped artifact IDs (migration 048)](#npm-scoped-artifact-ids-migration-048).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
 SQLite PRAGMAs applied to **every pooled connection**:
@@ -988,6 +989,7 @@ Throughout the system, artifacts are identified by the composite string `"{ecosy
 
 - `pypi:requests:2.32.3`
 - `npm:chalk:5.3.0`
+- `npm:_7_angular_core:17.0.0` — scoped `@angular/core`; see npm note below
 - `nuget:Newtonsoft.Json:13.0.3`
 - `docker:docker_io_library_postgres:18.2-alpine` — see Docker note below
 - `maven:org.apache.commons:commons-lang3:3.14.0` (4-part: `ecosystem:groupId:artifactId:version`)
@@ -1001,5 +1003,18 @@ Throughout the system, artifacts are identified by the composite string `"{ecosy
 - `docker:docker_io_pgvector_pgvector:sha256:b48c110f...`
 
 The same image can therefore appear as multiple rows: one per tag pull and one per manifest digest accessed by clients. The Docker UI groups these by repository name (see `docker_repositories`), and the resolved tag→digest mapping lives in `docker_tags`.
+
+**npm:** scoped packages encode the name segment as `_<len(scope)>_<scope>_<name>` (`@foo/bar` → `_3_foo_bar`); unscoped names are verbatim. npm forbids unscoped names starting with `_`, so the two never collide. `artifacts.name` keeps the real name (`@foo/bar`). Helpers: `scanner.EncodeNPMArtifactName` / `DecodeNPMArtifactName`. See [npm Artifact ID Format](adapters.md#artifact-id-format).
+
+#### npm scoped artifact IDs (migration 048)
+
+Before issue #412 the npm ID dropped `@` and mapped `/` to `_`, so `@foo/bar` and the unscoped `foo_bar` shared one ID: one `artifact_status`, one quarantine, one cache entry. Data migration `048_npm_scoped_artifact_ids` (`internal/config/data_migration_npm_ids.go`) runs once at startup. For every `artifacts` row in `npm` or `npm__<index>` whose `name` starts with `@` and whose ID still has the legacy segment, it does the following in one transaction:
+
+1. Copies the `artifacts` row under the new ID (every column, so later columns are kept).
+2. Repoints `scan_results`, `artifact_status`, `version_diff_results` (`artifact_id` and `previous_artifact`), `artifact_project_usage` and `sbom_metadata` to the new ID.
+3. Does **not** rewrite `audit_log` (append-only). Historical rows keep the legacy ID.
+4. If the legacy status was `QUARANTINED` (hard or soft), keeps the legacy `artifacts` row and re-inserts a copy of the status under the legacy ID (`last_scan_id` NULL). The database cannot tell whether the scoped package or an unscoped look-alike caused the quarantine, so both IDs stay blocked. A hard quarantine is never downgraded. A soft-quarantined legacy ID can be released per project with an override as usual. Otherwise the legacy `artifacts` row is deleted, and an unscoped look-alike gets a fresh scan on its next fetch.
+
+Rows whose new ID already exists, or whose ID does not have the legacy shape, are left untouched and logged. Cache blobs are not moved. The first fetch under the new ID is a cache miss, which re-downloads, re-verifies the recorded SHA-256 and rescans. The old blob stays orphaned under the legacy path until the cache is cleaned. The migration is idempotent.
 
 This ID is used as the primary key in the `artifacts` table and as the `artifact_id` foreign key in related tables. It is computed by `model.Artifact.ID()` and URL-encoded/decoded when used in API paths.

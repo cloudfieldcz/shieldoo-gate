@@ -144,7 +144,7 @@ func decodeScopedPath(next http.Handler) http.Handler {
 // URLs so that downloads are routed through the proxy's scan pipeline.
 func (a *NPMAdapter) handlePackageMetadata(w http.ResponseWriter, r *http.Request) {
 	pkg := chi.URLParam(r, "package")
-	if err := adapter.ValidatePackageName(pkg); err != nil {
+	if err := validateUnscopedName(pkg); err != nil {
 		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{
 			Error:  "invalid package name",
 			Reason: err.Error(),
@@ -162,7 +162,7 @@ func (a *NPMAdapter) handlePackageMetadata(w http.ResponseWriter, r *http.Reques
 func (a *NPMAdapter) handleVersionMetadata(w http.ResponseWriter, r *http.Request) {
 	pkg := chi.URLParam(r, "package")
 	version := chi.URLParam(r, "version")
-	if err := adapter.ValidatePackageName(pkg); err != nil {
+	if err := validateUnscopedName(pkg); err != nil {
 		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{Error: "invalid package name"})
 		return
 	}
@@ -176,9 +176,26 @@ func (a *NPMAdapter) handleVersionMetadata(w http.ResponseWriter, r *http.Reques
 func (a *NPMAdapter) handleTarballDownload(w http.ResponseWriter, r *http.Request) {
 	pkg := chi.URLParam(r, "package")
 	tarball := chi.URLParam(r, "tarball")
+	if err := validateUnscopedName(pkg); err != nil {
+		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{Error: "invalid package name"})
+		return
+	}
 	idx := a.firstIndexFor(pkg)
 	upstreamURL := strings.TrimRight(idx.URL, "/") + "/" + pkg + "/-/" + tarball
 	a.downloadScanServe(w, r, upstreamURL, pkg, tarball, idx)
+}
+
+// validateUnscopedName checks an unscoped package path segment: the generic
+// charset rule plus the npm artifact-ID rule that unscoped names must not
+// start with '_' or '.' — the leading '_' is reserved for encoded scoped names
+// (scanner.EncodeNPMArtifactName), so an unscoped request may never address a
+// scoped package's artifact ID, verdict or cache entry (issue #412).
+func validateUnscopedName(pkg string) error {
+	if err := adapter.ValidatePackageName(pkg); err != nil {
+		return err
+	}
+	_, err := scanner.EncodeNPMArtifactName(pkg)
+	return err
 }
 
 // firstIndexFor recovers the serving index for a download by re-resolving the
@@ -259,8 +276,13 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	// Extract version from tarball name: pkgname-1.2.3.tgz
 	version := extractNPMVersion(pkgName, tarball)
 
-	// Sanitize package name for use as artifact ID component.
-	safeNamePart := strings.NewReplacer("/", "_", "@", "").Replace(pkgName)
+	// Collision-free artifact-ID name segment (#412): @scope/name and an
+	// unscoped look-alike never share an ID, verdict or cache entry.
+	safeNamePart, err := scanner.EncodeNPMArtifactName(pkgName)
+	if err != nil {
+		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{Error: "invalid package name", Reason: err.Error()})
+		return
+	}
 	eco := adapter.NamespacedEcosystem(string(scanner.EcosystemNPM), idx.Name)
 	artifactID := fmt.Sprintf("%s:%s:%s", eco, safeNamePart, version)
 	authHeader := a.resolver.AuthHeader(idx)
@@ -397,6 +419,13 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	}
 
 	// 4. Scan.
+	// Cache backends build the Put key from artifact.Name but the Get key from
+	// the artifact ID. Hand Put the encoded ID name segment so a scoped
+	// package is stored where Get(artifactID) looks (the raw "@scope/name" is
+	// rejected by the local backend and lands on an unreachable object key).
+	cacheArtifact := scanArtifact
+	cacheArtifact.Name = safeNamePart
+
 	log.Info().Str("artifact", artifactID).Str("client", r.RemoteAddr).Msg("npm: starting scan pipeline")
 	scanReport, _ := a.scanEngine.ScanAll(pctx, scanArtifact)
 	scanResults := scanReport.Results
@@ -449,7 +478,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+		_ = a.cache.Put(pctx, cacheArtifact, tmpPath)
 		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
@@ -465,7 +494,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	}
 
 	// 7. Allow.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+	_ = a.cache.Put(pctx, cacheArtifact, tmpPath)
 	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 	adapter.ApplyPolicyWarnings(w, r.Context(), a.db, artifactID, policyResult.Warnings)
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
@@ -580,7 +609,7 @@ func (a *NPMAdapter) serveMetadataFanOut(w http.ResponseWriter, r *http.Request,
 		a.resolver.ObserveScopedMiss()
 		eco := adapter.NamespacedEcosystem(string(scanner.EcosystemNPM), claimants[0])
 		md, _ := json.Marshal(map[string]any{"claiming_indexes": claimants})
-		safe := strings.NewReplacer("/", "_", "@", "").Replace(pkg)
+		safe := scanner.ArtifactIDNameSegment(scanner.EcosystemNPM, pkg)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:    model.EventBlocked,
 			ArtifactID:   fmt.Sprintf("%s:%s:*", eco, safe),
@@ -763,7 +792,7 @@ func (a *NPMAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, pk
 	// Sanitization mirrors downloadScanServe so a later cache fetch lines up.
 	// Synthetic typosquat rows always carry version="*" — override scope is
 	// package-wide because typosquat detection is name-based.
-	safeNamePart := strings.NewReplacer("/", "_", "@", "").Replace(pkgName)
+	safeNamePart := scanner.ArtifactIDNameSegment(scanner.EcosystemNPM, pkgName)
 	artifactID := fmt.Sprintf("%s:%s:%s", string(scanner.EcosystemNPM), safeNamePart, adapter.TyposquatPlaceholderVersion)
 
 	// Detached audit context — the request may be canceled (slow client) but

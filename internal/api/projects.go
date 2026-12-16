@@ -15,6 +15,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 type projectCreateRequest struct {
@@ -492,7 +493,8 @@ func (s *Server) resolveArtifactTuple(r *http.Request, artifactID string) (strin
 	if last <= first {
 		return "", "", ""
 	}
-	return artifactID[:first], artifactID[first+1 : last], artifactID[last+1:]
+	eco = artifactID[:first]
+	return eco, scanner.ArtifactIDPackageName(scanner.Ecosystem(eco), artifactID[first+1:last]), artifactID[last+1:]
 }
 
 // attachLicensesToRows batch-loads SBOM licenses for rows with a real
