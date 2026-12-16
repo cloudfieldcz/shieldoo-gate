@@ -891,6 +891,12 @@ key level, so their diagnostic `List` cannot reconstruct Go module IDs exactly.
 No production code path calls `List`; reads, writes and deletes are exact on
 every backend.
 
+Writes go to a temp file (`.tmp-*`, `.blob-tmp-*` for blobs) in the target
+directory and are renamed into place. Reads and `List` ignore every name that
+starts with `.`, so a half-written or crash-orphaned temp file is never served
+or integrity-checked. At startup the gate removes temp files older than one
+hour in the background.
+
 If a cache write fails, the adapter logs a warning (`cache put failed`) and
 still serves the scanned artifact; the next request re-downloads and re-scans it.
 

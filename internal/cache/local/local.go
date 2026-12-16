@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
@@ -116,11 +118,53 @@ func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, err
 	}
 
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() && !isTempName(e.Name()) {
 			return filepath.Join(dir, e.Name()), nil
 		}
 	}
 	return "", cache.ErrNotFound
+}
+
+// isTempName reports whether a directory entry is a temp file (".tmp-" from
+// copyFile, ".blob-tmp-" from PutBlob). Final names never start with '.', so
+// Get, List and the cleanup in Put never touch a file that is still being
+// written or was orphaned by a crash (#413).
+func isTempName(name string) bool {
+	return strings.HasPrefix(name, ".")
+}
+
+// RemoveStaleTemps deletes temp files (".tmp-*", ".blob-tmp-*") under the cache root
+// whose modification time is older than maxAge, left behind by a crash
+// mid-write. Fresh temp files belong to writes in progress and are kept. It
+// returns the number of files removed.
+func (s *LocalCacheStore) RemoveStaleTemps(maxAge time.Duration) (int, error) {
+	cutoff := time.Now().Add(-maxAge)
+	removed := 0
+	err := filepath.WalkDir(s.basePath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() || !(strings.HasPrefix(d.Name(), ".tmp-") || strings.HasPrefix(d.Name(), ".blob-tmp-")) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil // vanished meanwhile (rename finished)
+		}
+		if info.ModTime().Before(cutoff) {
+			if err := os.Remove(path); err == nil {
+				removed++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return removed, fmt.Errorf("local cache: removing stale temp files: %w", err)
+	}
+	return removed, nil
 }
 
 // Put copies localPath into the cache at the appropriate layout path.
@@ -193,7 +237,7 @@ func (s *LocalCacheStore) List(_ context.Context, filter cache.CacheFilter) ([]s
 		if err != nil {
 			return err
 		}
-		if info.IsDir() {
+		if info.IsDir() || isTempName(info.Name()) {
 			return nil
 		}
 
