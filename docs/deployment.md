@@ -293,6 +293,36 @@ Cleanup is optional; with the gate stopped or idle, delete objects whose key
 - `docker/{name}/sha256:{digest}/…` (old digest-reference layout; the new key
   is `docker/{name}/sha256/{digest}/…`).
 
+### Local cache: encoded directory names (#413)
+
+The `local` cache backend now encodes every artifact ID segment into one
+directory name (see
+[Local Cache Storage Layout](configuration.md#local-cache-storage-layout)).
+Before, segments with `/`, `+` or other characters were rejected, so Go
+modules, Go `+incompatible` versions and PyPI `+local` versions were never
+cached and every request re-downloaded and re-scanned them. Expect after the
+upgrade:
+
+- Entries whose ID is all lowercase `a-z0-9._-` keep their directory and stay
+  cached.
+- Entries whose ID contains **uppercase letters** (for example some NuGet,
+  Maven or RubyGems names) map to a new, escaped directory. The old directory is
+  no longer read; the next request re-downloads, re-scans and stores the
+  artifact under the new name. Verdicts and quarantine status live in the
+  database and are not affected.
+- Old directories with uppercase letters are orphaned and cost only disk space.
+  Cleanup is optional; with the gate stopped, remove directories under
+  `cache.local.path` whose name contains an uppercase letter. The same root
+  also holds blob-store data (`sbom/`, `sboms/`, `docker-push/`), whose names
+  may legitimately contain uppercase letters, so exclude those, for example:
+
+  ```bash
+  ROOT=/var/cache/shieldoo-gate   # your cache.local.path
+  find "$ROOT" -mindepth 2 -type d -name '*[A-Z]*' \
+    -not -path "$ROOT/sbom/*" -not -path "$ROOT/sboms/*" -not -path "$ROOT/docker-push/*" \
+    -prune -print            # review, then replace -print with -exec rm -rf {} +
+  ```
+
 ## Local Development (without Docker)
 
 ### Prerequisites

@@ -846,21 +846,47 @@ Artifacts are stored under the configured cache path, organized by ecosystem:
 │   └── chalk/
 │       └── 5.3.0/
 │           └── chalk-5.3.0.tgz
-├── nuget/
-│   └── Newtonsoft.Json/
-│       └── 13.0.3/
-│           └── newtonsoft.json.13.0.3.nupkg
+├── go/
+│   └── github.com%2f%41zure%2fazure-sdk-for-go/
+│       └── v68.0.0%2bincompatible/
+│           └── v68.0.0+incompatible.zip
 └── docker/
-    └── library/
-        └── python/
-            └── sha256_abc123...
+    └── library_python/
+        └── sha256/
+            └── abc123.../
+                └── manifest...
 ```
 
 Each `:`-separated segment of the artifact ID is one directory level and the
-cached file sits directly inside the last one. Every segment must match
-`[A-Za-z0-9._-]+`, so IDs whose name contains `/` (Go module paths) are not
-cached by the local backend. Deleting an artifact removes only the files in its
-own directory; subdirectories of longer IDs nested below it stay.
+cached file sits directly inside the last one. Deleting an artifact removes
+only the files in its own directory; subdirectories of longer IDs nested below
+it stay.
+
+Each segment is encoded into a single directory name
+(`internal/cache/local/encoding.go`):
+
+- `a-z`, `0-9`, `.`, `_` and `-` are kept as is;
+- every other byte, including `/`, `+`, `%`, `@` and **uppercase letters**,
+  becomes `%xx` (two lowercase hex digits). Go module paths
+  (`github.com/rs/zerolog` → `github.com%2frs%2fzerolog`), Go
+  `+incompatible` and PyPI `+local` versions therefore cache like any other ID.
+
+The encoding is injective (`%` is always escaped, so `+` and a literal `%2b`
+never share a directory), produces no uppercase letters (IDs that differ only
+by case stay apart on case-insensitive filesystems such as macOS or Windows
+volumes) and never produces a path separator. Empty, `.` and `..` segments,
+backslashes and control characters are rejected, so a crafted ID cannot leave
+the cache root. `List` decodes directory names back to the exact ID, Go module
+paths included; directories that are not canonical encodings (blob store
+paths, old-layout directories with uppercase letters) are skipped.
+
+The object-store backends (S3, Azure Blob, GCS) keep `/` inside a segment as a
+key level, so their diagnostic `List` cannot reconstruct Go module IDs exactly.
+No production code path calls `List`; reads, writes and deletes are exact on
+every backend.
+
+If a cache write fails, the adapter logs a warning (`cache put failed`) and
+still serves the scanned artifact; the next request re-downloads and re-scans it.
 
 ## Allowlist Format
 

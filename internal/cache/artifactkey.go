@@ -46,7 +46,9 @@ func IsDirectChild(prefix, key string) bool {
 // ArtifactIDFromKey recovers the artifact ID from a key relative to the
 // backend prefix (<segments...>/<sha256>). It returns false for keys with
 // fewer than three ID segments. IDs whose segments contain '/' (Go module
-// paths) cannot be recovered exactly; List is a diagnostic helper only.
+// paths) cannot be recovered exactly from an object-store key; List is a
+// diagnostic helper only. The local backend escapes '/' inside a segment and
+// decodes its directory names itself (internal/cache/local/encoding.go).
 func ArtifactIDFromKey(rel string) (string, bool) {
 	parts := strings.Split(rel, "/")
 	if len(parts) < 4 {

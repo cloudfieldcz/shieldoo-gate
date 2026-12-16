@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
@@ -16,11 +15,9 @@ import (
 // Compile-time interface check.
 var _ cache.CacheStore = (*LocalCacheStore)(nil)
 
-// validNameRe matches safe artifact name components (no path traversal characters).
-var validNameRe = regexp.MustCompile(`^[a-zA-Z0-9._\-]+$`)
-
 // LocalCacheStore stores cached artifacts on the local filesystem.
-// Layout: {basePath}/{ecosystem}/{name}/{version}/{filename}
+// Layout: {basePath}/{seg1}/{seg2}/.../{segN}/{file}, one directory per
+// artifact ID segment, each encoded with encodeSegment (see encoding.go).
 type LocalCacheStore struct {
 	basePath  string
 	maxSizeGB int64
@@ -36,30 +33,24 @@ func NewLocalCacheStore(basePath string, maxSizeGB int64) (*LocalCacheStore, err
 }
 
 // artifactSegments splits an artifact ID into its key segments
-// (cache.ArtifactKeySegments) and validates every segment with validateName,
-// so no segment can carry a path separator or traversal sequence.
+// (cache.ArtifactKeySegments) and maps every segment to its on-disk directory
+// name with encodeSegment. The result is injective and every element is a
+// single safe path element, so the joined path can never leave the cache root
+// or alias another ID's directory.
 func artifactSegments(artifactID string) ([]string, error) {
 	segments, err := cache.ArtifactKeySegments(artifactID)
 	if err != nil {
 		return nil, fmt.Errorf("local cache: %w", err)
 	}
-	for _, seg := range segments {
-		if err := validateName(seg); err != nil {
+	encoded := make([]string, len(segments))
+	for i, seg := range segments {
+		enc, err := encodeSegment(seg)
+		if err != nil {
 			return nil, err
 		}
+		encoded[i] = enc
 	}
-	return segments, nil
-}
-
-// validateName returns an error if a name component is unsafe.
-func validateName(s string) error {
-	if strings.Contains(s, "..") || strings.ContainsAny(s, "/\\") {
-		return fmt.Errorf("local cache: invalid name component %q: contains path traversal", s)
-	}
-	if !validNameRe.MatchString(s) {
-		return fmt.Errorf("local cache: invalid name component %q: does not match allowed characters", s)
-	}
-	return nil
+	return encoded, nil
 }
 
 // artifactDir returns the directory holding the artifact's file: one
@@ -105,7 +96,7 @@ func copyFile(src, dst string) error {
 // Get returns the local filesystem path of a cached artifact.
 // It returns cache.ErrNotFound if no file exists for the given artifactID.
 //
-// SECURITY: validates every name component against validateName before joining
+// SECURITY: encodes every name component with encodeSegment before joining
 // into a filesystem path. Put already does this; doing it here too prevents a
 // caller that read an artifact ID from the database (e.g. backfill loops) from
 // smuggling traversal sequences if a future writer ever forgets to validate.
@@ -133,7 +124,7 @@ func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, err
 }
 
 // Put copies localPath into the cache at the appropriate layout path.
-// All name components are validated to prevent path traversal attacks.
+// All name components are encoded (encodeSegment) to prevent path traversal.
 //
 // Every path segment comes from artifact.ID, parsed exactly as Get, Delete and
 // List parse it; artifact.Name and artifact.Version are ignored. A Maven ID is
@@ -159,7 +150,7 @@ func (s *LocalCacheStore) Put(_ context.Context, artifact scanner.Artifact, loca
 // under the artifact's directory (per-file IDs under a name:version ID) are
 // left alone.
 //
-// SECURITY: validates every name component against validateName before joining
+// SECURITY: encodes every name component with encodeSegment before joining
 // into a filesystem path, mirroring Get/Put. The current caller resolves the ID
 // from the artifacts table (already validated at Put time), but re-validating
 // here keeps RemoveAll from becoming a traversal sink if a future caller ever
@@ -211,23 +202,31 @@ func (s *LocalCacheStore) List(_ context.Context, filter cache.CacheFilter) ([]s
 			return err
 		}
 
+		// <seg1>/.../<segN>/<file>: decode every directory name back to
+		// its ID segment. Names encodeSegment cannot produce (blob store
+		// paths, directories of the pre-#413 layout with uppercase letters)
+		// are skipped.
 		parts := strings.Split(filepath.ToSlash(rel), "/")
-		if len(parts) < 3 {
+		if len(parts) < 4 {
 			return nil
 		}
-		eco, name := parts[0], parts[1]
+		segs := make([]string, len(parts)-1)
+		for i, p := range parts[:len(parts)-1] {
+			dec, ok := decodeSegment(p)
+			if !ok {
+				return nil
+			}
+			segs[i] = dec
+		}
 
-		if filter.Ecosystem != "" && filter.Ecosystem != eco {
+		if filter.Ecosystem != "" && filter.Ecosystem != segs[0] {
 			return nil
 		}
-		if filter.Name != "" && filter.Name != name {
+		if filter.Name != "" && filter.Name != segs[1] {
 			return nil
 		}
 
-		id, ok := cache.ArtifactIDFromKey(filepath.ToSlash(rel))
-		if !ok {
-			return nil
-		}
+		id := strings.Join(segs, ":")
 
 		if !seen[id] {
 			seen[id] = true
