@@ -862,8 +862,14 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 
 	pol, err := e.licenseResolver.ResolveForProject(ctx, projectID, projectLabel)
 	if err != nil {
-		log.Warn().Err(err).Int64("project_id", projectID).Msg("policy: resolve license policy failed — allowing")
-		return PolicyResult{}, false
+		// FAIL-CLOSED, like the cache-hit gate (EvaluateLicensesOnly): without
+		// the policy the engine cannot tell a strict project from a lax one.
+		log.Error().Err(err).Int64("project_id", projectID).Str("artifact_id", artifact.ID).
+			Msg("policy: resolve license policy failed — blocking (fail-closed)")
+		return PolicyResult{
+			Action: ActionBlock,
+			Reason: fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifact.ID),
+		}, true
 	}
 
 	// "disabled" mode for this project → skip.
@@ -883,7 +889,13 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 		if err == nil && meta != nil {
 			licenses = meta.Licenses()
 		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			log.Warn().Err(err).Str("artifact_id", artifact.ID).Msg("policy: sbom metadata read failed")
+			// FAIL-CLOSED, like the cache-hit gate.
+			log.Error().Err(err).Str("artifact_id", artifact.ID).
+				Msg("policy: sbom metadata read failed — blocking (fail-closed)")
+			return PolicyResult{
+				Action: ActionBlock,
+				Reason: fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifact.ID),
+			}, true
 		}
 	}
 

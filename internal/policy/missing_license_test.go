@@ -107,3 +107,19 @@ func TestEvaluate_NoLicensesStrictProject_BlocksAndSharedRowIsSoftLicense(t *tes
 	r = eng.Evaluate(lax, art, clean)
 	assert.Equal(t, policy.ActionAllow, r.Action, "a project without an allowlist follows on_sbom_error")
 }
+
+// A broken license policy lookup must not let the fresh pull through: the
+// cache-hit gate fails closed, so the fresh path does too.
+func TestEvaluate_LicenseResolverError_FailsClosed(t *testing.T) {
+	eng, db := newPolicyLicenseEngine(t, license.Policy{Blocked: []string{"GPL-3.0-only"}}, license.ActionAllow)
+	ctx := projectWithPolicy(t, db, "broken", `[]`, "allow")
+	_, err := db.Exec(`DROP TABLE project_license_policy`)
+	require.NoError(t, err)
+	art := scanner.Artifact{ID: "npm:nolicense:1.0", Ecosystem: scanner.EcosystemNPM, Name: "nolicense", Version: "1.0"}
+	clean := []scanner.ScanResult{{ScannerID: "trivy", Verdict: scanner.VerdictClean, Confidence: 1, Licenses: []string{"MIT"}}}
+
+	r := eng.Evaluate(ctx, art, clean)
+	assert.Equal(t, policy.ActionBlock, r.Action)
+	assert.Contains(t, r.Reason, "fail-closed")
+	assert.Equal(t, policy.ActionBlock, eng.EvaluateLicensesOnly(ctx, art.ID).Action, "the cache hit agrees")
+}

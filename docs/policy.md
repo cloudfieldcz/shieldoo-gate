@@ -92,7 +92,15 @@ A strict policy admits only licenses it knows; a license that was never evaluate
 
 The shared verdict uses the **global** policy: when the global policy is strict, the shared row becomes a soft license quarantine, and each project's own license policy decides on its cache hits (a non-strict project is served). An ALLOW override for the project lifts the block.
 
+**Lookup errors fail closed.** If the license policy cannot be resolved for the project, or the `sbom_metadata` read fails, the artifact is blocked (`license: policy resolver error … (fail-closed)` / `license: metadata read error … (fail-closed)`) on the fresh pull and on cache hits alike. (Before, the fresh path allowed on these errors while the cache hit blocked.)
+
+**License re-evaluation.** Changing the global or a project license policy re-evaluates stored artifacts against the global policy (`internal/api/license_reevaluation.go`): artifacts with license metadata, plus `CLEAN` artifacts without it and license soft quarantines without it. With a strict global policy (or `on_sbom_error: block`), `CLEAN` artifacts without license metadata become a soft license quarantine; relaxing the policy releases them. Scanner quarantines and `PENDING_SCAN` rows are not touched.
+
 > **Upgrade note (#396).** Deployments whose global or per-project license policy has an `allowed` list or `unknown_action: block` now block artifacts without license metadata on the fresh pull and on cache hits, where they used to serve them. Check the projects with an allowlist before upgrading. To serve a specific artifact, give the project an ALLOW override; to restore the old behaviour for a whole project, drop its allowlist and `unknown_action: block` (use a block list instead). Non-strict policies are unchanged.
+>
+> Trivy is the scanner that extracts licenses, and it is usually best-effort. Under a strict policy, a Trivy outage (or Trivy returning no licenses) means fresh pulls have no license data, so they are blocked and the shared row becomes a soft license quarantine (fail-closed), even though the security scanners passed. A blocked artifact is not cached, so once Trivy is back the next pull scans it again and gets the licenses; meanwhile an ALLOW override serves it to its project.
+>
+> After the upgrade, the first license policy change triggers a re-evaluation that soft-quarantines `CLEAN` artifacts without license metadata when the global policy is strict.
 
 ### Step 4: Required Scanner Availability
 
