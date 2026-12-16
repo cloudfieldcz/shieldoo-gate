@@ -62,8 +62,12 @@ source "${SCRIPT_DIR}/test_override_migration.sh"
 # Empty (default) runs every suite.
 e2e_run() {
     local fn="$1" pat
+    local -a pats=()
     if [ -n "${E2E_ONLY:-}" ]; then
-        for pat in ${E2E_ONLY//,/ }; do
+        # read -a splits without pathname expansion, so a pattern such as
+        # test_vuln_scan_* is not expanded against the test_*.sh files.
+        IFS=', ' read -r -a pats <<<"$E2E_ONLY"
+        for pat in "${pats[@]}"; do
             # shellcheck disable=SC2053 # glob match is intended
             if [[ "$fn" == $pat ]]; then
                 "$fn"
