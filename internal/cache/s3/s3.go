@@ -168,17 +168,25 @@ func parseArtifactID(artifactID string) (eco, name, version, filename string, er
 	return parts[0], parts[1], parts[2], "", nil
 }
 
+// artifactObjectKey returns the object key Put writes for artifact. Every
+// segment comes from artifact.ID, parsed exactly as Get, Delete and List
+// parse it, so the stored object always sits under
+// objectKeyPrefixFromID(artifact.ID). artifact.Name and artifact.Version are
+// deliberately ignored: a Maven ID is maven[__<index>]:group:artifact:version
+// with Name "group:artifact", and building the key from Name made Put write
+// eco/group:artifact/version/version/ while Get looked under
+// eco/group/artifact/version/, so Maven never hit the cache (#402).
+func (s *S3CacheStore) artifactObjectKey(artifact scanner.Artifact, sha string) (string, error) {
+	eco, name, version, filename, err := parseArtifactID(artifact.ID)
+	if err != nil {
+		return "", err
+	}
+	return s.objectKey(eco, name, version, filename, sha), nil
+}
+
 // Put uploads a local file to S3 and verifies SHA256 integrity after upload.
 func (s *S3CacheStore) Put(ctx context.Context, artifact scanner.Artifact, localPath string) error {
-	eco := string(artifact.Ecosystem)
-	name := artifact.Name
-	version := artifact.Version
 	sha := artifact.SHA256
-
-	_, _, _, filenameFromID, err := parseArtifactID(artifact.ID)
-	if err != nil {
-		return fmt.Errorf("s3 cache: parsing artifact ID %s: %w", artifact.ID, err)
-	}
 
 	if sha == "" {
 		// Compute SHA256 of the file if not provided.
@@ -189,7 +197,10 @@ func (s *S3CacheStore) Put(ctx context.Context, artifact scanner.Artifact, local
 		sha = computed
 	}
 
-	key := s.objectKey(eco, name, version, filenameFromID, sha)
+	key, err := s.artifactObjectKey(artifact, sha)
+	if err != nil {
+		return fmt.Errorf("s3 cache: parsing artifact ID %s: %w", artifact.ID, err)
+	}
 
 	f, err := os.Open(localPath)
 	if err != nil {

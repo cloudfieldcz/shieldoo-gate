@@ -143,12 +143,13 @@ func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, err
 
 // Put copies localPath into the cache at the appropriate layout path.
 // All name components are validated to prevent path traversal attacks.
+//
+// Every path segment comes from artifact.ID, parsed exactly as Get, Delete and
+// List parse it; artifact.Name and artifact.Version are ignored. A Maven ID is
+// maven[__<index>]:group:artifact:version with Name "group:artifact", so
+// building the path from Name stored Maven where Get never looked (#402).
 func (s *LocalCacheStore) Put(_ context.Context, artifact scanner.Artifact, localPath string) error {
-	eco := string(artifact.Ecosystem)
-	name := artifact.Name
-	version := artifact.Version
-
-	_, _, _, filenameFromID, err := parseArtifactID(artifact.ID)
+	eco, name, version, filenameFromID, err := parseArtifactID(artifact.ID)
 	if err != nil {
 		return err
 	}

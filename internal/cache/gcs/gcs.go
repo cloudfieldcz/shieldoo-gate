@@ -125,17 +125,25 @@ func parseArtifactID(artifactID string) (eco, name, version, filename string, er
 	return parts[0], parts[1], parts[2], "", nil
 }
 
+// artifactObjectKey returns the object key Put writes for artifact. Every
+// segment comes from artifact.ID, parsed exactly as Get, Delete and List
+// parse it, so the stored object always sits under
+// objectKeyPrefixFromID(artifact.ID). artifact.Name and artifact.Version are
+// deliberately ignored: a Maven ID is maven[__<index>]:group:artifact:version
+// with Name "group:artifact", and building the key from Name made Put write
+// eco/group:artifact/version/version/ while Get looked under
+// eco/group/artifact/version/, so Maven never hit the cache (#402).
+func (s *GCSCacheStore) artifactObjectKey(artifact scanner.Artifact, sha string) (string, error) {
+	eco, name, version, filename, err := parseArtifactID(artifact.ID)
+	if err != nil {
+		return "", err
+	}
+	return s.objectKey(eco, name, version, filename, sha), nil
+}
+
 // Put uploads a local file to GCS.
 func (s *GCSCacheStore) Put(ctx context.Context, artifact scanner.Artifact, localPath string) error {
-	eco := string(artifact.Ecosystem)
-	name := artifact.Name
-	version := artifact.Version
 	sha := artifact.SHA256
-
-	_, _, _, filenameFromID, err := parseArtifactID(artifact.ID)
-	if err != nil {
-		return fmt.Errorf("gcs cache: parsing artifact ID %s: %w", artifact.ID, err)
-	}
 
 	if sha == "" {
 		computed, err := computeFileSHA256(localPath)
@@ -145,7 +153,10 @@ func (s *GCSCacheStore) Put(ctx context.Context, artifact scanner.Artifact, loca
 		sha = computed
 	}
 
-	key := s.objectKey(eco, name, version, filenameFromID, sha)
+	key, err := s.artifactObjectKey(artifact, sha)
+	if err != nil {
+		return fmt.Errorf("gcs cache: parsing artifact ID %s: %w", artifact.ID, err)
+	}
 
 	f, err := os.Open(localPath)
 	if err != nil {

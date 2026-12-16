@@ -321,3 +321,29 @@ func TestLocalCacheStore_List_FourSegment_ReturnsFullID(t *testing.T) {
 	assert.Contains(t, ids, "pypi:cffi:2.0.0:cffi-2.0.0-cp312-cp312-macosx_11_0_arm64.whl")
 	assert.Contains(t, ids, "npm:lodash:4.17.21")
 }
+
+// Maven ids carry a colon inside the coordinate name
+// (maven:group:artifact:version, Name "group:artifact"); Put must store the
+// artifact where Get looks for it (#402).
+func TestLocalCacheStore_PutGet_MavenID_RoundTrip(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+	src := writeTempFile(t, "maven jar")
+
+	for _, artifact := range []scanner.Artifact{
+		{ID: "maven:org.slf4j:slf4j-api:2.0.13", Ecosystem: scanner.EcosystemMaven, Name: "org.slf4j:slf4j-api", Version: "2.0.13"},
+		{ID: "maven__private:com.mycompany:lib:1.0.0", Ecosystem: scanner.Ecosystem("maven__private"), Name: "com.mycompany:lib", Version: "1.0.0"},
+	} {
+		require.NoError(t, store.Put(ctx, artifact, src), artifact.ID)
+
+		gotPath, err := store.Get(ctx, artifact.ID)
+		require.NoError(t, err, artifact.ID)
+		data, err := os.ReadFile(gotPath)
+		require.NoError(t, err)
+		assert.Equal(t, "maven jar", string(data))
+
+		ids, err := store.List(ctx, cache.CacheFilter{})
+		require.NoError(t, err)
+		assert.Contains(t, ids, artifact.ID)
+	}
+}

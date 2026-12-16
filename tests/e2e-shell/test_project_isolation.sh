@@ -313,15 +313,6 @@ test_project_isolation_seeded() {
             log_skip "Seeded ${key}: artifact URL not resolvable upstream"
             continue
         fi
-        if [ "$key" = "maven" ] && [ -n "${SGW_CACHE_BACKEND:-}" ] && [ "${SGW_CACHE_BACKEND}" != "local" ]; then
-            # Known pre-existing defect: the object-store caches (S3, Azure
-            # Blob) store a Maven artifact under its name but split the id
-            # maven:group:artifact:version as eco:name:version:filename on
-            # Get, so a Maven artifact never hits the cache and every request
-            # re-scans (parseArtifactID in internal/cache/{s3,azureblob}).
-            log_skip "Seeded maven: ${SGW_CACHE_BACKEND} cache never hits Maven ids (known defect), no cache-hit path to test"
-            continue
-        fi
         # 1. A fetches the clean artifact: fresh scan, cached, shared CLEAN.
         code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 300 -u "${la}:${SGW_PROXY_TOKEN}" "$url") || true
         if [ "$code" != "200" ]; then

@@ -692,6 +692,13 @@ s3://my-bucket/
 └── nuget/Newtonsoft.Json/13.0.3/jkl012...
 ```
 
+Every key segment comes from the artifact ID (`ecosystem:name:version[:filename]`,
+split on `:`), the same way reads, deletes and listing parse it. A Maven ID
+`maven:group:artifact:version` therefore lands at
+`maven/{group}/{artifact}/{version}/{sha256}` (for example
+`maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses
+`maven__{index}/…`. The Azure Blob, GCS and local backends use the same layout.
+
 ### Authentication
 
 The S3 backend supports two authentication modes:
