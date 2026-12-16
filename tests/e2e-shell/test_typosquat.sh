@@ -2,6 +2,22 @@
 # test_typosquat.sh — Typosquatting detection e2e tests for Shieldoo Gate
 # Sourced by run_all.sh; defines test_typosquat(). Do NOT set -e here.
 
+# _typo_assert_scoped context url — after a release for the ci-bot project:
+# ci-bot passes the gate, a second project is still blocked (ADR-023: a
+# release is a project ALLOW override, never a global unblock).
+_typo_assert_scoped() {
+    local ctx="$1" url="$2" other
+    other=$(e2e_project_id "e2e-typo-other")
+    e2e_assert_passed "Typosquat: ${ctx}: releasing project (ci-bot) passes the gate" \
+        "$(e2e_gate_outcome ci-bot GET "$url")"
+    if [ -z "$other" ]; then
+        log_fail "Typosquat: ${ctx}: cannot create project e2e-typo-other"
+        return
+    fi
+    e2e_assert_blocked "Typosquat: ${ctx}: another project stays blocked after ci-bot's release" \
+        "$(e2e_gate_outcome e2e-typo-other GET "$url")"
+}
+
 test_typosquat() {
     log_section "Typosquatting Detection Tests"
 
@@ -175,6 +191,7 @@ test_typosquat() {
         else
             log_pass "Typosquat override: re-fetch of 'lodsah' no longer blocked (HTTP $recheck_status)"
         fi
+        _typo_assert_scoped "npm 'lodsah'" "${E2E_NPM_URL}/lodsah"
     elif [ -z "$release_pid" ]; then
         log_skip "Typosquat override: per-project release needs proxy auth (no project on requests)"
     else
@@ -257,6 +274,7 @@ test_typosquat() {
             "[.data[] | select(.artifact_id == \"${pypi_typo_id_literal}\")] | length" 2>/dev/null || echo "0")
         assert_eq "Typosquat regression (pypi): no INTEGRITY_VIOLATION event for synthetic row" \
             "0" "$integrity_events"
+        _typo_assert_scoped "PyPI 'requestes'" "${E2E_PYPI_URL}/packages/requestes/requestes-1.0.0.tar.gz"
     fi
 
     # ------------------------------------------------------------------
@@ -288,6 +306,7 @@ test_typosquat() {
             local nuget_after_release
             nuget_after_release=$(api_jq "/api/v1/artifacts/${nuget_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
             assert_eq "Typosquat: NuGet shared status stays QUARANTINED after per-project release" "QUARANTINED" "$nuget_after_release"
+            _typo_assert_scoped "NuGet 'Newtonsoft.Jsom'" "${E2E_NUGET_URL}/v3/registration/Newtonsoft.Jsom/index.json"
         else
             log_skip "Typosquat: NuGet per-project release needs proxy auth"
         fi
@@ -321,6 +340,7 @@ test_typosquat() {
             local maven_after_release
             maven_after_release=$(api_jq "/api/v1/artifacts/${maven_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
             assert_eq "Typosquat: Maven shared status stays QUARANTINED after per-project release" "QUARANTINED" "$maven_after_release"
+            _typo_assert_scoped "Maven 'guave'" "${E2E_MAVEN_URL}/com/google/guava/guave/32.0.1-jre/guave-32.0.1-jre.jar"
         else
             log_skip "Typosquat: Maven per-project release needs proxy auth"
         fi
@@ -353,6 +373,7 @@ test_typosquat() {
             local rubygems_after_release
             rubygems_after_release=$(api_jq "/api/v1/artifacts/${rubygems_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
             assert_eq "Typosquat: RubyGems shared status stays QUARANTINED after per-project release" "QUARANTINED" "$rubygems_after_release"
+            _typo_assert_scoped "RubyGems 'railz'" "${E2E_RUBYGEMS_URL}/gems/railz-7.1.3.gem"
         else
             log_skip "Typosquat: RubyGems per-project release needs proxy auth"
         fi
@@ -388,6 +409,7 @@ test_typosquat() {
             local gomod_after_release
             gomod_after_release=$(api_jq "/api/v1/artifacts/${gomod_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
             assert_eq "Typosquat: gomod shared status stays QUARANTINED after per-project release" "QUARANTINED" "$gomod_after_release"
+            _typo_assert_scoped "gomod 'vipper'" "${E2E_GOMOD_URL}/github.com/spf13/vipper/@v/v1.0.0.info"
         else
             log_skip "Typosquat: gomod per-project release needs proxy auth"
         fi
@@ -432,6 +454,7 @@ test_typosquat() {
             local docker_after_release
             docker_after_release=$(api_jq "/api/v1/artifacts/${docker_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
             assert_eq "Typosquat: Docker shared status stays QUARANTINED after per-project release" "QUARANTINED" "$docker_after_release"
+            _typo_assert_scoped "Docker 'library/nginxx'" "${E2E_DOCKER_URL}/v2/library/nginxx/manifests/latest"
         else
             log_skip "Typosquat: Docker per-project release needs proxy auth"
         fi

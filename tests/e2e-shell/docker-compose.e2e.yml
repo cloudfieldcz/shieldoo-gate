@@ -140,6 +140,9 @@ services:
       SGW_PROXY_TOKEN: "${SGW_PROXY_TOKEN:-}"
       # Projects mode (pass through so test_license_policy.sh adapts assertions)
       SGW_PROJECTS_MODE: "${SGW_PROJECTS_MODE:-lazy}"
+      # Suite filter for run_all.sh (empty = all suites), e.g.
+      # E2E_ONLY="test_project_isolation_* test_override_migration"
+      E2E_ONLY: "${E2E_ONLY:-}"
       # Docker-in-Docker access (no socket mount)
       DOCKER_HOST: "tcp://docker-dind:2375"
     networks:
