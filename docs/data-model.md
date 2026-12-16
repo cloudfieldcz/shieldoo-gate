@@ -394,7 +394,7 @@ License-policy decisions are project-scoped: project A may block GPL-3.0 while p
 
 - **Backfill.** For every existing project, the migration mirrors active global `manual release` rows into per-project allow rows (`created_by='migration:036'`). Globals stay (revoked=FALSE). Since ADR-023 the engine ignores them. The migration is idempotent (`NOT EXISTS` guard + `ON CONFLICT DO NOTHING`) and safe to re-run.
 - **Runtime guard (removed by ADR-023).** `POST /api/v1/artifacts/{id}/release` used to refuse license-flavoured quarantines with HTTP 409. Since [ADR-023](adr/ADR-023-per-project-override-precedence.md) the endpoint requires `project_id` and always writes a per-project allow row, so the guard and `internal/api/license_predicate.go` are gone. The endpoint now returns 409 `hard_quarantine` only for a hard quarantine.
-- **UI.** The Project Detail page renders a "Project license overrides" panel listing active per-project allow/deny rows with a per-row Revoke. The global Artifact Detail panel swaps its Release button for an info banner when the artifact is license-quarantined.
+- **UI.** The Project Detail **Overrides** tab lists active per-project allow/deny rows with a per-row Revoke (it replaced the former "Project license overrides" panel, #387). The global Artifact Detail panel swaps its Release button for an info banner when the artifact is license-quarantined.
 
 Since ADR-023 every quarantine reason uses the same per-project release flow. Hard quarantines (integrity violations, tag mutability, sandbox, manual) cannot be released.
 
