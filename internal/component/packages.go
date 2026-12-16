@@ -155,47 +155,178 @@ func PackageRefsFromSBOM(body []byte) ([]PackageRef, error) {
 	return out, nil
 }
 
-// ReplaceComponentPackages atomically swaps a component's package inventory.
-func (s *Store) ReplaceComponentPackages(ctx context.Context, componentID int64, pkgs []PackageRef) error {
+// defaultInventoryChunk bounds the rows one inventory transaction touches, so a
+// large SBOM never holds the SQLite writer lock for the whole inventory.
+const defaultInventoryChunk = 500
+
+// inventoryStmtRows bounds the rows of one INSERT/DELETE statement (4 bind
+// parameters per row, well under SQLite and PostgreSQL limits).
+const inventoryStmtRows = 200
+
+// ReplaceComponentPackages publishes pkgs as the package inventory of
+// componentID, as produced by scan run scanRunID. The caller must have called
+// SetLastScanID(componentID, scanRunID) first.
+//
+// Ordering: the inventory is only written while scanRunID is still the
+// component's last_scan_id. An older run that finishes after a newer one has
+// published returns applied=false and writes nothing, and a run superseded
+// mid-write stops at the next chunk; the newer run then converges the
+// inventory to its own SBOM.
+//
+// Lock time: only the difference against the stored inventory is written, in
+// transactions of at most inventoryChunk rows, so concurrent proxy writes get
+// the SQLite writer lock between chunks. The write is not atomic: after a
+// failed chunk, or when a superseding run never writes, the inventory stays
+// partially updated until the component's next successful scan. It is
+// informational only and never feeds policy or serving decisions.
+func (s *Store) ReplaceComponentPackages(ctx context.Context, componentID, scanRunID int64, pkgs []PackageRef) (applied bool, err error) {
+	var current *int64
+	if err := s.db.GetContext(ctx, &current,
+		`SELECT last_scan_id FROM components WHERE id = ?`, componentID); err != nil {
+		return false, fmt.Errorf("component_packages: read last_scan_id: %w", err)
+	}
+	if current == nil || *current != scanRunID {
+		return false, nil
+	}
+
+	// Read after the ownership check: once last_scan_id is ours, no older run
+	// can commit another chunk, so this snapshot is what we converge from.
+	var existing []PackageRef
+	if err := s.db.SelectContext(ctx, &existing,
+		`SELECT ecosystem, name, version FROM component_packages WHERE component_id = ?`, componentID); err != nil {
+		return false, fmt.Errorf("component_packages: read: %w", err)
+	}
+	want := make(map[PackageRef]struct{}, len(pkgs))
+	for _, p := range pkgs {
+		want[p] = struct{}{}
+	}
+	have := make(map[PackageRef]struct{}, len(existing))
+	var toDelete []PackageRef
+	for _, p := range existing {
+		have[p] = struct{}{}
+		if _, ok := want[p]; !ok {
+			toDelete = append(toDelete, p)
+		}
+	}
+	var toInsert []PackageRef
+	for _, p := range pkgs {
+		if _, ok := have[p]; !ok {
+			toInsert = append(toInsert, p)
+			have[p] = struct{}{} // dedupe repeated input refs
+		}
+	}
+
+	chunk := s.inventoryChunk
+	if chunk <= 0 {
+		chunk = defaultInventoryChunk
+	}
+	type op struct {
+		del bool
+		ref PackageRef
+	}
+	ops := make([]op, 0, len(toDelete)+len(toInsert))
+	for _, p := range toDelete {
+		ops = append(ops, op{del: true, ref: p})
+	}
+	for _, p := range toInsert {
+		ops = append(ops, op{ref: p})
+	}
+	for start := 0; start < len(ops); start += chunk {
+		var dels, ins []PackageRef
+		for _, o := range ops[start:min(start+chunk, len(ops))] {
+			if o.del {
+				dels = append(dels, o.ref)
+			} else {
+				ins = append(ins, o.ref)
+			}
+		}
+		ok, err := s.applyInventoryChunk(ctx, componentID, scanRunID, dels, ins)
+		if err != nil || !ok {
+			return false, err
+		}
+		if s.afterInventoryChunk != nil {
+			s.afterInventoryChunk()
+		}
+	}
+	return true, nil
+}
+
+// applyInventoryChunk applies one bounded batch of inventory deletes and
+// inserts in its own transaction. It first takes the component row lock with a
+// no-op UPDATE guarded on last_scan_id = scanRunID: a newer run's
+// SetLastScanID serialises against it, and once that has committed the guard
+// matches nothing and the chunk is skipped (ok=false).
+func (s *Store) applyInventoryChunk(ctx context.Context, componentID, scanRunID int64, dels, ins []PackageRef) (ok bool, err error) {
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("component_packages: begin: %w", err)
+		return false, fmt.Errorf("component_packages: begin: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM component_packages WHERE component_id = ?`, componentID); err != nil {
-		return fmt.Errorf("component_packages: delete: %w", err)
+	res, err := tx.ExecContext(ctx,
+		`UPDATE components SET last_scan_id = last_scan_id WHERE id = ? AND last_scan_id = ?`,
+		componentID, scanRunID)
+	if err != nil {
+		return false, fmt.Errorf("component_packages: ordering guard: %w", err)
 	}
-	const batchSize = 200
-	for start := 0; start < len(pkgs); start += batchSize {
-		end := min(start+batchSize, len(pkgs))
-		placeholders := make([]string, 0, end-start)
-		args := make([]any, 0, (end-start)*4)
-		for _, p := range pkgs[start:end] {
-			placeholders = append(placeholders, "(?, ?, ?, ?)")
+	if n, err := res.RowsAffected(); err != nil {
+		return false, fmt.Errorf("component_packages: ordering guard: %w", err)
+	} else if n == 0 {
+		return false, nil // superseded by a newer run
+	}
+
+	for start := 0; start < len(dels); start += inventoryStmtRows {
+		part := dels[start:min(start+inventoryStmtRows, len(dels))]
+		conds := make([]string, len(part))
+		args := make([]any, 0, 1+len(part)*3)
+		args = append(args, componentID)
+		for i, p := range part {
+			conds[i] = "(ecosystem = ? AND name = ? AND version = ?)"
+			args = append(args, p.Ecosystem, p.Name, p.Version)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM component_packages WHERE component_id = ? AND (`+strings.Join(conds, " OR ")+`)`,
+			args...); err != nil {
+			return false, fmt.Errorf("component_packages: delete: %w", err)
+		}
+	}
+	for start := 0; start < len(ins); start += inventoryStmtRows {
+		part := ins[start:min(start+inventoryStmtRows, len(ins))]
+		placeholders := make([]string, len(part))
+		args := make([]any, 0, len(part)*4)
+		for i, p := range part {
+			placeholders[i] = "(?, ?, ?, ?)"
 			args = append(args, componentID, p.Ecosystem, p.Name, p.Version)
 		}
-		q := `INSERT INTO component_packages (component_id, ecosystem, name, version) VALUES ` +
-			strings.Join(placeholders, ",")
-		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
-			return fmt.Errorf("component_packages: insert: %w", err)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO component_packages (component_id, ecosystem, name, version) VALUES `+
+				strings.Join(placeholders, ","), args...); err != nil {
+			return false, fmt.Errorf("component_packages: insert: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("component_packages: commit: %w", err)
+		return false, fmt.Errorf("component_packages: commit: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // ComponentsForPackages returns, for each requested ref, the enabled
 // components whose latest SBOM lists that package, ordered by project label
 // and component name. Refs must be normalized (NormalizePackageRef); an empty
 // Version matches any version. Refs without a match are absent from the map.
+//
+// projectIDs restricts the result to components of those projects; the filter
+// is applied in SQL so other projects' rows are never loaded. nil means every
+// project (the global artifact list); an empty non-nil slice matches nothing.
 // One query per 500 distinct names — safe for a page of artifacts.
-func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef) (map[PackageRef][]ComponentRef, error) {
+func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef, projectIDs []int64) (map[PackageRef][]ComponentRef, error) {
 	out := make(map[PackageRef][]ComponentRef)
-	if len(refs) == 0 {
+	if len(refs) == 0 || (projectIDs != nil && len(projectIDs) == 0) {
 		return out, nil
+	}
+	projectFilter := ""
+	if projectIDs != nil {
+		projectFilter = ` AND c.project_id IN (?` + strings.Repeat(", ?", len(projectIDs)-1) + `)`
 	}
 	type ecoName struct{ eco, name string }
 	wanted := make(map[ecoName][]PackageRef)
@@ -219,9 +350,12 @@ func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef) (m
 	const chunk = 500
 	for start := 0; start < len(names); start += chunk {
 		part := names[start:min(start+chunk, len(names))]
-		args := make([]any, len(part))
-		for i, n := range part {
-			args[i] = n
+		args := make([]any, 0, len(part)+len(projectIDs))
+		for _, n := range part {
+			args = append(args, n)
+		}
+		for _, id := range projectIDs {
+			args = append(args, id)
 		}
 		var rows []row
 		err := s.db.SelectContext(ctx, &rows,
@@ -232,7 +366,7 @@ func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef) (m
 			   JOIN components c ON c.id = cp.component_id
 			   JOIN projects p ON p.id = c.project_id
 			  WHERE c.enabled = TRUE
-			    AND cp.name IN (?`+strings.Repeat(", ?", len(part)-1)+`)
+			    AND cp.name IN (?`+strings.Repeat(", ?", len(part)-1)+`)`+projectFilter+`
 			  ORDER BY p.label, c.name, c.id`, args...)
 		if err != nil {
 			return nil, fmt.Errorf("component_packages: lookup: %w", err)

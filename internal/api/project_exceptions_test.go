@@ -1,7 +1,6 @@
 package api_test
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -24,7 +23,7 @@ func seedProjectComponent(t *testing.T, db *config.GateDB, projectID int64, name
 	require.NoError(t, err)
 	id, err := res.LastInsertId()
 	require.NoError(t, err)
-	require.NoError(t, component.NewStore(db).ReplaceComponentPackages(context.Background(), id, pkgs))
+	publishInventory(t, db, id, pkgs)
 	return id
 }
 

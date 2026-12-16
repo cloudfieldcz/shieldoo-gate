@@ -340,7 +340,7 @@ Override list responses carry `components`: the enabled components **of the over
 
 - overrides stay per project, not per component — a new component with the same dependency uses the project override automatically;
 - it is empty when the project has no vulnerability scan, for docker packages (SBOM purls never map to proxied docker artifacts) and for legacy global rows;
-- it comes from the `component_packages` inventory (migration 043) via one batch lookup per response, so a page of overrides costs one extra query.
+- it comes from the `component_packages` inventory (migration 043) via one batch lookup per response, so a page of overrides costs one extra query. The lookup is filtered in SQL to the projects of the overrides on the page (`components.project_id IN (...)`), so components of other projects are never loaded.
 
 ### Admin UI: Overrides page, project Overrides tab and release dialog
 
