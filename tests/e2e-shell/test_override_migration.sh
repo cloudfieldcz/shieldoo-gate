@@ -72,14 +72,19 @@ test_override_migration() {
     local sfx
     sfx=$(date +%s)
     local n3="e2e-mig-n3-${sfx}" n5="e2e-mig-n5-${sfx}" n6="e2e-mig-n6-${sfx}" n8="e2e-mig-n8-${sfx}"
-    local n
+    # The pre-scan is on in config.e2e.yaml, so an unblocked seed name is a
+    # failure. The SQL assertions still run; only the proxy checks, which
+    # would prove nothing without the block, are skipped.
+    local n proxy_ok=1
     for n in "$n1" "$n2" "$n4" "$n7"; do
         if [ "$(e2e_gate_outcome "$l1" GET "${E2E_NPM_URL}/${n}")" != "gate_block" ]; then
-            log_skip "Migration 041: npm '${n}' is not blocked by the typosquat pre-scan; proxy checks would prove nothing"
-            return
+            log_fail "Migration 041: npm '${n}' is not blocked by the typosquat pre-scan"
+            proxy_ok=0
         fi
     done
-    log_pass "Migration 041: seed names are blocked for every project before the migration"
+    if [ "$proxy_ok" = 1 ]; then
+        log_pass "Migration 041: seed names are blocked for every project before the migration"
+    fi
 
     # Legacy-shaped rows.
     _mig_seed_override NULL "$n1" allow NULL FALSE "global allow" >/dev/null
@@ -95,8 +100,10 @@ test_override_migration() {
     _mig_seed_override "$p1" "$n8" allow "NOW() - INTERVAL '1 hour'" FALSE "p1 allow n8 expired" >/dev/null
 
     # Before the migration a global row matches nothing (ADR-023).
-    e2e_assert_blocked "Migration 041: before: a global ALLOW does not apply to P1" \
-        "$(e2e_gate_outcome "$l1" GET "${E2E_NPM_URL}/${n1}")"
+    if [ "$proxy_ok" = 1 ]; then
+        e2e_assert_blocked "Migration 041: before: a global ALLOW does not apply to P1" \
+            "$(e2e_gate_outcome "$l1" GET "${E2E_NPM_URL}/${n1}")"
+    fi
 
     if _mig_run_file "${_MIG_DIR}/041_replicate_overrides_to_projects.sql"; then
         log_pass "Migration 041: SQL file ran"
@@ -152,6 +159,11 @@ test_override_migration() {
     assert_eq "Migration 041: a second run changes nothing" "$fp1" "$fp2"
 
     # What each project gets from the proxy.
+    if [ "$proxy_ok" != 1 ]; then
+        log_skip "Migration 041: proxy checks skipped, the seed names were not blocked before the migration (failed above)"
+        _test_mark_soft_quarantines "$l1" "$p1" "$l2"
+        return
+    fi
     local p4 l4
     l4=$(e2e_unique_label mig-p4)
     p4=$(e2e_project_id "$l4")

@@ -120,23 +120,27 @@ test_per_project_overrides() {
     #    pipeline and caches the manifest; A must stay blocked on HEAD + GET.
     # ------------------------------------------------------------------
     local accept="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json"
-    local alpine_url="${E2E_DOCKER_URL}/v2/ghcr.io/jitesoft/alpine/manifests/latest"
-    id=$(e2e_create_override "$pid_a" docker ghcr_io_jitesoft_alpine deny)
+    # gcr.io/distroless/static:nonroot is pinned-tag, tiny and has no
+    # upstream CRITICALs, so it is served in every policy mode (the former
+    # floating ghcr.io/jitesoft/alpine:latest was quarantined in balanced and
+    # permissive passes and the step never ran).
+    local img_url="${E2E_DOCKER_URL}/v2/gcr.io/distroless/static/manifests/nonroot"
+    id=$(e2e_create_override "$pid_a" docker gcr_io_distroless_static deny)
     if [ -n "$id" ]; then
         created_ids+=("$id")
-        assert_eq "Docker deny: A is blocked" "403" "$(_ppo_status "$label_a" GET "$alpine_url" -H "Accept: ${accept}")"
+        assert_eq "Docker deny: A is blocked" "403" "$(_ppo_status "$label_a" GET "$img_url" -H "Accept: ${accept}")"
         local b_code
-        b_code=$(_ppo_status "$label_b" GET "$alpine_url" -H "Accept: ${accept}")
+        b_code=$(_ppo_status "$label_b" GET "$img_url" -H "Accept: ${accept}")
         if [ "$b_code" = "200" ]; then
             log_pass "Docker deny: B is served (HTTP 200)"
             assert_eq "Docker deny: A's HEAD blocked after B cached the image" "403" \
-                "$(_ppo_status "$label_a" HEAD "$alpine_url" -I -H "Accept: ${accept}")"
+                "$(_ppo_status "$label_a" HEAD "$img_url" -I -H "Accept: ${accept}")"
             assert_eq "Docker deny: A's GET blocked after B cached the image" "403" \
-                "$(_ppo_status "$label_a" GET "$alpine_url" -H "Accept: ${accept}")"
+                "$(_ppo_status "$label_a" GET "$img_url" -H "Accept: ${accept}")"
             assert_eq "Docker deny: B's HEAD still served" "200" \
-                "$(_ppo_status "$label_b" HEAD "$alpine_url" -I -H "Accept: ${accept}")"
+                "$(_ppo_status "$label_b" HEAD "$img_url" -I -H "Accept: ${accept}")"
         else
-            log_skip "Docker deny: B pull returned HTTP ${b_code} (upstream or scanner unavailable?)"
+            log_fail "Docker deny: B pull returned HTTP ${b_code} (expected 200 for a clean image)"
         fi
     else
         log_fail "Docker deny: override create failed"
@@ -145,7 +149,7 @@ test_per_project_overrides() {
     # Every row the test created belongs to project A — no global rows.
     local global_rows
     global_rows=$(api_jq "/api/v1/overrides?active=true&per_page=200" \
-        '[.data[] | select(.project_id == null and (.name == "requestes" or .name == "six" or .name == "docker_io_library_nginxx" or .name == "ghcr_io_jitesoft_alpine"))] | length' 2>/dev/null || echo "?")
+        '[.data[] | select(.project_id == null and (.name == "requestes" or .name == "six" or .name == "docker_io_library_nginxx" or .name == "gcr_io_distroless_static"))] | length' 2>/dev/null || echo "?")
     assert_eq "Per-project overrides: no global override rows were created" "0" "$global_rows"
 
     # Project Overrides tab data (#387, #392): A lists its own rows with a

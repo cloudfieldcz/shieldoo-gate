@@ -335,7 +335,7 @@ test_project_isolation_seeded() {
         fi
         st=$(_iso_status "$aid")
         if [ "${st%%|*}" != "CLEAN" ]; then
-            log_skip "Seeded ${key}: shared status after the first fetch is '${st}', not CLEAN"
+            log_fail "Seeded ${key}: shared status after the first fetch is '${st}', not CLEAN"
             continue
         fi
         log_pass "Seeded ${key}: ${aid} cached with shared status CLEAN"
@@ -398,7 +398,7 @@ test_project_isolation_seeded() {
                 | jq -r --argjson id "$oid" '[.data[] | select(.id == $id)][0] | if . == null then "missing" else (.revoked | tostring) end' || true)"
         assert_eq "Seeded ${key}: the rescan created no override for B" "0" \
             "$(api_get "/api/v1/overrides?project_id=${pb}&per_page=200" 2>/dev/null \
-                | jq --arg n "$name" '[.data[] | select(.name == $n)] | length' || true)"
+                | jq --arg n "$name" '[.data[] | select((.name | ascii_downcase) == ($n | ascii_downcase))] | length' || true)"
         if _iso_seed_soft "$aid"; then
             assert_eq "Seeded ${key}: after the rescan A is served under its ALLOW" "200" "$(_iso_http "$la" "$url")"
             e2e_assert_blocked "Seeded ${key}: after the rescan B is still blocked" "$(e2e_gate_outcome "$lb" GET "$url")"
@@ -563,6 +563,31 @@ test_project_isolation_docker() {
         _iso_docker_a_ok "after B's license block"
         assert_eq "Docker A/B: shared status stays CLEAN under B's license policy" "CLEAN" "$(_iso_status "$aid" | cut -d'|' -f1)"
         admin_curl -s -o /dev/null -X DELETE "${E2E_ADMIN_URL}/api/v1/projects/${pb}/license-policy"
+    fi
+
+    # 3b. DENY in A while the shared status is CLEAN: A is blocked on every
+    #     path, B is served, B's fetch does not unblock A, the shared status
+    #     stays CLEAN, and revoking the DENY serves A again.
+    local did
+    did=$(e2e_create_override "$pa" docker "$name" deny)
+    if [ -z "$did" ]; then
+        log_fail "Docker A/B: DENY override create failed (name='${name}')"
+    else
+        e2e_assert_blocked "Docker A/B: DENY in A: A HEAD blocked" "$(e2e_gate_outcome "$la" HEAD "$murl" "${hdr[@]}")"
+        e2e_assert_blocked "Docker A/B: DENY in A: A GET blocked" "$(e2e_gate_outcome "$la" GET "$murl" "${hdr[@]}")"
+        if _iso_crane "$la" digest "$ref"; then log_fail "Docker A/B: DENY in A: crane digest (HEAD) as A succeeded"; else log_pass "Docker A/B: DENY in A: crane digest (HEAD) as A fails"; fi
+        if _iso_crane "$la" manifest "$ref"; then log_fail "Docker A/B: DENY in A: crane manifest (GET) as A succeeded"; else log_pass "Docker A/B: DENY in A: crane manifest (GET) as A fails"; fi
+        assert_eq "Docker A/B: DENY in A: B manifest HEAD 200" "200" \
+            "$(curl -s -o /dev/null -w "%{http_code}" -I --max-time 300 -u "${lb}:${SGW_PROXY_TOKEN}" "${hdr[@]}" "$murl")"
+        assert_eq "Docker A/B: DENY in A: B manifest GET 200" "200" \
+            "$(curl -s -o /dev/null -w "%{http_code}" --max-time 300 -u "${lb}:${SGW_PROXY_TOKEN}" "${hdr[@]}" "$murl")"
+        if _iso_crane "$lb" manifest "$ref"; then log_pass "Docker A/B: DENY in A: crane manifest (GET) as B succeeds"; else log_fail "Docker A/B: DENY in A: crane manifest (GET) as B failed"; fi
+        e2e_assert_blocked "Docker A/B: DENY in A: A HEAD still blocked after B's fetch" "$(e2e_gate_outcome "$la" HEAD "$murl" "${hdr[@]}")"
+        e2e_assert_blocked "Docker A/B: DENY in A: A GET still blocked after B's fetch" "$(e2e_gate_outcome "$la" GET "$murl" "${hdr[@]}")"
+        assert_eq "Docker A/B: DENY in A: shared status stays CLEAN" "CLEAN" "$(_iso_status "$aid" | cut -d'|' -f1)"
+        e2e_revoke_override "$did" >/dev/null
+        assert_eq "Docker A/B: DENY revoked: A manifest GET 200" "200" \
+            "$(curl -s -o /dev/null -w "%{http_code}" --max-time 300 -u "${la}:${SGW_PROXY_TOKEN}" "${hdr[@]}" "$murl")"
     fi
 
     # 4. Hard quarantine blocks A even with an ALLOW; release → 409.

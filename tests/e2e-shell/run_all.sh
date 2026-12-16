@@ -161,6 +161,21 @@ if [ "${SGW_CACHE_BACKEND:-}" = "s3" ] || [ "${SGW_CACHE_BACKEND:-}" = "azure_bl
 fi
 
 # ---------------------------------------------------------------------------
+# AI scanner registration. It is best_effort in config.e2e.yaml, so a bridge
+# that fails to start would turn it off silently and the AI pass would test
+# nothing. When the run asks for AI, it must be registered and healthy.
+# ---------------------------------------------------------------------------
+if [ "${SGW_SCANNERS_AI_ENABLED:-false}" = "true" ]; then
+    log_section "AI Scanner Registration"
+    _ai_health=$(api_get "/api/v1/health" 2>/dev/null | jq -r '.scanners["ai-scanner"] | if . == null then "missing" else (.healthy | tostring) end' 2>/dev/null || true)
+    if [ "$_ai_health" = "true" ]; then
+        log_pass "AI scanner is registered and healthy (SGW_SCANNERS_AI_ENABLED=true)"
+    else
+        log_fail "AI scanner expected registered and healthy, /api/v1/health says '${_ai_health:-unreachable}'"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # Run all test suites
 # ---------------------------------------------------------------------------
 e2e_run test_pypi

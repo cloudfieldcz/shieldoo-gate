@@ -195,7 +195,7 @@ test_typosquat() {
     elif [ -z "$release_pid" ]; then
         log_skip "Typosquat override: per-project release needs proxy auth (no project on requests)"
     else
-        log_skip "Typosquat override: lodsah artifact not QUARANTINED — cannot exercise release flow"
+        log_fail "Typosquat override: lodsah artifact not QUARANTINED — cannot exercise release flow"
     fi
 
     # ------------------------------------------------------------------
@@ -215,7 +215,7 @@ test_typosquat() {
         "${E2E_CURL_AUTH[@]}" \
         "${E2E_PYPI_URL}/packages/requestes/requestes-1.0.0.tar.gz")
     if [ "$pypi_typo_block_status" != "403" ]; then
-        log_skip "Typosquat regression (pypi): expected 403 block on 'requestes', got $pypi_typo_block_status — skipping integrity regression"
+        log_fail "Typosquat regression (pypi): expected 403 block on 'requestes', got $pypi_typo_block_status — skipping integrity regression"
     elif [ -z "$release_pid" ]; then
         log_skip "Typosquat regression (pypi): per-project release needs proxy auth"
     else
@@ -311,7 +311,7 @@ test_typosquat() {
             log_skip "Typosquat: NuGet per-project release needs proxy auth"
         fi
     else
-        log_skip "Typosquat: NuGet 'Newtonsoft.Jsom' returned HTTP $nuget_typo_status (skipping override sub-tests)"
+        log_fail "Typosquat: NuGet 'Newtonsoft.Jsom' returned HTTP $nuget_typo_status (skipping override sub-tests)"
     fi
 
     # ------------------------------------------------------------------
@@ -345,7 +345,7 @@ test_typosquat() {
             log_skip "Typosquat: Maven per-project release needs proxy auth"
         fi
     else
-        log_skip "Typosquat: Maven 'com.google.guava:guave' returned HTTP $maven_typo_status"
+        log_fail "Typosquat: Maven 'com.google.guava:guave' returned HTTP $maven_typo_status"
     fi
 
     # ------------------------------------------------------------------
@@ -378,7 +378,7 @@ test_typosquat() {
             log_skip "Typosquat: RubyGems per-project release needs proxy auth"
         fi
     else
-        log_skip "Typosquat: RubyGems 'railz' returned HTTP $rubygems_typo_status"
+        log_fail "Typosquat: RubyGems 'railz' returned HTTP $rubygems_typo_status"
     fi
 
     # ------------------------------------------------------------------
@@ -414,7 +414,7 @@ test_typosquat() {
             log_skip "Typosquat: gomod per-project release needs proxy auth"
         fi
     else
-        log_skip "Typosquat: gomod 'github.com/spf13/vipper' returned HTTP $gomod_typo_status"
+        log_fail "Typosquat: gomod 'github.com/spf13/vipper' returned HTTP $gomod_typo_status"
     fi
 
     # gomod /@v/list and /@latest must NOT be gated (decision B).
@@ -459,7 +459,7 @@ test_typosquat() {
             log_skip "Typosquat: Docker per-project release needs proxy auth"
         fi
     else
-        log_skip "Typosquat: Docker 'library/nginxx' returned HTTP $docker_typo_status"
+        log_fail "Typosquat: Docker 'library/nginxx' returned HTTP $docker_typo_status"
     fi
 
     # ------------------------------------------------------------------
