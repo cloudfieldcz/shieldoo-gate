@@ -133,7 +133,7 @@ func TestWithPostgresMigrationLock_SecondCaller_WaitsForFirst(t *testing.T) {
 	release := make(chan struct{})
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- withPostgresMigrationLock(dsn, func() error {
+		firstDone <- withPostgresMigrationLock(dsn, time.Minute, func() error {
 			close(held)
 			<-release
 			return nil
@@ -144,7 +144,7 @@ func TestWithPostgresMigrationLock_SecondCaller_WaitsForFirst(t *testing.T) {
 	secondRan := make(chan time.Time, 1)
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- withPostgresMigrationLock(dsn, func() error {
+		secondDone <- withPostgresMigrationLock(dsn, time.Minute, func() error {
 			secondRan <- time.Now()
 			return nil
 		})
@@ -160,4 +160,51 @@ func TestWithPostgresMigrationLock_SecondCaller_WaitsForFirst(t *testing.T) {
 	require.NoError(t, <-firstDone)
 	require.NoError(t, <-secondDone)
 	assert.False(t, (<-secondRan).Before(releasedAt))
+}
+
+func TestWithPostgresMigrationLock_HeldPastDeadline_ReturnsTimeoutError(t *testing.T) {
+	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	held := make(chan struct{})
+	release := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- withPostgresMigrationLock(dsn, time.Minute, func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+
+	ran := false
+	start := time.Now()
+	err := withPostgresMigrationLock(dsn, 500*time.Millisecond, func() error {
+		ran = true
+		return nil
+	})
+	elapsed := time.Since(start)
+	close(release)
+	require.NoError(t, <-firstDone)
+
+	require.Error(t, err)
+	assert.False(t, ran, "fn must not run without the lock")
+	assert.Contains(t, err.Error(), "timed out")
+	assert.Contains(t, err.Error(), "migration lock")
+	assert.NotContains(t, err.Error(), "held by backend pid unknown", "the holder pid should be resolved from pg_locks")
+	assert.Less(t, elapsed, 10*time.Second)
+}
+
+func TestWithPostgresMigrationLock_UnreachableServer_FailsWithinConnectTimeout(t *testing.T) {
+	if os.Getenv("SGW_TEST_POSTGRES_DSN") == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	// 192.0.2.0/24 is TEST-NET-1: never routed, so the dial hangs until the
+	// connect timeout (or fails fast where the network rejects it).
+	start := time.Now()
+	err := withPostgresMigrationLock("postgres://u:p@192.0.2.1:5432/x?sslmode=disable", time.Minute, func() error { return nil })
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), postgresMigrationLockConnectTimeout+5*time.Second)
 }

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/mattn/go-sqlite3"
 	"github.com/rs/zerolog/log"
 )
@@ -328,7 +328,7 @@ func initPostgres(cfg PostgresConfig) (*GateDB, error) {
 	}
 	log.Info().Int("max_open_conns", maxOpen).Int("max_idle_conns", maxIdle).Dur("conn_max_lifetime", connMaxLifetime).Msg("postgres connection pool configured")
 
-	err = withPostgresMigrationLock(cfg.DSN, func() error {
+	err = withPostgresMigrationLock(cfg.DSN, postgresMigrationLockTimeout, func() error {
 		if err := runMigrations(db, postgresMigrationFS, "migrations/postgres"); err != nil {
 			return err
 		}
@@ -346,33 +346,96 @@ func initPostgres(cfg PostgresConfig) (*GateDB, error) {
 // and data migrations across replicas (ASCII "sgw-mig").
 const postgresMigrationLockKey int64 = 0x7367772d6d6967
 
+const (
+	// postgresMigrationLockTimeout bounds how long a replica waits for another
+	// replica's migrations before it gives up and fails startup.
+	postgresMigrationLockTimeout = 15 * time.Minute
+	// postgresMigrationLockConnectTimeout bounds dialling the lock connection.
+	postgresMigrationLockConnectTimeout = 30 * time.Second
+	postgresMigrationLockPoll           = 2 * time.Second
+	postgresMigrationLockLogEvery       = 30 * time.Second
+)
+
 // withPostgresMigrationLock runs fn while holding a session-level PostgreSQL
 // advisory lock, so replicas starting together apply migrations one after
 // another: the first applies them, the others wait and then find them all
 // recorded. Without it the second replica fails on the schema_migrations /
 // data_migrations primary key or on a half-applied migration and needs a
-// restart. The lock is taken on a dedicated connection (not one from the
-// application pool, which may be sized 1) and released when fn returns or
+// restart.
+//
+// The lock is taken on a dedicated connection (not one from the application
+// pool, which may be sized 1), dialled within
+// postgresMigrationLockConnectTimeout, and polled with pg_try_advisory_lock
+// until timeout; a waiting replica logs "waiting for migration lock" with the
+// holder's pid every postgresMigrationLockLogEvery. On timeout startup fails
+// with an error naming the holder. The lock is released when fn returns or
 // the connection closes. SQLite is single-node and needs no lock.
-func withPostgresMigrationLock(dsn string, fn func() error) error {
-	lockDB, err := sql.Open("postgres", dsn)
+func withPostgresMigrationLock(dsn string, timeout time.Duration, fn func() error) error {
+	// pq.NewConnector + sql.OpenDB, not sql.Open: only a driver.Connector
+	// passes the context to the dial, so the connect timeout below applies.
+	connector, err := pq.NewConnector(dsn)
 	if err != nil {
-		return fmt.Errorf("config: opening migration lock connection: %w", err)
+		// The pq parse error can quote DSN fragments (credentials): not wrapped.
+		return fmt.Errorf("config: parsing migration lock DSN failed")
 	}
+	lockDB := sql.OpenDB(connector)
 	defer lockDB.Close()
 	lockDB.SetMaxOpenConns(1)
 
-	ctx := context.Background()
-	conn, err := lockDB.Conn(ctx)
+	connCtx, cancel := context.WithTimeout(context.Background(), postgresMigrationLockConnectTimeout)
+	conn, err := lockDB.Conn(connCtx)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("config: migration lock connection: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, postgresMigrationLockKey); err != nil {
-		return fmt.Errorf("config: acquiring migration lock: %w", err)
+
+	ctx := context.Background()
+	start := time.Now()
+	deadline := start.Add(timeout)
+	var lastLog time.Time
+	for {
+		var got bool
+		if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, postgresMigrationLockKey).Scan(&got); err != nil {
+			return fmt.Errorf("config: acquiring migration lock: %w", err)
+		}
+		if got {
+			break
+		}
+		holder := migrationLockHolder(ctx, conn)
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("config: timed out after %s waiting for the database migration lock (held by backend pid %s; another replica is migrating or hung — check pg_stat_activity)", timeout, holder)
+		}
+		if time.Since(lastLog) >= postgresMigrationLockLogEvery {
+			log.Warn().Str("holder_pid", holder).Dur("waited", time.Since(start)).Dur("timeout", timeout).
+				Msg("waiting for migration lock held by another replica")
+			lastLog = time.Now()
+		}
+		wait := postgresMigrationLockPoll
+		if rem := time.Until(deadline); rem < wait {
+			wait = rem
+		}
+		time.Sleep(wait)
 	}
 	defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, postgresMigrationLockKey) //nolint:errcheck
 	return fn()
+}
+
+// migrationLockHolder returns the backend pid holding the migration lock, or
+// "unknown". A bigint advisory key shows in pg_locks as classid (high 32 bits)
+// + objid (low 32 bits) with objsubid = 1.
+func migrationLockHolder(ctx context.Context, conn *sql.Conn) string {
+	var pid int64
+	err := conn.QueryRowContext(ctx,
+		`SELECT pid FROM pg_locks
+		  WHERE locktype = 'advisory' AND granted AND objsubid = 1
+		    AND classid = ($1::bigint)::oid AND objid = ($2::bigint)::oid
+		  LIMIT 1`,
+		postgresMigrationLockKey>>32, postgresMigrationLockKey&0xffffffff).Scan(&pid)
+	if err != nil {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d", pid)
 }
 
 // SQLiteMemoryConfig returns a DatabaseConfig for an in-memory SQLite database.
