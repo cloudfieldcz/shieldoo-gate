@@ -103,12 +103,16 @@ func ParseAllowlistEntry(entry string) (AllowlistEntry, error) {
 }
 
 // isAllowlisted returns true if the artifact matches any entry in the allowlist.
+// Names are compared in canonical form (scanner.CanonicalPackageName, keyed on
+// the base ecosystem) on both sides, so NuGet matches case-insensitively and
+// PyPI matches either PEP 503 / PEP 427 spelling; other ecosystems stay exact.
 func isAllowlisted(artifact scanner.Artifact, allowlist []AllowlistEntry) bool {
+	artifactName := scanner.CanonicalPackageName(artifact.Ecosystem, artifact.Name)
 	for _, entry := range allowlist {
 		if entry.Ecosystem != string(artifact.Ecosystem) {
 			continue
 		}
-		if entry.Name != artifact.Name {
+		if scanner.CanonicalPackageName(scanner.Ecosystem(entry.Ecosystem), entry.Name) != artifactName {
 			continue
 		}
 		// Empty version means all versions are allowed.

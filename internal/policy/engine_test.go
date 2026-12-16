@@ -459,3 +459,52 @@ func TestPolicyEngine_BestEffortTerminalError_StillAllowsClean(t *testing.T) {
 	assert.Equal(t, policy.ActionAllow, result.Action)
 	assert.Empty(t, result.ScanUnavailable)
 }
+
+// NuGet package ids are case-insensitive: an allowlist entry and an artifact
+// that differ only in case must match, including a namespaced `nuget__<index>`
+// ecosystem.
+func TestPolicyEngine_AllowlistNuGetMixedCase_AllowsMalicious(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry string
+		eco   scanner.Ecosystem
+		pkg   string
+	}{
+		{"entry lower, artifact mixed", "nuget:newtonsoft.json:==13.0.3", scanner.EcosystemNuGet, "Newtonsoft.Json"},
+		{"entry mixed, artifact lower", "nuget:Newtonsoft.Json:==13.0.3", scanner.EcosystemNuGet, "newtonsoft.json"},
+		{"namespaced index", "nuget__corp:Corp.Lib:==13.0.3", scanner.Ecosystem("nuget__corp"), "CORP.LIB"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultEngineConfig()
+			cfg.Allowlist = []string{tc.entry}
+			engine := policy.NewEngine(cfg, nil)
+			art := scanner.Artifact{ID: "x", Ecosystem: tc.eco, Name: tc.pkg, Version: "13.0.3"}
+			results := []scanner.ScanResult{{ScannerID: "guarddog", Verdict: scanner.VerdictMalicious, Confidence: 0.99}}
+			result := engine.Evaluate(context.Background(), art, results)
+			assert.Equal(t, policy.ActionAllow, result.Action)
+		})
+	}
+}
+
+// PyPI names are PEP 503 normalised on both sides: an artifact carrying the
+// wheel spelling still matches an entry written in the canonical form.
+func TestPolicyEngine_AllowlistPyPIWheelSpelling_AllowsMalicious(t *testing.T) {
+	cfg := defaultEngineConfig()
+	cfg.Allowlist = []string{"pypi:strawberry-graphql:==0.263.0"}
+	engine := policy.NewEngine(cfg, nil)
+	results := []scanner.ScanResult{{ScannerID: "guarddog", Verdict: scanner.VerdictMalicious, Confidence: 0.99}}
+	result := engine.Evaluate(context.Background(), pypiArtifact("Strawberry_GraphQL", "0.263.0"), results)
+	assert.Equal(t, policy.ActionAllow, result.Action)
+}
+
+// Canonicalisation must not widen npm matching: npm names are case-sensitive.
+func TestPolicyEngine_AllowlistNpmDifferentCase_StillBlocks(t *testing.T) {
+	cfg := defaultEngineConfig()
+	cfg.Allowlist = []string{"npm:lodash:==4.17.21"}
+	engine := policy.NewEngine(cfg, nil)
+	art := scanner.Artifact{ID: "x", Ecosystem: scanner.EcosystemNPM, Name: "LoDash", Version: "4.17.21"}
+	results := []scanner.ScanResult{{ScannerID: "guarddog", Verdict: scanner.VerdictMalicious, Confidence: 0.99}}
+	result := engine.Evaluate(context.Background(), art, results)
+	assert.Equal(t, policy.ActionBlock, result.Action)
+}

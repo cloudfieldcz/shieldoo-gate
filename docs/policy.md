@@ -75,6 +75,8 @@ policy:
 
 Parsed at engine initialization into `AllowlistEntry` structs. If the artifact matches an allowlist entry, it is **allowed** immediately. Note: the `==` prefix is optional — `"pypi:litellm:1.82.6"` works the same as `"pypi:litellm:==1.82.6"`.
 
+Names are matched in canonical form on both sides (`scanner.CanonicalPackageName`, keyed on the base ecosystem): NuGet ids match case-insensitively (also for a namespaced `nuget__<index>` ecosystem), PyPI names match in either PEP 503 / PEP 427 spelling (`strawberry_graphql` = `strawberry-graphql`). All other ecosystems (npm, Maven, Docker, …) match the name exactly. The ecosystem segment must equal the artifact ecosystem exactly.
+
 ### Step 3: License Policy
 
 The SBOM-derived SPDX licenses are evaluated against the effective license policy (global, or the per-project override). A blocked license is an **authoritative block** at this stage. See [Policy Overrides](#policy-overrides) for per-project license releases and [Configuration → `policy.licenses`](configuration.md). Skipped entirely when `policy.licenses.enabled` is false.
