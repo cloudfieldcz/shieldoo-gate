@@ -18,6 +18,7 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
+	// Plain "sqlite3" driver, without config's FK ConnectHook: this tool only reads, by design.
 	_ "github.com/mattn/go-sqlite3"
 
 	pb "github.com/cloudfieldcz/shieldoo-gate/internal/scanner/guarddog/proto"
