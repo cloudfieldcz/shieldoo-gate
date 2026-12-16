@@ -281,7 +281,9 @@ policy:
     warned: []                         # SPDX ids to allow but warn on
     allowed: []                        # If non-empty, switches to whitelist mode (only these allowed)
     unknown_action: "allow"            # Action for unknown/unparseable licenses: "allow" | "warn" | "block"
-    on_sbom_error: "allow"             # Action when the SBOM cannot be produced: "allow" | "warn" | "block"
+    on_sbom_error: "allow"             # Action when an artifact has no license data: "allow" | "warn" | "block".
+                                       # Ignored by strict policies (non-empty `allowed` or unknown_action "block"):
+                                       # they always block missing license data — see policy.md "Artifacts without license data"
     or_semantics: "any_allowed"        # For "A OR B" expressions: "any_allowed" | "all_allowed"
 
 # ─── Threat Feed ───────────────────────────────────────────────────

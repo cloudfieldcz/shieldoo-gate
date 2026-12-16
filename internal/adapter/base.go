@@ -135,7 +135,8 @@ func ApplyPolicyWarnings(w http.ResponseWriter, ctx context.Context, db *config.
 // should return immediately. Returns false if the artifact may be served.
 //
 // When the license is blocked, a 403 JSON error is written with a
-// LICENSE_BLOCKED audit event. When the license triggers a warning, the
+// LICENSE_BLOCKED audit event, at most once per (artifact, project) and
+// LicenseBlockedAuditInterval. When the license triggers a warning, the
 // X-Shieldoo-Warning header is set and serving continues.
 func CheckCacheHitLicensePolicy(
 	w http.ResponseWriter,
@@ -150,11 +151,21 @@ func CheckCacheHitLicensePolicy(
 	result := policyEngine.EvaluateLicensesOnly(ctx, artifactID)
 
 	if result.Action == policy.ActionBlock {
-		_ = WriteAuditLogCtx(ctx, db, model.AuditEntry{
-			EventType:  model.EventLicenseBlocked,
-			ArtifactID: artifactID,
-			Reason:     result.Reason,
-		})
+		// Debounced per (artifact, project): a docker pull's manifest HEAD
+		// and GET both reach this gate. The request is refused either way.
+		key := auditKey{artifactID: artifactID}
+		if p := project.FromContext(ctx); p != nil {
+			key.projectID = p.ID
+		}
+		if licenseBlockedAudit.allow(key) {
+			if err := WriteAuditLogCtx(ctx, db, model.AuditEntry{
+				EventType:  model.EventLicenseBlocked,
+				ArtifactID: artifactID,
+				Reason:     result.Reason,
+			}); err != nil {
+				licenseBlockedAudit.forget(key)
+			}
+		}
 		WriteJSONError(w, http.StatusForbidden, ErrorResponse{
 			Error:    "blocked by license policy",
 			Artifact: artifactID,

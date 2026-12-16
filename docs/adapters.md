@@ -26,6 +26,7 @@ All adapters (except Docker, see below) follow this pattern when a client reques
 4. Check artifact_status in DB:
    │
    ├── QUARANTINED → return 403 with JSON error
+   ├── PENDING_SCAN, scanner unavailable → return 503 + Retry-After
    ├── CLEAN (cached) → serve from local cache
    └── Not found → continue to step 5
    │
@@ -54,6 +55,10 @@ When an artifact is blocked or quarantined, the adapter returns HTTP 403 with:
 ```
 
 The `error` field is `"blocked"` when the policy action is BLOCK, or `"quarantined"` when the action is QUARANTINE.
+
+### Scan-Unavailable Response
+
+A request that cannot get a verdict because a **required** scanner is unavailable is not a block: the adapter answers **`503 Service Unavailable`** with a `Retry-After` header (`policy.retry_after`, default 30s, plus up to 20% jitter) and an `"error": "scanner unavailable"` JSON body. This applies to the fresh pipeline (`policy.on_scan_error: quarantine`, retryable error) and to a **cached** artifact whose shared status is `PENDING_SCAN` with reason `scan pending: required scanner unavailable` (for example, another project pulled it through an ALLOW override during the outage), on every serve path: cache hit, post-lock cache hit, and the Docker manifest `HEAD`. `adapter.WriteQuarantineRefusal` picks the status after `adapter.QuarantineBlocks` refused the request, so the status code never turns a block into a serve. The cached row gets 503 only when all of these hold (`adapter.ScanPendingRefusal`): the row is scan pending, `policy.on_scan_error` is `quarantine` (under `block` the fresh pull answers 403, and so does the cache hit), and the project holds no DENY override (a DENY is a block). Every other refusal, and policy blocks in general, keep `403` (Go modules: `410`). The cache-hit `BLOCKED` audit row says `scan pending (cached)` for a 503 refusal and `quarantined (cached)` otherwise. See [Scanner Failure Policy](policy.md#scanner-failure-policy).
 
 ### Upstream Metadata Proxy Size Limit
 
@@ -343,9 +348,10 @@ When `push.enabled: true` is set in config, the Docker adapter supports `docker 
 
 - **Enabling push requires a durable backend.** With the `local` backend, `cache.local.path` must be a persistent directory (not `/tmp`); the gate **fails fast at startup** otherwise. Remote backends (S3/Azure/GCS) are always durable.
 - **Pushed images survive restarts.** Blob HEAD uses `StatBlob` (size, no download) and layer serving streams via `GetBlobStream` to avoid buffering whole layers in memory.
-- **Quarantine gate:** a pushed layer is servable by digest only if referenced by a non-quarantined manifest (`docker_blob_refs`). Layers of a quarantined image are not servable. On a backend/transport error for a known internal repo the serve path **fails closed** (`503`/`404`) and never falls through to the upstream registry.
+- **Serve gates (same as pull-through):** every pushed-image manifest `HEAD`/`GET` (by tag or digest) runs the pull-through cache-hit gates for the requesting project: `adapter.QuarantineBlocks` (a hard quarantine blocks every project; a soft quarantine or a `PENDING_SCAN` row waiting for a required scanner blocks unless the project holds an ALLOW override), answered by `WriteQuarantineRefusal` (`403`, or `503` + `Retry-After` for a scanner outage under `on_scan_error: quarantine`), then `CheckCacheHitLicensePolicy` (project DENY override and the project license policy, `403`). A refused manifest `GET` writes a `BLOCKED` audit row.
+- **Layer gate:** a pushed layer is servable by digest (`GET`) only if referenced (`docker_blob_refs`) by at least one manifest that passes the same gates for the requesting project; otherwise `404`. Layers of a quarantined, scan-pending, DENY'd or license-blocked image are not served. Blob `HEAD` stays a pure existence probe (no bytes delivered): the push client stats every blob it has just uploaded, before any manifest references it, so gating it would break `docker push`. On a backend/transport error for a known internal repo the serve path **fails closed** (`503`/`404`) and never falls through to the upstream registry.
 - **Manifest `HEAD` is served from the internal store** for push-allowed names (mirrors `GET`): the docker push/pull client issues a manifest `HEAD` existence probe, so an already-pushed image is answered locally and never proxied upstream. For a push-allowed name that misses the internal store (a fresh push target, or a pull-through the gate cannot authenticate to), an upstream `401`/`403` is mapped to **`404`** — the gate never forwards client credentials upstream, so "cannot verify upstream" means "not present here", and the push client proceeds to `PUT`. Genuine upstream `200`/`404` pass through unchanged. (Without this, the manifest `HEAD` leaked an upstream `401` that aborted `docker push`.)
-- **Internal manifests resolve by digest as well as by tag** (`HEAD` and `GET`). `docker pull` resolves a tag and then re-fetches/verifies the manifest by digest; the digest path looks the manifest up via `docker_tags.manifest_digest` (a digest is treated as quarantined if any tag pointing at it is quarantined) and serves the content-addressed body from the durable store. Without by-digest resolution the pull of a pushed image fell through to upstream and failed.
+- **Internal manifests resolve by digest as well as by tag** (`HEAD` and `GET`). `docker pull` resolves a tag and then re-fetches/verifies the manifest by digest; the digest path looks the manifest up via `docker_tags.manifest_digest` (a digest is refused if any tag pointing at it is refused by the serve gates) and serves the content-addressed body from the durable store. Without by-digest resolution the pull of a pushed image fell through to upstream and failed.
 
 ### Migrating existing push blobs (one-time, on upgrade)
 

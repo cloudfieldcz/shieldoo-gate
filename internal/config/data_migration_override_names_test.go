@@ -14,6 +14,7 @@ import (
 // normalisation on every write path, and returns their ids by label.
 func overrideNameFixture(t *testing.T, db *GateDB) (projectID int64, ids map[string]int64) {
 	t.Helper()
+	useLegacyUniqueActiveIndex(t, db)
 	now := time.Now().UTC()
 	require.NoError(t, db.QueryRowx(db.Rebind(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled)
 		VALUES (?, '', '', ?, 'test', TRUE) RETURNING id`), "mig025-"+now.Format("150405.000000000"), now).Scan(&projectID))
@@ -47,6 +48,19 @@ func overrideNameFixture(t *testing.T, db *GateDB) (projectID int64, ids map[str
 		"npm": ins("npm", "Left-Pad", "", "package", "allow", false, nil, now),
 	}
 	return projectID, ids
+}
+
+// useLegacyUniqueActiveIndex puts back the case-exact unique index of
+// migration 026 (the schema before data migration 045), so a fixture can hold
+// the legacy NuGet `Foo` + `foo` pair that the current index rejects.
+func useLegacyUniqueActiveIndex(t *testing.T, db *GateDB) {
+	t.Helper()
+	_, err := db.Exec(`DROP INDEX IF EXISTS idx_policy_overrides_unique_active`)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE UNIQUE INDEX idx_policy_overrides_unique_active
+		ON policy_overrides(ecosystem, name, version, scope, COALESCE(project_id, 0), kind)
+		WHERE revoked = FALSE`)
+	require.NoError(t, err)
 }
 
 type overrideNameRow struct {
@@ -132,4 +146,54 @@ func TestDataMigrations_IncludesOverrideCanonicalNames(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "the override name migration must be registered")
+}
+
+func runUniqueIndexMigrationTest(t *testing.T, db *GateDB) {
+	_, ids := overrideNameFixture(t, db)
+	require.NoError(t, migrateOverrideUniqueIndexCanonicalName(context.Background(), db.DB))
+	// The legacy rows are canonicalised and de-duplicated on the way.
+	ck := readOverride(t, db, ids["contoso_permanent"])
+	assert.Equal(t, "contoso.lib", ck.Name)
+	assert.False(t, ck.Revoked)
+	drop := readOverride(t, db, ids["contoso_expiring"])
+	assert.True(t, drop.Revoked)
+	assert.Contains(t, drop.Reason, "migration 045")
+
+	// The new index rejects a mixed-case NuGet duplicate of an active row.
+	var pid int64
+	require.NoError(t, db.Get(&pid, db.Rebind(`SELECT project_id FROM policy_overrides WHERE id = ?`), ids["contoso_permanent"]))
+	_, err := db.Exec(db.Rebind(`INSERT INTO policy_overrides
+		(ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
+		VALUES ('nuget', 'Contoso.Lib', '1.0.0', 'version', ?, 'allow', 'dup', 'test', ?, FALSE)`), pid, time.Now().UTC())
+	assert.Error(t, err, "case-variant NuGet duplicate must violate the unique index")
+
+	// Idempotent.
+	require.NoError(t, migrateOverrideUniqueIndexCanonicalName(context.Background(), db.DB))
+}
+
+func TestMigrateOverrideUniqueIndexCanonicalName_SQLite_RejectsNuGetCaseVariant(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+	runUniqueIndexMigrationTest(t, db)
+}
+
+func TestMigrateOverrideUniqueIndexCanonicalName_Postgres_RejectsNuGetCaseVariant(t *testing.T) {
+	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	db, err := InitDB(DatabaseConfig{Backend: "postgres", Postgres: PostgresConfig{DSN: dsn}})
+	require.NoError(t, err)
+	defer db.Close()
+	runUniqueIndexMigrationTest(t, db)
+}
+
+func TestDataMigrations_UniqueIndexRunsAfterOverrideCanonicalNames(t *testing.T) {
+	pos := map[string]int{}
+	for i, m := range dataMigrations {
+		pos[m.name] = i
+	}
+	require.Contains(t, pos, "045_override_unique_index_canonical_name")
+	assert.Greater(t, pos["045_override_unique_index_canonical_name"], pos["025_override_canonical_names"])
 }

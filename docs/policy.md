@@ -75,9 +75,36 @@ policy:
 
 Parsed at engine initialization into `AllowlistEntry` structs. If the artifact matches an allowlist entry, it is **allowed** immediately. Note: the `==` prefix is optional — `"pypi:litellm:1.82.6"` works the same as `"pypi:litellm:==1.82.6"`.
 
+Names are matched in canonical form on both sides (`scanner.CanonicalPackageName`, keyed on the base ecosystem): NuGet ids match case-insensitively (also for a namespaced `nuget__<index>` ecosystem), PyPI names match in either PEP 503 / PEP 427 spelling (`strawberry_graphql` = `strawberry-graphql`). All other ecosystems (npm, Maven, Docker, …) match the name exactly. The ecosystem segment must equal the artifact ecosystem exactly. A NuGet or PyPI entry with a non-ASCII name is invalid; invalid entries are logged (`policy: ignoring invalid allowlist entry`) and allowlist nothing.
+
 ### Step 3: License Policy
 
 The SBOM-derived SPDX licenses are evaluated against the effective license policy (global, or the per-project override). A blocked license is an **authoritative block** at this stage. See [Policy Overrides](#policy-overrides) for per-project license releases and [Configuration → `policy.licenses`](configuration.md). Skipped entirely when `policy.licenses.enabled` is false.
+
+#### Artifacts without license data
+
+An artifact can reach this step with no license at all: the scanners extracted none and there is no `sbom_metadata` row (for example, Trivy found no licenses, or the SBOM write failed). The fresh-scan path and the cache-hit gate (`adapter.CheckCacheHitLicensePolicy` → `Engine.EvaluateLicensesOnly`) decide such an artifact the same way (`Engine.missingLicenseResult`), using the effective policy of the requesting project:
+
+| Effective license policy | Missing license data |
+|---|---|
+| **strict**: `allowed` is non-empty (whitelist mode), or `unknown_action: block` | **blocked** (`LICENSE_BLOCKED`, reason `license: no license metadata for …`) |
+| anything else (block/warn lists only) | `on_sbom_error`: `allow` (default) serves, `warn` serves with `X-Shieldoo-Warning`, `block` blocks |
+
+A strict policy admits only licenses it knows; a license that was never evaluated is treated like an unknown one, so a strict project is never served an artifact whose license was not checked. Before #396, missing license data always fell back to `on_sbom_error`, whose default `allow` let such artifacts through even to allowlist projects.
+
+The shared verdict uses the **global** policy: when the global policy is strict, the shared row becomes a soft license quarantine, and each project's own license policy decides on its cache hits (a non-strict project is served). An ALLOW override for the project lifts the block.
+
+**Lookup errors fail closed.** If the license policy cannot be resolved for the project, or the `sbom_metadata` read fails, the artifact is blocked (`license: policy resolver error … (fail-closed)` / `license: metadata read error … (fail-closed)`) on the fresh pull and on cache hits alike. (Before, the fresh path allowed on these errors while the cache hit blocked.)
+
+**License re-evaluation.** Changing the global or a project license policy re-evaluates stored artifacts against the global policy (`internal/api/license_reevaluation.go`): `CLEAN` artifacts and license soft quarantines, with or without license metadata. With a strict global policy (or `on_sbom_error: block`), `CLEAN` artifacts without license metadata become a soft license quarantine; relaxing the policy releases them. Scanner quarantines, hard quarantines and `PENDING_SCAN` rows are never touched: a `PENDING_SCAN` row still waits for a required scanner, and a license quarantine would let a project with a lax license policy be served it without that verdict.
+
+Re-evaluation is **best-effort**; the serve-time license gate (`adapter.CheckCacheHitLicensePolicy` and the quarantine gate) is the enforcement. It runs in the background after the policy write, walks `artifact_status` in batches of 500 (keyset pagination, 2-minute deadline per batch, no overall deadline) and logs a summary (`evaluated`, `quarantined`, `released`, `skipped`, `errors`). Every write is a compare-and-set on the status and reason read by the batch, so a row that changed meanwhile — for example a manual, sandbox or threat-feed hard quarantine — is skipped and never overwritten or released. A fail-closed result caused by a failed policy or metadata lookup (`PolicyResult.LookupFailed`) is skipped too: a transient read error is not a license verdict and is not persisted.
+
+> **Upgrade note (#396).** Deployments whose global or per-project license policy has an `allowed` list or `unknown_action: block` now block artifacts without license metadata on the fresh pull and on cache hits, where they used to serve them. Check the projects with an allowlist before upgrading. To serve a specific artifact, give the project an ALLOW override; to restore the old behaviour for a whole project, drop its allowlist and `unknown_action: block` (use a block list instead). Non-strict policies are unchanged.
+>
+> Trivy is the scanner that extracts licenses, and it is usually best-effort. Under a strict policy, a Trivy outage (or Trivy returning no licenses) means fresh pulls have no license data, so they are blocked and the shared row becomes a soft license quarantine (fail-closed), even though the security scanners passed. A blocked artifact is not cached, so once Trivy is back the next pull scans it again and gets the licenses; meanwhile an ALLOW override serves it to its project.
+>
+> After the upgrade, the first license policy change triggers a re-evaluation that soft-quarantines `CLEAN` artifacts without license metadata when the global policy is strict.
 
 ### Step 4: Required Scanner Availability
 
@@ -130,6 +157,8 @@ The threat feed checker is exempt from this threshold — it bypasses confidence
 - `quarantine` (default): pull requests receive HTTP 503 with `Retry-After`, Docker pushes are rejected with 5xx, and Docker sync skips the artifact. Nothing is persisted, cached, or marked clean. **Exception:** a `terminal` error escalates to a block — see [terminal errors are never retryable](#terminal-errors-are-never-retryable) below.
 - `block`: policy returns a block decision. Pull/push requests are rejected and Docker sync does not mark the artifact clean.
 - `fail_open`: preserves legacy availability behavior (verdict aggregation proceeds on the partial results), but still emits `SCAN_UNAVAILABLE` audit events and the `scan_error_mode_applied_total` Prometheus metric so the bypass is never silent.
+
+A **cached** artifact whose shared status is `PENDING_SCAN` with reason `scan pending: required scanner unavailable` (it was served and cached through one project's ALLOW override during the outage) stays refused for every other project until the rescan scheduler gets a verdict. Under `quarantine` mode that refusal is also answered with HTTP 503 + `Retry-After` on every serve path (cache hit, post-lock cache hit, Docker manifest HEAD), not with 403, so clients can tell a transient scanner outage from a block; the cache-hit `BLOCKED` audit row says `scan pending (cached)`. Under `block` and `fail_open` it stays 403, as on the fresh pull. A project DENY override is always a block (403), also on a scan-pending row. Policy blocks keep 403 (Go modules: 410).
 
 In every mode a required-scanner failure emits a `SCAN_UNAVAILABLE` audit row (mirroring the `super_token_used` invariant). Explicit allow overrides and static allowlist entries bypass scanner availability checks; deny overrides still block. Best-effort scanner failures never trigger this path.
 
@@ -193,6 +222,7 @@ Override names use the ecosystem's canonical form (`scanner.CanonicalPackageName
 
 - **NuGet** — lowercased (NuGet ids are case-insensitive).
 - **PyPI** — PEP 503 (`Strawberry_GraphQL` → `strawberry-graphql`).
+- Case folding covers ASCII `A`–`Z` only (no Unicode case mapping, so look-alikes such as the Kelvin sign U+212A never fold to `k`). NuGet and PyPI names must be ASCII: `POST /api/v1/overrides` and `POST /api/v1/projects/{id}/overrides` answer 400 for a non-ASCII name (`scanner.ValidatePackageName`), because Go and SQL `LOWER` (Unicode-aware on PostgreSQL) would fold such a name differently.
 - **Every other ecosystem** — as typed (npm, Maven, Go, RubyGems and Docker names are case-sensitive).
 - **Extra upstream indexes** (`nuget__<index>`, `pypi__<index>`) follow their base ecosystem's rules (`scanner.BaseEcosystem`).
 
@@ -200,8 +230,10 @@ Where it applies:
 
 - **Writes** store the canonical name: `POST /api/v1/overrides`, `POST /api/v1/projects/{id}/overrides`, `POST /api/v1/artifacts/{id}/release`, `POST /api/v1/artifacts/{id}/override`.
 - **Policy lookups** canonicalise the request or stored artifact name before comparing: the policy engine (`lookupOverride` — fresh scan, cache-hit gate via `LookupOverrideForArtifact`, license-only check, typosquat pre-scan `HasOverride`), the release DENY check, the artifact detail `active_overrides` and the artifact list `has_override`. NuGet comparisons use `LOWER(name)`.
-- **Legacy rows** written as typed before this change are rewritten once at startup by the `025_override_canonical_names` data migration. When two active rows collapse onto the same key (ecosystem, name, version, scope, project, kind), one is kept — no expiry first, then the later expiry, then the row already in canonical form, then the lowest id — and the others are revoked (not deleted) with `(revoked by migration 025: duplicate of override #N …)` appended to their reason. ALLOW and DENY rows never collide.
-- **Not normalised:** the version of a version-scoped override (compared exactly), the duplicate check of `POST /api/v1/projects/{id}/overrides`, and the project artifacts pane, which merges pulled artifacts and overrides by the stored name (a mixed-case NuGet artifact and its override can show as two rows).
+- **Legacy rows** written as typed before this change are rewritten once at startup by the `025_override_canonical_names` data migration. When two active rows collapse onto the same key (ecosystem, name, version, scope, project, kind), one is kept — no expiry first, then the later expiry, then the row already in canonical form, then the lowest id — and the others are revoked (not deleted) with `(revoked by migration 025: duplicate of override #N …)` appended to their reason, and each revocation writes an `OVERRIDE_REVOKED` audit row (`user_email = migration:025`, metadata names the revoked and the kept override). ALLOW and DENY rows never collide.
+- **Display and duplicates** use the same form: the artifact detail `has_override` (any entry in `active_overrides`), the project artifacts pane (`GET /api/v1/projects/{id}/artifacts` merges pulled artifacts, license blocks and overrides on the canonical name, so a pulled `Contoso.Lib` and its `contoso.lib` override are one row that keeps the artifact's id and spelling), and the duplicate check of `POST /api/v1/projects/{id}/overrides` (a legacy mixed-case NuGet row answers 409).
+- **Unique index.** `idx_policy_overrides_unique_active` compares NuGet names case-insensitively (`LOWER(name)` for `nuget` and `nuget__<index>`), so two active NuGet rows that differ only in case are rejected by the database itself. It is rebuilt by the `045_override_unique_index_canonical_name` data migration, which first re-runs the canonicalisation above (revocation suffix `migration 045`). PyPI relies on the write paths (PEP 503 is not expressible in portable SQL).
+- **Not normalised:** the version of a version-scoped override (compared exactly).
 
 ### Override Tiers
 
@@ -221,11 +253,11 @@ Where it applies:
 2. **The quarantine gate knows the project.** Every serve path that reads the status (cache hit, post-lock cache hit, Docker manifest HEAD) calls `adapter.QuarantineBlocks`:
    - hard quarantine → blocked for every project;
    - soft license quarantine → the project's ALLOW/DENY override decides, otherwise the project's own license policy;
-   - other soft quarantine, or `PENDING_SCAN` with a reason → served only with the project's ALLOW override (no DENY);
+   - other soft quarantine, or `PENDING_SCAN` with a reason → served only with the project's ALLOW override (no DENY); a refused `PENDING_SCAN` row with the scanner-unavailable reason gets HTTP 503 + `Retry-After` when `on_scan_error` is `quarantine` and the project holds no DENY override, every other refusal 403 (`adapter.WriteQuarantineRefusal` / `adapter.ScanPendingRefusal`);
    - `CLEAN`, or `PENDING_SCAN` without a reason (rescan of a clean artifact) → served (DENY override and project license policy still apply).
-   The Docker manifest HEAD handler also applies a project DENY override and, on a cache hit, the same project license decision as GET (`adapter.CheckCacheHitLicensePolicy`, writes `LICENSE_BLOCKED`), so HEAD and GET agree for every project. A cache miss is proxied upstream; the follow-up GET applies the license policy after the scan.
+   The Docker manifest HEAD handler also applies a project DENY override and, on a cache hit, the same project license decision as GET (`adapter.CheckCacheHitLicensePolicy`, writes `LICENSE_BLOCKED`), so HEAD and GET agree for every project. The cache-hit gate writes at most one `LICENSE_BLOCKED` row per (artifact, project) and minute, so one refused `docker pull` (HEAD + GET) leaves one row; every request is still refused. A cache miss is proxied upstream; the follow-up GET applies the license policy after the scan.
 3. **Hard quarantines hold on a cache miss too.** After the artifact lock and before the upstream fetch, every adapter calls `adapter.RefuseHardQuarantine`. The status upsert never overwrites a hard quarantine.
-4. **Serving through an override is audited.** A serve of a soft-quarantined (or unscanned) artifact through an ALLOW override writes a `SERVED_UNDER_OVERRIDE` audit row with `override_id`, `project_id` and the shared reason. A fresh-scan serve always writes the row. Cache hits write it at most once per hour for each (artifact, project, override), so hot packages and manifests do not add a row per build; the debounce is in memory, per gate replica, and resets on restart.
+4. **Serving through an override is audited.** A serve of a soft-quarantined (or unscanned) artifact through an ALLOW override writes a `SERVED_UNDER_OVERRIDE` audit row with `override_id`, `project_id` and the shared reason. A fresh-scan serve always writes the row. Cache hits write it at most once per hour for each (artifact, project, override), so hot packages and manifests do not add a row per build; the debounce is in memory, per gate replica, and resets on restart. Each debounce map holds at most 10,000 keys: when it is full, expired keys are dropped first and then the oldest key, so a flood of distinct keys cannot grow memory without bound (an evicted key at worst writes one extra row).
 
 **Hard and soft quarantine.** The default is **hard**. Only a `quarantine_reason` that starts with `soft quarantine: ` is soft (`model.IsHardQuarantine`); an empty or unknown reason is hard.
 

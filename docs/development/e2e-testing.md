@@ -292,9 +292,10 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 one project's overrides and policies do not change what another project gets.
 Known gaps:
 
-- **Internally pushed images** (`serveInternalManifest*`) apply neither a
-  project license policy nor a DENY override; push is disabled on production
-  and no E2E covers it.
+- **Internally pushed images** (`serveInternalManifest*`, `serveInternalBlob`)
+  apply the project gates (overrides, license policy, scan pending), covered by
+  unit tests in `internal/adapter/docker/push_serve_gate_test.go`; push is
+  disabled on production and no E2E covers it.
 - **Notifications per project, OIDC session refresh and disabled projects**
   have no E2E coverage (unit/integration tests only).
 

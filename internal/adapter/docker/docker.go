@@ -583,54 +583,79 @@ func classifyServeError(err error) (fallThrough bool) {
 func looksLikeManifestDigest(ref string) bool { return strings.Contains(ref, ":") }
 
 // resolveInternalManifest maps a manifest reference (named tag OR digest) for an
-// internal repo to its manifest digest and the artifact id used for the quarantine
-// gate. The docker pull client resolves a tag and then re-fetches the manifest BY
+// internal repo to its manifest digest and the artifact ids that reference it.
+// The docker pull client resolves a tag and then re-fetches the manifest BY
 // DIGEST, so both forms must resolve internally — a digest miss here previously
 // fell through to upstream and broke pulls of pushed images.
 //
-// found=false → not a known internal manifest (caller falls through). When the
-// resolved manifest is quarantined, quarantineStatus is non-nil and the caller
-// must deny. A digest reference is treated as quarantined if ANY tag pointing at
-// it is quarantined.
-func (a *DockerAdapter) resolveInternalManifest(repo *DockerRepository, name, ref string) (manifestDigest, artifactID string, quarantineStatus *model.ArtifactStatus, found bool, err error) {
+// found=false → not a known internal manifest (caller falls through). A digest
+// reference yields one artifact id per tag pointing at it; the caller gates on
+// all of them (refuseInternalManifest), so a digest is refused if ANY tag
+// pointing at it is refused.
+func (a *DockerAdapter) resolveInternalManifest(repo *DockerRepository, name, ref string) (manifestDigest string, artifactIDs []string, found bool, err error) {
 	safeName := MakeSafeName("", name)
-
-	// Build the (digest, candidate artifact id) set to gate on.
-	type candidate struct{ digest, aid string }
-	var candidates []candidate
 	if looksLikeManifestDigest(ref) {
 		tags, terr := GetTagByDigest(a.db, repo.ID, ref)
 		if terr != nil {
-			return "", "", nil, false, terr
+			return "", nil, false, terr
 		}
 		if len(tags) == 0 {
-			return "", "", nil, false, nil // digest not pushed here → fall through
+			return "", nil, false, nil // digest not pushed here → fall through
 		}
-		manifestDigest = ref
 		for _, t := range tags {
-			candidates = append(candidates, candidate{ref, fmt.Sprintf("docker:%s:%s", safeName, t.Tag)})
+			artifactIDs = append(artifactIDs, fmt.Sprintf("docker:%s:%s", safeName, t.Tag))
 		}
-	} else {
-		tag, terr := GetTag(a.db, repo.ID, ref)
-		if terr != nil {
-			return "", "", nil, false, nil // tag not found → fall through
-		}
-		manifestDigest = tag.ManifestDigest
-		candidates = append(candidates, candidate{tag.ManifestDigest, fmt.Sprintf("docker:%s:%s", safeName, ref)})
+		return ref, artifactIDs, true, nil
 	}
-	artifactID = candidates[0].aid
+	tag, terr := GetTag(a.db, repo.ID, ref)
+	if terr != nil {
+		return "", nil, false, nil // tag not found → fall through
+	}
+	return tag.ManifestDigest, []string{fmt.Sprintf("docker:%s:%s", safeName, ref)}, true, nil
+}
 
-	// Quarantine gate across every artifact that references this manifest.
-	for _, c := range candidates {
-		status, serr := adapter.GetArtifactStatus(a.db, c.aid)
-		if serr != nil {
-			return manifestDigest, c.aid, nil, true, serr
+// refuseInternalManifest runs the pull-through cache-hit serve gates on every
+// artifact id that references a pushed manifest and writes the refusal; it
+// returns true when the request was refused (#397):
+//   - adapter.QuarantineBlocks: hard quarantine, soft quarantine without a
+//     project ALLOW override, PENDING_SCAN, project DENY on a quarantined row;
+//     answered by adapter.WriteQuarantineRefusal (403, or 503 + Retry-After
+//     for a scanner outage);
+//   - adapter.CheckCacheHitLicensePolicy: project DENY override on a clean row
+//     and the requesting project's license policy (403).
+//
+// A status read error fails closed with 503. auditRefusal writes a BLOCKED
+// row for a quarantine refusal (GET only; HEAD probes are not audited, as on
+// the pull-through path).
+func (a *DockerAdapter) refuseInternalManifest(w http.ResponseWriter, r *http.Request, artifactIDs []string, auditRefusal bool) bool {
+	ctx := r.Context()
+	for _, aid := range artifactIDs {
+		status, err := adapter.GetArtifactStatus(a.db, aid)
+		if err != nil {
+			log.Error().Err(err).Str("artifact", aid).Msg("docker: failed to check internal artifact status, refusing to serve")
+			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
+			return true
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			return manifestDigest, c.aid, status, true, nil
+		if adapter.QuarantineBlocks(ctx, a.db, a.policyEng, aid, status) {
+			pending := adapter.WriteQuarantineRefusal(ctx, w, a.policyEng, aid, status)
+			if auditRefusal {
+				_ = adapter.WriteAuditLogCtx(ctx, a.db, model.AuditEntry{
+					EventType:  model.EventBlocked,
+					ArtifactID: aid,
+					ClientIP:   r.RemoteAddr,
+					UserAgent:  r.UserAgent(),
+					Reason:     adapter.CachedRefusalReason(pending),
+				})
+			}
+			return true
 		}
 	}
-	return manifestDigest, artifactID, nil, true, nil
+	for _, aid := range artifactIDs {
+		if adapter.CheckCacheHitLicensePolicy(w, ctx, a.policyEng, a.db, aid) {
+			return true
+		}
+	}
+	return false
 }
 
 // serveInternalManifest tries to serve a manifest for an internally-pushed image.
@@ -642,23 +667,19 @@ func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Req
 		return false
 	}
 
-	manifestDigest, artifactID, qstatus, found, err := a.resolveInternalManifest(repo, name, ref)
+	manifestDigest, artifactIDs, found, err := a.resolveInternalManifest(repo, name, ref)
 	if err != nil {
-		log.Error().Err(err).Str("artifact", artifactID).Msg("docker: failed to resolve internal manifest")
+		log.Error().Err(err).Str("name", name).Str("ref", ref).Msg("docker: failed to resolve internal manifest")
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return true
 	}
 	if !found {
 		return false // not an internal image → fall through to upstream
 	}
-	if qstatus != nil {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   qstatus.QuarantineReason,
-		})
+	if a.refuseInternalManifest(w, r, artifactIDs, true) {
 		return true
 	}
+	artifactID := artifactIDs[0]
 
 	// Fetch manifest from BlobStore.
 	// Note: BlobStore is content-addressable (digest-keyed), so integrity
@@ -708,23 +729,20 @@ func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http
 		return false // not a known internal repo (incl. sql.ErrNoRows) → fall through
 	}
 
-	manifestDigest, artifactID, qstatus, found, err := a.resolveInternalManifest(repo, name, ref)
+	manifestDigest, artifactIDs, found, err := a.resolveInternalManifest(repo, name, ref)
 	if err != nil {
-		log.Error().Err(err).Str("artifact", artifactID).Msg("docker HEAD: failed to resolve internal manifest")
+		log.Error().Err(err).Str("name", name).Str("ref", ref).Msg("docker HEAD: failed to resolve internal manifest")
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return true
 	}
 	if !found {
 		return false // tag/digest not pushed here → fall through
 	}
-	if qstatus != nil {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   qstatus.QuarantineReason,
-		})
+	// Same gates as GET: HEAD and GET must agree (security invariant 1).
+	if a.refuseInternalManifest(w, r, artifactIDs, false) {
 		return true
 	}
+	artifactID := artifactIDs[0]
 
 	// Content-addressed digest key — integrity is inherent. Only genuine absence
 	// may fall through; any backend/transport error fails closed.
@@ -751,9 +769,9 @@ func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http
 }
 
 // serveInternalBlob serves a pushed layer/config blob by digest, gated by the
-// docker_blob_refs table: a blob is servable only if referenced by a
-// non-quarantined manifest in this internal repo. Returns true if it handled the
-// response (served, 404, or 503).
+// docker_blob_refs table: a blob is servable only if referenced by a manifest
+// in this internal repo that the requesting project may pull (BlobServable).
+// Returns true if it handled the response (served, 404, or 503).
 func (a *DockerAdapter) serveInternalBlob(w http.ResponseWriter, r *http.Request, name, digest string) bool {
 	repo, err := GetRepository(a.db, "", name) // read-only lookup, no INSERT
 	if err != nil {
@@ -764,7 +782,7 @@ func (a *DockerAdapter) serveInternalBlob(w http.ResponseWriter, r *http.Request
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
 		return true
 	}
-	servable, err := BlobServable(r.Context(), a.db, repo.ID, digest)
+	servable, err := BlobServable(r.Context(), a.db, a.policyEng, repo.ID, digest)
 	if err != nil {
 		log.Error().Err(err).Str("digest", digest).Msg("docker: blob authz check failed, failing closed")
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
@@ -827,17 +845,13 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+			pending := adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEng, artifactID, status)
 			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 				EventType:  model.EventBlocked,
 				ArtifactID: artifactID,
 				ClientIP:   r.RemoteAddr,
 				UserAgent:  r.UserAgent(),
-				Reason:     "quarantined (cached)",
+				Reason:     adapter.CachedRefusalReason(pending),
 			})
 			return
 		}
@@ -897,11 +911,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+			adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEng, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -1606,11 +1616,7 @@ func (a *DockerAdapter) handleManifestHead(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   status.QuarantineReason,
-		})
+		adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEng, artifactID, status)
 		return
 	}
 	// A project DENY override blocks HEAD the same way it blocks GET.

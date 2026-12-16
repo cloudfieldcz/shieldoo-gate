@@ -172,3 +172,47 @@ func TestDockerAdapter_PerProjectDeny_BPullDoesNotUnblockA(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodGet, f.projectA))
 	assert.Equal(t, http.StatusOK, f.do(t, http.MethodHead, f.projectB))
 }
+
+// TestDockerAdapter_CachedScanPending_Returns503WithRetryAfter pins #395: a
+// cached manifest whose shared row waits for a required scanner answers 503 +
+// Retry-After on HEAD and GET for a project without an ALLOW override, so
+// clients can tell a scanner outage from a block. The override owner is still
+// served.
+func TestDockerAdapter_CachedScanPending_Returns503WithRetryAfter(t *testing.T) {
+	f := setupTwoProjectDockerWith(t, scanner.VerdictClean, policy.OverrideKindAllow)
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA))
+	_, err := f.db.Exec(`UPDATE artifact_status SET status = ?, quarantine_reason = ? WHERE artifact_id = ?`,
+		string(model.StatusPendingScan), model.ScanUnavailableReason, f.artifact)
+	require.NoError(t, err)
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "/v2/library/flagged/manifests/1.0", nil)
+		req = req.WithContext(project.WithContext(req.Context(), f.projectB))
+		w := httptest.NewRecorder()
+		f.adapter.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code, method)
+		assert.NotEmpty(t, w.Header().Get("Retry-After"), method)
+	}
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA), "the ALLOW override owner is served")
+}
+
+// TestDockerAdapter_CachedScanPending_DenyReturns403 pins that a project DENY
+// override on a scan-pending manifest answers 403 on HEAD and GET, not 503.
+func TestDockerAdapter_CachedScanPending_DenyReturns403(t *testing.T) {
+	f := setupTwoProjectDockerWith(t, scanner.VerdictClean, policy.OverrideKindAllow)
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projectA))
+	_, err := f.db.Exec(`UPDATE artifact_status SET status = ?, quarantine_reason = ? WHERE artifact_id = ?`,
+		string(model.StatusPendingScan), model.ScanUnavailableReason, f.artifact)
+	require.NoError(t, err)
+	_, err = f.db.Exec(`UPDATE policy_overrides SET kind = 'deny'`)
+	require.NoError(t, err)
+
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		req := httptest.NewRequest(method, "/v2/library/flagged/manifests/1.0", nil)
+		req = req.WithContext(project.WithContext(req.Context(), f.projectA))
+		w := httptest.NewRecorder()
+		f.adapter.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, method)
+		assert.Empty(t, w.Header().Get("Retry-After"), method)
+	}
+}

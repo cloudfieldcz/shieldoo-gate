@@ -43,6 +43,10 @@ ALTER TABLE policy_overrides_v26 RENAME TO policy_overrides;
 CREATE INDEX IF NOT EXISTS idx_policy_overrides_lookup
     ON policy_overrides(ecosystem, name, version, revoked);
 
+-- NOTE: superseded. Data migration 045_override_unique_index_canonical_name
+-- rebuilds this index with a case-insensitive NuGet name expression; the
+-- canonical definition is overrideUniqueActiveIndexSQL in
+-- internal/config/data_migrations.go (comment only, this file stays as applied).
 CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_overrides_unique_active
     ON policy_overrides(ecosystem, name, version, scope, COALESCE(project_id, 0), kind)
     WHERE revoked = 0;

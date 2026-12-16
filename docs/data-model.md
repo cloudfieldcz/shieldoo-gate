@@ -61,6 +61,7 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-level data backfills (see [`data_migrations`](#data_migrations) below). These run after schema migrations and use independent numbering. Current entries:
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
+- `045_override_unique_index_canonical_name` — re-runs the `025` canonicalisation (idempotent; catches rows written since), then rebuilds `idx_policy_overrides_unique_active` with a case-insensitive NuGet name expression. A Go data migration rather than an SQL file because SQL migrations run before data migrations, and the new index would fail on a legacy NuGet `Foo` + `foo` pair that `025` has not yet merged. Runs inside `runDataMigrations` (db-only).
 - `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
 - `047_maven_artifact_file_ids` — copies every legacy Maven GAV artifact row (`maven[__<index>]:{groupId}:{artifactId}:{version}`) and its `artifact_status` to the per-file ID of the file named in its `upstream_url` (main jar when unusable), so quarantines and the SHA-256 pin keep applying. Inserts only: legacy rows, their scan results and audit rows are kept, an existing per-file row is never overwritten, typosquat placeholders are skipped. Idempotent. See [Maven artifact ID](adapters.md#artifact-id-format).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
@@ -339,7 +340,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `RESCAN_QUEUED` | Manual rescan triggered via API |
 | `ALLOWED_WITH_WARNING` | Artifact served but a non-blocking warning was attached (e.g. license warn) |
 | `SERVED_UNDER_OVERRIDE` | Soft-quarantined or unscanned artifact served to a project through its ALLOW override; reason holds `override_id` and the shared reason, `project_id` is set. Cache hits write it at most once per hour per (artifact, project, override); fresh-scan serves always write it ([ADR-023](adr/ADR-023-per-project-override-precedence.md)) |
-| `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy |
+| `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy, including missing license data under a strict (allowlist / `unknown_action: block`) policy. The cache-hit gate writes it at most once per minute per (artifact, project), so a refused docker pull (manifest HEAD + GET) leaves one row |
 | `LICENSE_WARNED` | Artifact served with a license-policy warning |
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
 | `PROJECT_NOT_FOUND` | Strict-mode request referenced an unknown project label |
@@ -420,7 +421,7 @@ Key method: `Matches(ecosystem, name, version string) bool` — checks if the ov
 
 **Indexes:**
 - `idx_policy_overrides_lookup ON (ecosystem, name, version, revoked)` — fast override lookup
-- `idx_policy_overrides_unique_active ON (ecosystem, name, version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Replaces the pre-026 unique index, which did not include `project_id` or `kind`.
+- `idx_policy_overrides_unique_active ON (ecosystem, (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END), version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. NuGet names (also `nuget__<index>`) are compared case-insensitively; every other ecosystem compares the stored name exactly. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Created by migration 026 with a case-exact `name`; rebuilt in its current form by data migration `045_override_unique_index_canonical_name`. The canonical definition is the `overrideUniqueActiveIndexSQL` constant in `internal/config/data_migrations.go` (the 026 SQL files are kept as applied, with a pointer comment).
 - `idx_policy_overrides_project_lookup ON (project_id, ecosystem, name, version, revoked)` — fast per-project override lookup (added by migration 026)
 
 #### License-block releases live per-project (migration 036)
@@ -727,7 +728,7 @@ Sidecar table that holds parsed Docker/OCI manifest metadata 1:1 with `artifacts
 
 ### `docker_blob_refs`
 
-Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's quarantine status with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
+Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
 
 | Column | Type | Description |
 |---|---|---|
@@ -767,7 +768,7 @@ Singleton row (CHECK constraint `id = 1`) holding the global license policy used
 | `warned_json` | TEXT | JSON array of SPDX IDs to warn on |
 | `allowed_json` | TEXT | JSON array of SPDX IDs to explicitly allow |
 | `unknown_action` | TEXT | Action for SPDX IDs not in any list: `allow`, `warn`, or `block` |
-| `on_sbom_error` | TEXT | Action when SBOM generation fails: `allow`, `warn`, or `block` |
+| `on_sbom_error` | TEXT | Action when an artifact has no license data: `allow`, `warn`, or `block`. Not consulted for a strict policy (non-empty allowlist or `unknown_action: block`), which always blocks missing license data ([policy.md](policy.md#artifacts-without-license-data)) |
 | `or_semantics` | TEXT | How to evaluate `OR` license expressions: `any_allowed` (permissive — pass if any operand allowed) or `all_allowed` (strict — pass only if all operands allowed) |
 | `updated_at` | TIMESTAMPTZ NOT NULL | Last update timestamp |
 | `updated_by` | TEXT | User who last updated the policy |
@@ -976,7 +977,11 @@ Tracks which SQL migrations have been applied. Prevents re-running migrations.
 
 ### `data_migrations`
 
-Tracks Go-level data backfills run after SQL migrations (see `internal/config/data_migrations.go`). Used when the rewrite logic is more natural in Go than in cross-dialect SQL — for example reusing existing canonicalization helpers. Numbering is independent of `schema_migrations`.
+Tracks Go-level data backfills run after SQL migrations (see `internal/config/data_migrations.go`). Used when the rewrite logic is more natural in Go than in cross-dialect SQL — for example reusing existing canonicalization helpers. Rows are keyed by **name**, independently of `schema_migrations`. A new data migration takes the next number after the latest SQL migration file at the time it is written, but that number is only part of the name: execution order is the order of the `dataMigrations` slice (e.g. `045_…` must stay after `025_…`).
+
+**Concurrent replicas.** On PostgreSQL, `initPostgres` wraps both `runMigrations` and `runDataMigrations` in `withPostgresMigrationLock`: a session advisory lock (key `0x7367772d6d6967`, ASCII "sgw-mig") taken with a `pg_try_advisory_lock` poll on a dedicated connection outside the application pool (dial timeout 30 s). Replicas that start together therefore migrate one after another instead of racing on the `schema_migrations` / `data_migrations` primary keys. A waiting replica logs the holder pid every 30 s and fails startup after 15 minutes. Requires a direct connection or a session-mode pooler — see [Deployment → HA Setup](deployment.md#ha-setup-with-postgresql--s3). SQLite is single-node and takes no lock.
+
+**Audit.** A data migration that revokes an override (`025_override_canonical_names`, `045_override_unique_index_canonical_name`) writes one `OVERRIDE_REVOKED` audit row per revoked override in the same transaction (`user_email = migration:<n>`, `project_id` of the override, `metadata_json = {"override_id", "kept_override_id", "migration"}`); `audit_log` stays INSERT-only. These rows are written with a plain INSERT inside the migration transaction, not through `adapter.WriteAuditLog`, so they **do not trigger alerts** (webhook / Slack / email). Filter them by `user_email LIKE 'migration:%'`. The ids of renamed and revoked rows are also logged.
 
 | Column | Type | Description |
 |---|---|---|
