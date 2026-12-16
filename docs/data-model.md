@@ -61,7 +61,7 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-level data backfills (see [`data_migrations`](#data_migrations) below). These run after schema migrations and use independent numbering. Current entries:
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
-- `026_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
+- `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
 SQLite PRAGMAs applied at startup:
@@ -871,7 +871,7 @@ matching scope is per-package or per-version depending on `package_version` — 
 | `package_version` | TEXT (nullable) | **Selects the matching scope.** NULL or `''` → per-package (every version of the package, the historical behaviour). Non-empty → per-version: only findings at exactly that version are suppressed |
 | `reason` | TEXT NOT NULL | Operator-supplied explanation |
 | `ai_draft_accepted` | BOOLEAN NOT NULL DEFAULT FALSE | True when reason came verbatim from the AI drafter |
-| `expires_at` | TIMESTAMPTZ | Optional expiry. Active means `revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now)`, so an expired ignore stops suppressing new scans and notifications at once; the ignore-expiry watcher revokes it within the hour. Always stored in UTC (data migration `026_cve_ignore_expiry_utc` normalised older SQLite rows); see [Ignore expiry](vulnerability-scan.md#ignore-expiry) |
+| `expires_at` | TIMESTAMPTZ | Optional expiry. Active means `revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now)`, so an expired ignore stops suppressing new scans and notifications at once; the ignore-expiry watcher revokes it within the hour. Always stored in UTC (data migration `046_cve_ignore_expiry_utc` normalised older SQLite rows); see [Ignore expiry](vulnerability-scan.md#ignore-expiry) |
 | `created_against_run_id` | INTEGER | The scan run that surfaced the CVE |
 | `created_by_email` | TEXT NOT NULL | Operator email (from OIDC or PAT owner) |
 | `created_at` | TIMESTAMPTZ NOT NULL | Creation timestamp |

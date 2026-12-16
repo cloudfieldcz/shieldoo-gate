@@ -26,7 +26,7 @@ type dataMigration struct {
 var dataMigrations = []dataMigration{
 	{name: "024_pypi_canonical_names", fn: migratePyPICanonicalNames},
 	{name: "025_override_canonical_names", fn: migrateOverrideCanonicalNames},
-	{name: "026_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
+	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
 }
 
 // runDataMigrations applies any pending Go-level data migrations. Tracked in
@@ -446,7 +446,7 @@ func migrateCVEIgnoreExpiryUTC(ctx context.Context, db *sqlx.DB) error {
 		return fmt.Errorf("commit: %w", err)
 	}
 	if len(rows) > 0 {
-		log.Info().Int("rows", len(rows)).Msg("data migration 026: cve_ignores.expires_at normalised to UTC")
+		log.Info().Int("rows", len(rows)).Msg("data migration 046: cve_ignores.expires_at normalised to UTC")
 	}
 	return nil
 }
