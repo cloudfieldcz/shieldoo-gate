@@ -60,6 +60,13 @@ docker compose $F up --abort-on-container-exit --exit-code-from test-runner > /t
 docker compose $F down -v --remove-orphans
 ```
 
+`config.e2e.yaml` marks `ai-scanner` as a **required** scanner, so the gate only
+starts when the AI scanner is registered: a `tests/e2e-shell/.env` with
+`SGW_SCANNERS_AI_ENABLED=true` and Azure OpenAI credentials must exist (compose
+reads it automatically). Without it the gate exits with `required scanner
+"ai-scanner" is configured but not registered`. In a git worktree, link the
+`.env` of the main checkout.
+
 Always start from fresh volumes (`down -v`): migrations are recorded by sorted
 position, so a stale volume from an older branch can skip new migrations. `down -v` removes the
 named volumes so the next run starts from a clean DB/cache.
@@ -271,6 +278,7 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 | **`project_isolation_docker`** | container | #383 acceptance with real pulls of `gcr.io/distroless/static:nonroot`: manifest HEAD/GET, config blob and `crane digest`/`crane manifest` with a per-label `DOCKER_CONFIG`. Soft verdict + ALLOW in A: A keeps access after B's block; B-only project license policy (strict) blocks B and never A; hard quarantine blocks A, release → 409. Postgres + auth. |
 | **`project_isolation_license`** | container | Scenario L for npm (`ms`) and PyPI (`iniconfig`): global license block → soft license quarantine; ALLOW in A serves A only and B's request leaves the shared status alone; revoke blocks A; unblock restores CLEAN. B-only strict project license policy: B blocked, A served on the cache hit and on fresh fetches in both orders, shared status stays CLEAN. Auth (+ strict for the project-policy half). |
 | **`project_isolation_api`** | container | Override API contract: `project_id` required (overrides, release, artifact override), unknown project 404, invalid kind/filter 400, `?project_id=` returns only that project's rows, release for A writes a `RELEASED` audit row with A's project and leaves the shared status, no active global rows. Auth passes. |
+| **`project_isolation_components`** | container | Artifact ↔ component mapping across projects (#391): SBOM uploads to component `iso-comp-a` (project A) and `iso-comp-b` (project B); each artifact lists only the component whose SBOM contains it, with the owning project; `?component_id=` filters per component; invalid id 400; re-upload replaces A's inventory and leaves B's. Auth passes. |
 | **`override_migration`** | container | Runs migrations 041 and 044 again on the live PostgreSQL DB after seeding legacy rows: global ALLOW / another project's ALLOW replicated with the marker and `created_by`, shorter own expiry revoked and replaced, revoked/expired/DENY rows not copied, globals revoked, idempotent second run, proxy result per project (incl. a project created after the migration and an own DENY beating a copy); 044 marks legacy soft reasons, leaves hard ones, and turns a cached unmarked verdict into one an ALLOW can lift. **Runs last** (041 copies every active ALLOW row into every project). Postgres + auth. |
 | `vuln_scan_pypi` / `_npm` / `_docker` / `_log_redaction` / `_super_token_audit` / `_ai_ssrf` / `_shdg` | container | Vuln-scan ecosystem + redaction + super-token audit + SSRF + `shdg` CLI paths. |
 
