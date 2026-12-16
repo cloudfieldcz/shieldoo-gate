@@ -615,9 +615,33 @@ the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32]
 
 ### Artifact ID Format
 
-`maven:{groupId}:{artifactId}:{version}` for the default index;
-`maven__<index>:{groupId}:{artifactId}:{version}` for an extra index
-(e.g., `maven:org.apache.commons:commons-lang3:3.14.0`, `maven__corp:com.mycompany:lib:1.0.0`)
+`maven:{groupId}:{artifactId}:{version}:{filename}` for the default index;
+`maven__<index>:{groupId}:{artifactId}:{version}:{filename}` for an extra index
+(e.g., `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0.jar`,
+`maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar`,
+`maven__corp:com.mycompany:lib:1.0.0:lib-1.0.0.jar`).
+
+One ID names **one repository file**. `{filename}` is the requested file name,
+so it carries the classifier and extension: the main jar, `-sources.jar`,
+`-javadoc.jar` and natives jars of one version each get their own artifact row,
+`artifact_status`, scan verdict and cache slot. A quarantine, release or cache
+hit of one file never applies to another (#411). Format and parse go through
+`model.MavenArtifactID` / `model.ParseMavenArtifactID`.
+
+The artifact row's `name` stays `{groupId}:{artifactId}` and its `version` the
+GAV version, so an override on `{groupId}:{artifactId}` (version- or
+package-scoped) still covers **every file** of the version. Version-diff only
+compares a file with an earlier file of the same kind (classifier + extension,
+e.g. `-sources.jar` with the previous version's `-sources.jar`).
+
+**Legacy GAV IDs.** Releases before #411 used `maven[__<index>]:{groupId}:{artifactId}:{version}`
+for every file of a version. Data migration `047_maven_artifact_file_ids` copies
+each such row and its status to the per-file ID of the file named in its
+`upstream_url` (the main jar when the URL has no usable filename); the legacy row
+stays as history. A **hard** quarantine on a legacy GAV row additionally keeps
+blocking **every** file of that GAV at serve time, because the legacy row cannot
+say which file it meant; delete the legacy artifact to lift it. Soft legacy
+verdicts are ignored: each file is scanned on its own.
 
 ### Security
 

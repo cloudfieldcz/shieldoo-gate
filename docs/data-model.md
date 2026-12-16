@@ -62,6 +62,7 @@ In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
 - `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
+- `047_maven_artifact_file_ids` — copies every legacy Maven GAV artifact row (`maven[__<index>]:{groupId}:{artifactId}:{version}`) and its `artifact_status` to the per-file ID of the file named in its `upstream_url` (main jar when unusable), so quarantines and the SHA-256 pin keep applying. Inserts only: legacy rows, their scan results and audit rows are kept, an existing per-file row is never overwritten, typosquat placeholders are skipped. Idempotent. See [Maven artifact ID](adapters.md#artifact-id-format).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
 SQLite PRAGMAs applied to **every pooled connection**:
@@ -990,7 +991,7 @@ Throughout the system, artifacts are identified by the composite string `"{ecosy
 - `npm:chalk:5.3.0`
 - `nuget:Newtonsoft.Json:13.0.3`
 - `docker:docker_io_library_postgres:18.2-alpine` — see Docker note below
-- `maven:org.apache.commons:commons-lang3:3.14.0` (4-part: `ecosystem:groupId:artifactId:version`)
+- `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar` (5-part: `ecosystem:groupId:artifactId:version:filename`, one ID per repository file; legacy rows written before #411 use the 4-part GAV form, see [Maven artifact ID](adapters.md#artifact-id-format))
 - `rubygems:rake:13.2.1`
 - `go:golang.org/x/text:v0.14.0`
 

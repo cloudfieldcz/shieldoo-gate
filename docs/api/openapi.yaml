@@ -642,6 +642,10 @@ paths:
       summary: Create a project ALLOW override from an artifact
       description: |
         Requires `project_id`. The shared artifact status does not change.
+        The override's ecosystem, name and version come from the artifact row,
+        not from splitting the ID: for a Maven file
+        (`maven:{groupId}:{artifactId}:{version}:{filename}`) the override is
+        on `{groupId}:{artifactId}` and covers every file of the version.
       operationId: createArtifactOverride
       tags: [overrides]
       requestBody:
@@ -2199,7 +2203,11 @@ components:
       name: id
       in: path
       required: true
-      description: Artifact identifier in the form `ecosystem:name:version`
+      description: |
+        Artifact identifier in the form `ecosystem:name:version[:...]`. Some
+        ecosystems append segments: a PyPI file ID adds the filename, a Maven
+        ID is `maven:{groupId}:{artifactId}:{version}:{filename}` (one ID per
+        repository file).
       schema:
         type: string
         example: "pypi:requests:2.31.0"

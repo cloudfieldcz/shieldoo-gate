@@ -27,6 +27,7 @@ var dataMigrations = []dataMigration{
 	{name: "024_pypi_canonical_names", fn: migratePyPICanonicalNames},
 	{name: "025_override_canonical_names", fn: migrateOverrideCanonicalNames},
 	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
+	{name: "047_maven_artifact_file_ids", fn: migrateMavenArtifactFileIDs},
 }
 
 // runDataMigrations applies any pending Go-level data migrations. Tracked in

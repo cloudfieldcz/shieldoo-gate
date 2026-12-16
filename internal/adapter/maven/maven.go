@@ -275,9 +275,12 @@ func parseClassifier(filename, artifactID, version, ext string) string {
 	return ""
 }
 
-// mavenArtifactID returns the canonical artifact ID for DB/cache lookups.
-func mavenArtifactID(groupID, artifactID, version string) string {
-	return fmt.Sprintf("%s:%s:%s:%s", string(scanner.EcosystemMaven), groupID, artifactID, version)
+// mavenArtifactID returns the artifact ID of one Maven repository file for
+// DB/cache lookups: <eco>:<groupId>:<artifactId>:<version>:<filename>. The
+// filename carries the classifier and extension, so every file of a GAV has
+// its own ID, verdict and cache slot (#411; see model.MavenArtifactID).
+func mavenArtifactID(eco string, p *parsedPath) string {
+	return model.MavenArtifactID(eco, p.groupID, p.artifactID, p.version, p.filename)
 }
 
 // coordName is the resolution/scoping key for a Maven artifact: the
@@ -550,13 +553,24 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	// segment so the persisted artifact row + cache isolate per index (the release
 	// gate: a private artifact is queryable under maven__<index>).
 	eco := adapter.NamespacedEcosystem(string(scanner.EcosystemMaven), idx.Name)
-	artifactID := fmt.Sprintf("%s:%s:%s:%s", eco, parsed.groupID, parsed.artifactID, parsed.version)
+	artifactID := mavenArtifactID(eco, parsed)
 	coordNm := parsed.groupID + ":" + parsed.artifactID
 
 	// Pre-scan for typosquatting BEFORE contacting upstream.
 	// The typosquat scanner only needs the coordinate name — no file content.
 	// Active policy overrides (package- or version-scoped) suppress the block.
 	if a.handleTyposquatPreScan(w, r, coordNm, parsed.version) {
+		return
+	}
+
+	// A hard quarantine on a legacy GAV row (<eco>:<group>:<artifact>:<version>,
+	// written before per-file IDs, #411) blocks every file of that GAV, on a
+	// cache hit and a miss: the legacy row cannot say which file it meant, so
+	// the gate fails closed. Data migration 047 also copied it to the file
+	// named in the row's upstream URL. Soft legacy verdicts are ignored; each
+	// file has its own verdict now.
+	legacyGAV := strings.Join([]string{eco, parsed.groupID, parsed.artifactID, parsed.version}, ":")
+	if adapter.RefuseHardQuarantine(w, a.db, legacyGAV) {
 		return
 	}
 
