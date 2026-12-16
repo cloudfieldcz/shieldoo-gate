@@ -79,6 +79,21 @@ Parsed at engine initialization into `AllowlistEntry` structs. If the artifact m
 
 The SBOM-derived SPDX licenses are evaluated against the effective license policy (global, or the per-project override). A blocked license is an **authoritative block** at this stage. See [Policy Overrides](#policy-overrides) for per-project license releases and [Configuration → `policy.licenses`](configuration.md). Skipped entirely when `policy.licenses.enabled` is false.
 
+#### Artifacts without license data
+
+An artifact can reach this step with no license at all: the scanners extracted none and there is no `sbom_metadata` row (for example, Trivy found no licenses, or the SBOM write failed). The fresh-scan path and the cache-hit gate (`adapter.CheckCacheHitLicensePolicy` → `Engine.EvaluateLicensesOnly`) decide such an artifact the same way (`Engine.missingLicenseResult`), using the effective policy of the requesting project:
+
+| Effective license policy | Missing license data |
+|---|---|
+| **strict**: `allowed` is non-empty (whitelist mode), or `unknown_action: block` | **blocked** (`LICENSE_BLOCKED`, reason `license: no license metadata for …`) |
+| anything else (block/warn lists only) | `on_sbom_error`: `allow` (default) serves, `warn` serves with `X-Shieldoo-Warning`, `block` blocks |
+
+A strict policy admits only licenses it knows; a license that was never evaluated is treated like an unknown one, so a strict project is never served an artifact whose license was not checked. Before #396, missing license data always fell back to `on_sbom_error`, whose default `allow` let such artifacts through even to allowlist projects.
+
+The shared verdict uses the **global** policy: when the global policy is strict, the shared row becomes a soft license quarantine, and each project's own license policy decides on its cache hits (a non-strict project is served). An ALLOW override for the project lifts the block.
+
+> **Upgrade note (#396).** Deployments whose global or per-project license policy has an `allowed` list or `unknown_action: block` now block artifacts without license metadata on the fresh pull and on cache hits, where they used to serve them. Check the projects with an allowlist before upgrading. To serve a specific artifact, give the project an ALLOW override; to restore the old behaviour for a whole project, drop its allowlist and `unknown_action: block` (use a block list instead). Non-strict policies are unchanged.
+
 ### Step 4: Required Scanner Availability
 
 If a **required** scanner (see [scanner criticality](scanners.md#scan-engine)) failed to produce a verdict, the artifact is gated according to `policy.on_scan_error` (`quarantine` | `block` | `fail_open`) before any verdict-based rule runs. See [Scanner Failure Policy](#scanner-failure-policy). Overrides and allowlist entries (Steps 1–2) bypass this check.

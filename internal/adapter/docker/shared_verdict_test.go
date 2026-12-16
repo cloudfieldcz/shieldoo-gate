@@ -248,3 +248,25 @@ func TestDockerPush_AllowOverride_StoresSharedVerdict(t *testing.T) {
 	assert.Equal(t, string(model.StatusQuarantined), status)
 	assert.False(t, model.IsHardQuarantine(reason), reason)
 }
+
+// TestDockerAdapter_AllowlistProjectNoLicenseMetadata_CacheHitReturns403 pins
+// #396: a CLEAN cache hit without any license metadata is not served to a
+// project whose license policy is an allowlist — on HEAD or GET — while a
+// project without an allowlist still follows on_sbom_error (allow).
+func TestDockerAdapter_AllowlistProjectNoLicenseMetadata_CacheHitReturns403(t *testing.T) {
+	f := setupLicenseDocker(t, nil, nil, nil)
+	_, err := f.db.Exec(`INSERT INTO project_license_policy
+		(project_id, mode, blocked_json, warned_json, allowed_json, unknown_action, updated_at, updated_by)
+		VALUES (?, 'override', '[]', '[]', '["MIT"]', 'allow', ?, 'test')`, f.projB.ID, time.Now().UTC())
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projA), "A pulls and caches the image")
+	var meta int
+	require.NoError(t, f.db.QueryRow(`SELECT COUNT(*) FROM sbom_metadata WHERE artifact_id = ?`, f.artifact).Scan(&meta))
+	require.Zero(t, meta, "the cached image has no license metadata")
+
+	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodHead, f.projB))
+	assert.Equal(t, http.StatusForbidden, f.do(t, http.MethodGet, f.projB))
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodHead, f.projA))
+	assert.Equal(t, http.StatusOK, f.do(t, http.MethodGet, f.projA))
+}
