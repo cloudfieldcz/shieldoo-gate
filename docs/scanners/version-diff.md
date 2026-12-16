@@ -24,7 +24,9 @@ as `CLEAN`, `SUSPICIOUS`, or `MALICIOUS`. The Go side maps the verdict to a
     `-javadoc.jar`, natives), each with its own artifact ID, so only an earlier
     file of the **same kind** (classifier + extension) qualifies as the previous
     version, chosen among the 50 most recently cached CLEAN/SUSPICIOUS files of
-    the package. A `-sources.jar` is never diffed against a main jar, and a
+    the package: the newest same-kind file whose blob is still in the cache
+    (candidates without a cache object are skipped, not treated as "nothing to
+    diff"). A `-sources.jar` is never diffed against a main jar, and a
     legacy GAV row (written before per-file IDs) is never a baseline.
   - An idempotent cache hit is found in `version_diff_results` for the
     `(new artifact, previous artifact, model, prompt version)` tuple.
