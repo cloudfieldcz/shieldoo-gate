@@ -59,7 +59,9 @@ source "${SCRIPT_DIR}/test_override_migration.sh"
 # E2E_ONLY selects suites: a space- or comma-separated list of test function
 # names or bash glob patterns, e.g.
 #   E2E_ONLY="test_project_isolation_* test_override_migration"
-# Empty (default) runs every suite.
+# Empty (default) runs every suite. A filter that selects no suite fails the
+# run, so a typo cannot turn into a green run that tested nothing.
+_E2E_RAN=0
 e2e_run() {
     local fn="$1" pat
     local -a pats=()
@@ -70,6 +72,7 @@ e2e_run() {
         for pat in "${pats[@]}"; do
             # shellcheck disable=SC2053 # glob match is intended
             if [[ "$fn" == $pat ]]; then
+                _E2E_RAN=$((_E2E_RAN + 1))
                 "$fn"
                 return
             fi
@@ -234,6 +237,10 @@ e2e_run test_project_isolation_components
 # Migrations 041/044 re-run on the live PostgreSQL DB. MUST stay last: 041
 # copies every active ALLOW row (also other suites' rows) into every project.
 e2e_run test_override_migration
+
+if [ -n "${E2E_ONLY:-}" ] && [ "$_E2E_RAN" -eq 0 ]; then
+    log_fail "E2E_ONLY='${E2E_ONLY}' matched no test suite"
+fi
 
 # ---------------------------------------------------------------------------
 # Summary and exit code

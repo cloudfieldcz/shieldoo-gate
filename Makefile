@@ -34,6 +34,9 @@ test:
 test-e2e:
 	go test -tags e2e ./tests/e2e/... -v -count=1
 
+# The full run always runs every suite: a stray E2E_ONLY in the caller's shell
+# must not shrink it (use docker compose directly to run selected suites).
+test-e2e-containerized: export E2E_ONLY :=
 test-e2e-containerized:
 	docker compose -f tests/e2e-shell/docker-compose.e2e.yml build
 	@echo "=== E2E Run 1: strict mode + SQLite + local cache + no auth ==="
