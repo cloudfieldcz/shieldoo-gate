@@ -49,9 +49,15 @@ type projectOverrideResponse struct {
 	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
 }
 
+// AutoAddedOverrideReasonMarker is the suffix migration 041 appends to the
+// reason of every override it copied into a project (global rows and other
+// projects' allow rows). `?auto_added=true` on the project override list
+// selects rows carrying it so owners can bulk-review and revoke unused copies.
+const AutoAddedOverrideReasonMarker = " (auto-added to this project by migration 041)"
+
 // handleListProjectOverrides returns active + revoked overrides for a project.
 //
-// GET /api/v1/projects/{id}/overrides
+// GET /api/v1/projects/{id}/overrides[?auto_added=true]
 //
 // Used by the Project Detail UI to surface per-project allow/deny rows
 // (especially license-flavoured ones backfilled by migration 036). Includes
@@ -75,12 +81,26 @@ func (s *Server) handleListProjectOverrides(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	rows, err := s.db.QueryxContext(r.Context(),
-		`SELECT id, project_id, ecosystem, name, version, scope, kind, reason,
+	autoAdded := false
+	if v := r.URL.Query().Get("auto_added"); v != "" {
+		parsed, perr := strconv.ParseBool(v)
+		if perr != nil {
+			writeError(w, http.StatusBadRequest, "invalid auto_added value: expected a boolean")
+			return
+		}
+		autoAdded = parsed
+	}
+
+	query := `SELECT id, project_id, ecosystem, name, version, scope, kind, reason,
 		        created_by, created_at, expires_at, revoked, revoked_at
 		   FROM policy_overrides
-		  WHERE project_id = ?
-		  ORDER BY created_at DESC, id DESC`, projectID)
+		  WHERE project_id = ?`
+	args := []any{projectID}
+	if autoAdded {
+		query += ` AND reason LIKE ? ESCAPE '\'`
+		args = append(args, "%"+escapeLike(AutoAddedOverrideReasonMarker))
+	}
+	rows, err := s.db.QueryxContext(r.Context(), query+` ORDER BY created_at DESC, id DESC`, args...)
 	if err != nil {
 		log.Error().Err(err).Int64("project_id", projectID).Msg("api: list project overrides failed")
 		writeError(w, http.StatusInternalServerError, "failed to list overrides")
