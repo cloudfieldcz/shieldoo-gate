@@ -198,8 +198,14 @@ func validateUnscopedName(pkg string) error {
 	return err
 }
 
-// cachedWithRow is cache.Get that treats a blob without an artifacts row as a
-// miss. Such an orphan (e.g. a scoped package's bytes left under its legacy
+// cachedWithRow is cache.Get that treats a blob without an artifacts row, or
+// whose row has an empty sha256, as a miss. An empty sha256 marks a row that
+// does not vouch for any bytes: a typosquat synthetic row, or a migration-048
+// legacy quarantine stub whose cached blob may still be the scoped package's
+// tarball — serving it under a project ALLOW would hand @foo/bar's bytes to a
+// foo_bar client. The miss path still enforces RefuseHardQuarantine before any
+// download, VerifyUpstreamIntegrity treats the empty hash as a first download,
+// and the fresh bytes are scanned and persisted with their real SHA-256. Such an orphan (e.g. a scoped package's bytes left under its legacy
 // pre-#412 ID by data migration 048, or a Put whose row write failed) has no
 // status or recorded SHA-256, so the cache-hit integrity check would refuse it
 // with a 403 forever; as a miss it goes through the normal fetch-scan-persist
@@ -214,11 +220,11 @@ func (a *NPMAdapter) cachedWithRow(ctx context.Context, artifactID string, delet
 		return "", err
 	}
 	var n int
-	if err := a.db.Get(&n, `SELECT COUNT(*) FROM artifacts WHERE id = ?`, artifactID); err != nil || n > 0 {
+	if err := a.db.Get(&n, `SELECT COUNT(*) FROM artifacts WHERE id = ? AND sha256 <> ''`, artifactID); err != nil || n > 0 {
 		return path, nil
 	}
 	if deleteOrphan {
-		log.Warn().Str("artifact", artifactID).Msg("npm: cached blob has no artifact row, discarding orphan")
+		log.Warn().Str("artifact", artifactID).Msg("npm: cached blob has no artifact row with a recorded SHA-256, discarding orphan")
 		if err := a.cache.Delete(ctx, artifactID); err != nil {
 			log.Warn().Err(err).Str("artifact", artifactID).Msg("npm: deleting orphan cache blob failed")
 		}

@@ -105,7 +105,7 @@ Shieldoo Gate stores every PyPI artifact under its **PEP 503 canonical name**. T
 
 The allowlist parser and the override-creation API canonicalize their input, so an admin may write `pypi:strawberry-graphql:==0.263.0` or `pypi:strawberry_graphql:==0.263.0` interchangeably; both round-trip to the canonical form. See [ADR-003](adr/ADR-003-pypi-canonical-package-names.md) for the full rationale.
 
-### Multi-Upstream Indexes
+### PyPI Multi-Upstream Indexes
 
 `upstreams.pypi` accepts the structured `{ default, extra_indexes }` form (a bare
 string is equivalent to `{ default }`). PyPI is the **reference adapter** for the
@@ -215,7 +215,7 @@ npm artifact IDs are `npm:<name-segment>:<version>` (`npm__<index>:...` for an e
 
 Before this encoding, `@foo/bar` and `foo_bar` shared `npm:foo_bar:<v>`. Data migration `048_npm_scoped_artifact_ids` rewrites existing scoped rows; see [data model](data-model.md#npm-scoped-artifact-ids-migration-048).
 
-### Multi-Upstream Indexes
+### npm Multi-Upstream Indexes
 
 `upstreams.npm` accepts the structured `{ default, extra_indexes }` form (a bare
 string is equivalent to `{ default }`). See [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)
@@ -269,7 +269,7 @@ npm config set registry http://shieldoo-gate:4873/
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/v3/index.json` | Service index — lists available API resources |
-| `GET` | `/v3/registration/{id}/index.json` | Package metadata — registration index, multi-index fan-out entry point (see [Multi-Upstream Indexes](#multi-upstream-indexes-2)) |
+| `GET` | `/v3/registration/{id}/index.json` | Package metadata — registration index, multi-index fan-out entry point (see [NuGet Multi-Upstream Indexes](#nuget-multi-upstream-indexes)) |
 | `GET` | `/v3/registration*/…` (any other registration path, e.g. `/v3/registration5-gz-semver2/{id}/index.json`, `…/{id}/page/{lower}/{upper}.json`, `…/{id}/{version}.json`) | Package metadata under the default upstream's own registration hives — index, pages and leaves, upstream URLs rewritten to the proxy |
 | `GET` | `/v3-flatcontainer/{id}/{version}/{filename}` | **Download .nupkg** — triggers scan if not cached |
 | `GET` | `/v3/vulnerabilities/index.json` | Vulnerability index (`VulnerabilityInfo`) — data page URLs rewritten to the proxy |
@@ -285,10 +285,10 @@ npm config set registry http://shieldoo-gate:4873/
 
 4. **Vulnerability audit data** (`NuGetAudit`, enabled by default since .NET 8) also flows through the proxy. The client reads `/v3/vulnerabilities/index.json`, which lists the absolute URLs of the `vulnerability.base.json` / `vulnerability.update.json` data pages. The adapter rewrites those URLs to the proxy origin (same rule as the service index) and relays the pages themselves through the `/v3-vulnerabilities/` passthrough. A build host therefore needs network access to the proxy only — without the rewrite, the client tries to reach `api.nuget.org` directly, so `dotnet restore` in an egress-restricted environment emits warning `NU1900` (*Error occurred while getting package vulnerability data*) and skips the vulnerability audit. `NU1900` is a warning by default: the restore itself still succeeds and fails only when the project treats warnings as errors (`TreatWarningsAsErrors` / `WarningsAsErrors`), so a passing restore does not prove the audit ran.
 
-### Multi-Upstream Indexes
+### NuGet Multi-Upstream Indexes
 
 `upstreams.nuget` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **Resolution.** Per-package **registration** (`/v3/registration/{id}/index.json`)
   fans out across indexes with ordered fallback + `packages` glob scoping; a
@@ -609,10 +609,10 @@ Example: `org.apache.commons:commons-lang3:3.14.0` maps to:
 
 3. **Classifier support:** Artifacts with classifiers (e.g., `-sources.jar`, `-javadoc.jar`) are correctly parsed and scanned.
 
-### Multi-Upstream Indexes
+### Maven Multi-Upstream Indexes
 
 `upstreams.maven` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **No metadata rewrite surface.** Like Go modules, Maven embeds **no download
   URLs** in its metadata — `mvn`/Gradle construct artifact URLs from the
@@ -739,10 +739,10 @@ repositories {
 
 3. **Gem filename parsing** handles hyphenated gem names correctly by scanning from right to find the last hyphen followed by a digit. Platform-specific gems (e.g., `nokogiri-1.16.0-x86_64-linux.gem`) have the platform suffix stripped from the version.
 
-### Multi-Upstream Indexes
+### RubyGems Multi-Upstream Indexes
 
 `upstreams.rubygems` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **Resolution.** Per-gem metadata fans out across indexes (ordered fallback +
   `packages` glob scoping): `/api/v1/gems/{name}.json`,
@@ -827,10 +827,10 @@ gem "rails"
 
 6. **License detection:** Trivy does not support the Go ecosystem, so the adapter scans LICENSE-family files (`LICENSE`, `LICENCE`, `COPYING`, `UNLICENSE` plus common extensions like `.md`/`.txt`) at the module root inside the downloaded zip using [`google/licensecheck`](https://pkg.go.dev/github.com/google/licensecheck). Matches with ≥75% coverage are normalized to SPDX IDs, forwarded to the scanner engine via `scanArtifact.ExtraLicenses` for policy enforcement, and asynchronously persisted to `sbom_metadata` (generator `gomod-licensecheck`) so licenses appear in the admin UI and the `/licenses` API.
 
-### Multi-Upstream Indexes
+### Go Modules Multi-Upstream Indexes
 
 `upstreams.gomod` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **No metadata rewrite surface.** GOPROXY metadata (`@v/list`, `.info`, `.mod`,
   `@latest`) carries **no download URLs** — the `go` client constructs

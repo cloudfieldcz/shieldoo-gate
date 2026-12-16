@@ -117,9 +117,13 @@ func runNPMScopedIDMigrationTest(t *testing.T, db *GateDB, ver string) {
 	s, r = status(hardLegacy)
 	assert.Equal(t, "QUARANTINED", s)
 	assert.Equal(t, "integrity: upstream content changed", r)
-	var stubName string
-	require.NoError(t, db.QueryRow(db.Rebind(`SELECT name FROM artifacts WHERE id = ?`), hardLegacy).Scan(&stubName))
+	var stubName, stubSHA string
+	require.NoError(t, db.QueryRow(db.Rebind(`SELECT name, sha256 FROM artifacts WHERE id = ?`), hardLegacy).Scan(&stubName, &stubSHA))
 	assert.Equal(t, "evil_pkg", stubName, "legacy stub carries the segment, not the scoped name")
+	assert.Empty(t, stubSHA, "the stub must not pin the scoped package's SHA-256")
+	var scopedSHA string
+	require.NoError(t, db.QueryRow(db.Rebind(`SELECT sha256 FROM artifacts WHERE id = ?`), hardNew).Scan(&scopedSHA))
+	assert.Equal(t, "sha-"+hardLegacy, scopedSHA, "the scoped row keeps the recorded SHA-256")
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM scan_results WHERE artifact_id = ?`, hardNew))
 
 	// Soft quarantine on an extra-index ecosystem behaves the same.
