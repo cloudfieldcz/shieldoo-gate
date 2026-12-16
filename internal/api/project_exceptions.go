@@ -27,7 +27,10 @@ type overrideTarget struct {
 // componentsForOverrides returns, per target (same order), the enabled
 // components of the override's own project whose latest SBOM lists the
 // overridden package. Package-scope overrides match any version. One
-// ComponentsForPackages batch for the whole slice. Never returns nil
+// ComponentsForPackages batch for the whole slice, filtered in SQL to the
+// targets' own projects (other projects' components are never loaded); the
+// per-target pairing below keeps each override to its own project. Legacy
+// global rows (no project) get no components. Never returns nil
 // entries, so the JSON field is always an array. A lookup failure is logged
 // and yields empty lists: the column is informational only.
 func (s *Server) componentsForOverrides(ctx context.Context, targets []overrideTarget) [][]component.ComponentRef {
@@ -39,14 +42,25 @@ func (s *Server) componentsForOverrides(ctx context.Context, targets []overrideT
 		return out
 	}
 	refs := make([]component.PackageRef, len(targets))
+	projectIDs := make([]int64, 0, len(targets))
+	seenProject := make(map[int64]struct{}, len(targets))
 	for i, t := range targets {
 		version := t.Version
 		if t.Scope == "package" {
 			version = ""
 		}
 		refs[i] = component.NormalizePackageRef(t.Ecosystem, t.Name, version)
+		if t.ProjectID != nil {
+			if _, dup := seenProject[*t.ProjectID]; !dup {
+				seenProject[*t.ProjectID] = struct{}{}
+				projectIDs = append(projectIDs, *t.ProjectID)
+			}
+		}
 	}
-	byRef, err := component.NewStore(s.db).ComponentsForPackages(ctx, refs)
+	if len(projectIDs) == 0 {
+		return out // only legacy global rows: nothing can match
+	}
+	byRef, err := component.NewStore(s.db).ComponentsForPackages(ctx, refs, projectIDs)
 	if err != nil {
 		log.Warn().Err(err).Msg("api: override component lookup failed")
 		return out

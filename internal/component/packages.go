@@ -191,11 +191,19 @@ func (s *Store) ReplaceComponentPackages(ctx context.Context, componentID int64,
 // components whose latest SBOM lists that package, ordered by project label
 // and component name. Refs must be normalized (NormalizePackageRef); an empty
 // Version matches any version. Refs without a match are absent from the map.
+//
+// projectIDs restricts the result to components of those projects; the filter
+// is applied in SQL so other projects' rows are never loaded. nil means every
+// project (the global artifact list); an empty non-nil slice matches nothing.
 // One query per 500 distinct names — safe for a page of artifacts.
-func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef) (map[PackageRef][]ComponentRef, error) {
+func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef, projectIDs []int64) (map[PackageRef][]ComponentRef, error) {
 	out := make(map[PackageRef][]ComponentRef)
-	if len(refs) == 0 {
+	if len(refs) == 0 || (projectIDs != nil && len(projectIDs) == 0) {
 		return out, nil
+	}
+	projectFilter := ""
+	if projectIDs != nil {
+		projectFilter = ` AND c.project_id IN (?` + strings.Repeat(", ?", len(projectIDs)-1) + `)`
 	}
 	type ecoName struct{ eco, name string }
 	wanted := make(map[ecoName][]PackageRef)
@@ -219,9 +227,12 @@ func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef) (m
 	const chunk = 500
 	for start := 0; start < len(names); start += chunk {
 		part := names[start:min(start+chunk, len(names))]
-		args := make([]any, len(part))
-		for i, n := range part {
-			args[i] = n
+		args := make([]any, 0, len(part)+len(projectIDs))
+		for _, n := range part {
+			args = append(args, n)
+		}
+		for _, id := range projectIDs {
+			args = append(args, id)
 		}
 		var rows []row
 		err := s.db.SelectContext(ctx, &rows,
@@ -232,7 +243,7 @@ func (s *Store) ComponentsForPackages(ctx context.Context, refs []PackageRef) (m
 			   JOIN components c ON c.id = cp.component_id
 			   JOIN projects p ON p.id = c.project_id
 			  WHERE c.enabled = TRUE
-			    AND cp.name IN (?`+strings.Repeat(", ?", len(part)-1)+`)
+			    AND cp.name IN (?`+strings.Repeat(", ?", len(part)-1)+`)`+projectFilter+`
 			  ORDER BY p.label, c.name, c.id`, args...)
 		if err != nil {
 			return nil, fmt.Errorf("component_packages: lookup: %w", err)
