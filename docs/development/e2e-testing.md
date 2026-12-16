@@ -21,8 +21,13 @@ It is the source of truth for the shell E2E suite.
 ### 1.1 Containerized (canonical)
 
 The suite runs **inside a `test-runner` container** that has every client
-pre-installed. This is the canonical mode — it is what CI runs and what the
-182/0 release-gate numbers come from.
+pre-installed. This is the canonical mode and what the 182/0 release-gate
+numbers come from.
+
+> **Local only.** GitHub Actions CI does **not** run this shell suite: CI runs
+> `make test` and `make test-ui` only (see [CI](ci.md)). Run
+> `make test-e2e-containerized` locally before merging a change that touches the
+> proxy, policy, projects or scanners.
 
 ```bash
 # single strict pass (fastest; the build is cached after the first run)
@@ -38,7 +43,25 @@ tail -n 120 /tmp/e2e.log
 > compose project name (`shieldoo-e2e`) and SIGKILL each other.
 
 `--exit-code-from test-runner` makes the whole `up` exit with the test-runner's
-status, so a single non-zero assertion fails the command. `down -v` removes the
+status, so a single non-zero assertion fails the command.
+
+**Running selected suites (`E2E_ONLY`).** `run_all.sh` reads `E2E_ONLY`, a space-
+or comma-separated list of suite function names or bash glob patterns; empty runs
+everything. Suites keep their fixed order. The test-runner image COPIES the
+scripts, so rebuild it after editing a script:
+
+```bash
+export SGW_POLICY_MODE=balanced SGW_PROJECTS_MODE=strict \
+  SGW_PROXY_AUTH_ENABLED=true SGW_PROXY_TOKEN=$(openssl rand -hex 16) \
+  E2E_ONLY="test_project_isolation_* test_override_migration"
+F="-f tests/e2e-shell/docker-compose.e2e.yml -f tests/e2e-shell/docker-compose.e2e.auth.yml"
+docker compose $F build test-runner
+docker compose $F up --abort-on-container-exit --exit-code-from test-runner > /tmp/e2e.log 2>&1
+docker compose $F down -v --remove-orphans
+```
+
+Always start from fresh volumes (`down -v`): migrations are recorded by sorted
+position, so a stale volume from an older branch can skip new migrations. `down -v` removes the
 named volumes so the next run starts from a clean DB/cache.
 
 ### 1.2 The four containerized passes (`make test-e2e-containerized`)
@@ -57,7 +80,7 @@ down with `down -v` (fresh volumes) before the next:
 The multi-index tests run in **every** pass. Many auxiliary suites self-skip in
 pass 1 because they require proxy auth or PostgreSQL (see §6 on skips). Pass 4
 only runs when `tests/e2e-shell/.env` is present (copy `.env.example` and fill in
-Azure OpenAI credentials), so CI without those secrets effectively runs three passes.
+Azure OpenAI credentials), so a machine without those secrets effectively runs three passes.
 
 ### 1.3 Host mode (`run.sh`) — a lighter subset
 
@@ -201,7 +224,7 @@ and the difference is intentional:
   `docker_logs` is even stubbed to read the shared log file instead). So it cannot
   run in containerized mode and is excluded from `run_all.sh` by design.
 
-**Consequence for the AI-scanner surface in CI:** the dedicated `test_ai_scanner`
+**Consequence for the AI-scanner surface:** the dedicated `test_ai_scanner`
 does **not** run in the canonical containerized suite. The AI/LLM surfaces that
 *do* run there are `test_version_diff` (wiring exercised even when the LLM is off)
 and `test_vuln_scan_ai_ssrf` (self-skips when AI is off). See §7.
@@ -238,7 +261,17 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 | `version_diff` | both | AI-driven cross-version diff scanner wiring (LLM step gated on creds). |
 | `ai_scanner` | host | Dedicated AI-scanner surface (health gating + malicious `.pth`); host-only — see §3.3. |
 | `vuln_scan_negative` / `vuln_scan_lifecycle` | both | Push-from-CI SBOM endpoint guards + lifecycle (self-skip without proxy auth). |
-| `proxy_auth` / `admin_auth` / `policy_tiers` / `typosquat` / `reputation` / `integrity` / `projects` / `sbom` / `license_*` | container | Their respective features (most self-skip without auth/Postgres/strict-projects). |
+| `proxy_auth` / `admin_auth` / `policy_tiers` / `reputation` / `integrity` / `projects` / `sbom` / `license_*` | container | Their respective features (most self-skip without auth/Postgres/strict-projects). |
+| `typosquat` | container | Pre-scan blocks for all 7 ecosystems; synthetic rows; per-project release for `ci-bot` passes `ci-bot` and leaves a second project (`e2e-typo-other`) blocked. |
+| `license_per_project` | container | Self-provisioned projects A/B with a BSD-3-Clause block: BLOCKED_LICENSE listing, release without project → 400, A's override serves A only, revoke blocks A again (hard assertion — no global allow can shadow it). Strict projects + auth. |
+| `per_project_overrides` | container | Two-project ALLOW/DENY for PyPI and Docker, incl. Docker HEAD after another project cached the image. Auth passes. |
+| **`project_isolation_matrix`** | container | **ADR-023 isolation, all 7 ecosystems (typosquat lever):** ALLOW in A passes A only (gate block told apart from upstream 404/410), B stays blocked, still true after two rescan cycles, DENY in A beats ALLOW in A, expired ALLOW does not apply (Postgres), revoke blocks A, audit rows carry the requesting project. Auth passes. |
+| **`project_isolation_no_project`** | container | Pass 1 only (no proxy auth): ALLOW overrides in `default` and another project do not unblock a request without a project, all 7 ecosystems. |
+| **`project_isolation_seeded`** | container | Cached artifact whose shared verdict is set to a soft scanner quarantine in the DB (the #383 cache-hit path) for PyPI, npm, NuGet, Maven, RubyGems, Go: A without override and B blocked, A with ALLOW served before and after B's block, `SERVED_UNDER_OVERRIDE` audit for A only; manual (hard) quarantine blocks A despite its ALLOW, release/rescan → 409 `hard_quarantine`, delete + fresh fetch recovers. Postgres + auth. |
+| **`project_isolation_docker`** | container | #383 acceptance with real pulls of `gcr.io/distroless/static:nonroot`: manifest HEAD/GET, config blob and `crane digest`/`crane manifest` with a per-label `DOCKER_CONFIG`. Soft verdict + ALLOW in A: A keeps access after B's block; B-only project license policy (strict) blocks B and never A; hard quarantine blocks A, release → 409. Postgres + auth. |
+| **`project_isolation_license`** | container | Scenario L for npm (`ms`) and PyPI (`iniconfig`): global license block → soft license quarantine; ALLOW in A serves A only and B's request leaves the shared status alone; revoke blocks A; unblock restores CLEAN. B-only strict project license policy: B blocked, A served on the cache hit and on fresh fetches in both orders, shared status stays CLEAN. Auth (+ strict for the project-policy half). |
+| **`project_isolation_api`** | container | Override API contract: `project_id` required (overrides, release, artifact override), unknown project 404, invalid kind/filter 400, `?project_id=` returns only that project's rows, release for A writes a `RELEASED` audit row with A's project and leaves the shared status, no active global rows. Auth passes. |
+| **`override_migration`** | container | Runs migrations 041 and 044 again on the live PostgreSQL DB after seeding legacy rows: global ALLOW / another project's ALLOW replicated with the marker and `created_by`, shorter own expiry revoked and replaced, revoked/expired/DENY rows not copied, globals revoked, idempotent second run, proxy result per project (incl. a project created after the migration and an own DENY beating a copy); 044 marks legacy soft reasons, leaves hard ones, and turns a cached unmarked verdict into one an ALLOW can lift. **Runs last** (041 copies every active ALLOW row into every project). Postgres + auth. |
 | `vuln_scan_pypi` / `_npm` / `_docker` / `_log_redaction` / `_super_token_audit` / `_ai_ssrf` / `_shdg` | container | Vuln-scan ecosystem + redaction + super-token audit + SSRF + `shdg` CLI paths. |
 
 ---
@@ -471,7 +504,7 @@ A genuine regression shows up as `Failed > 0`; grep the log for `[FAIL]`.
 | `osv` | best_effort | yes | Queried over HTTPS during scans; best-effort. (The push-from-CI vuln-scan OSV backend is separately **disabled** in `vuln_scan.scanners.osv` — CI-unreliable — so `vuln_scan_*` stays isolated from OSV.dev.) |
 | `builtin-reputation` | required | yes | `test_reputation` (container) asserts upstream-metadata risk scoring; thresholds raised in E2E (`suspicious 0.8`, `malicious 0.95`) to avoid pagination-inflated false positives. |
 | `version-diff` | required | yes (`mode: shadow`) | `test_version_diff` (both). The LLM diff step only fires when the bridge has `AI_SCANNER_ENABLED=true` (pass 4 / `.env`); otherwise it falls back to `UNKNOWN`→fail-open and only the **wiring** is exercised. `shadow` mode means the verdict never escalates to policy. |
-| `ai-scanner` | required | **no** (opt-in) | Off by default (`SGW_SCANNERS_AI_ENABLED`/`AI_SCANNER_ENABLED`). The dedicated `test_ai_scanner` is **host-only** (§3.3) and self-skips its integration checks unless AI is enabled; `test_vuln_scan_ai_ssrf` (container) self-skips when AI is off. So in the canonical CI run the AI-scanner is present in config but its LLM path is not exercised — enable it via `tests/e2e-shell/.env` to run the malicious-`.pth` detection. |
+| `ai-scanner` | required | **no** (opt-in) | Off by default (`SGW_SCANNERS_AI_ENABLED`/`AI_SCANNER_ENABLED`). The dedicated `test_ai_scanner` is **host-only** (§3.3) and self-skips its integration checks unless AI is enabled; `test_vuln_scan_ai_ssrf` (container) self-skips when AI is off. So in the canonical containerized run the AI-scanner is present in config but its LLM path is not exercised — enable it via `tests/e2e-shell/.env` to run the malicious-`.pth` detection. |
 | `builtin-threat-feed` | required | **no** (`threat_feed.enabled: false`) | Disabled in E2E to avoid flaky TLS to the feed host; the feature's logic is unit/integration-tested. |
 
 Best-effort scanner failures are logged + counted and never escalate to
