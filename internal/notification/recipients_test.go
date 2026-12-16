@@ -34,8 +34,8 @@ func TestNormalizeRecipients_Empty_ReturnsEmpty(t *testing.T) {
 func TestNormalizeRecipients_InvalidAddress_ReturnsError(t *testing.T) {
 	cases := []string{
 		"not-an-address",
-		"Ops <ops@example.com>",          // display names are not accepted
-		"ops@example.com\r\nBcc: x@y.z",  // header injection
+		"Ops <ops@example.com>",            // display names are not accepted
+		"ops@example.com\r\nBcc: x@y.z",    // header injection
 		"ops@example.com, dev@example.com", // two addresses in one entry
 		"@example.com",
 		"ops@",

@@ -223,6 +223,9 @@ var knownEventTypes = map[string]bool{
 	"api_key_scope_changed": true,
 	"api_key_renamed":       true,
 	"api_key_regenerated":   true,
+	// Per-project vulnerability notifications.
+	"vuln_notification_sent":          true,
+	"notification_recipients_changed": true,
 }
 
 type ServerConfig struct {

@@ -90,6 +90,16 @@ const (
 	// and an operator whose pipeline pages on scan_run_failed must not be paged by it.
 	// MetadataJSON shape: {"stuck_status":"running","age":"2160h0m0s"}
 	EventScanRunReaped EventType = "scan_run_reaped"
+
+	// EventVulnNotificationSent records one per-project e-mail about new CRITICAL findings
+	// from a scheduled rescan. Recipient addresses are deliberately not stored.
+	// MetadataJSON shape: {"recipient_count":2,"finding_count":3,"scan_run_ids":[41,42],
+	// "component_ids":[3,4]}
+	EventVulnNotificationSent EventType = "vuln_notification_sent"
+
+	// EventNotificationRecipientsChanged records an edit of a project's notification
+	// recipient list. MetadataJSON shape: {"added":1,"removed":0,"total":3}
+	EventNotificationRecipientsChanged EventType = "notification_recipients_changed"
 )
 
 // Vulnerability scan alert event types (consumed by the alerter; opt-in via Settings → Alerting).
