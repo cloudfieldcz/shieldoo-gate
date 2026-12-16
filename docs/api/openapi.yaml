@@ -256,7 +256,8 @@ paths:
           description: |
             Only artifacts whose exact (ecosystem, name, version) is listed in the
             latest successful SBOM scan of this vulnerability-scan component
-            (`component_packages` inventory). See docs/features/artifact-components.md.
+            (`component_packages` inventory). See docs/vulnerability-scan.md, section
+            "Artifact to component mapping".
       responses:
         "200":
           description: Paginated list of artifacts

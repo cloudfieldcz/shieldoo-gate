@@ -115,3 +115,17 @@ func jsonInt(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestHandleListArtifacts_FilterByDisabledComponent_ReturnsEmpty(t *testing.T) {
+	srv, db := newTestServer(t)
+	insertTestArtifact(t, db, "pypi:requests:2.31.0", "pypi", "requests", "2.31.0")
+	id := seedComponentInventory(t, db, "retired",
+		component.PackageRef{Ecosystem: "pypi", Name: "requests", Version: "2.31.0"})
+	_, err := db.Exec(`UPDATE components SET enabled = FALSE WHERE id = ?`, id)
+	require.NoError(t, err)
+
+	code, items, total := listArtifacts(t, srv.Routes(), "?component_id="+jsonInt(id))
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, items)
+}

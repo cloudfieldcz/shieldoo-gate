@@ -191,8 +191,11 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 		}
 		// Same match key as component.NormalizePackageRef: artifacts.name is
 		// stored PEP 503-canonical for pypi, so LOWER() is sufficient here.
+		// Disabled components are hidden from the column too.
 		conditions = append(conditions, `EXISTS (SELECT 1 FROM component_packages cp
-			WHERE cp.component_id = ? AND cp.ecosystem = a.ecosystem
+			JOIN components c ON c.id = cp.component_id
+			WHERE cp.component_id = ? AND c.enabled = TRUE
+			  AND cp.ecosystem = a.ecosystem
 			  AND cp.name = LOWER(a.name) AND cp.version = a.version)`)
 		args = append(args, componentID)
 	}
