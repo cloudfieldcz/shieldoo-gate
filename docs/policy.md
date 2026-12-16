@@ -75,7 +75,7 @@ policy:
 
 Parsed at engine initialization into `AllowlistEntry` structs. If the artifact matches an allowlist entry, it is **allowed** immediately. Note: the `==` prefix is optional — `"pypi:litellm:1.82.6"` works the same as `"pypi:litellm:==1.82.6"`.
 
-Names are matched in canonical form on both sides (`scanner.CanonicalPackageName`, keyed on the base ecosystem): NuGet ids match case-insensitively (also for a namespaced `nuget__<index>` ecosystem), PyPI names match in either PEP 503 / PEP 427 spelling (`strawberry_graphql` = `strawberry-graphql`). All other ecosystems (npm, Maven, Docker, …) match the name exactly. The ecosystem segment must equal the artifact ecosystem exactly.
+Names are matched in canonical form on both sides (`scanner.CanonicalPackageName`, keyed on the base ecosystem): NuGet ids match case-insensitively (also for a namespaced `nuget__<index>` ecosystem), PyPI names match in either PEP 503 / PEP 427 spelling (`strawberry_graphql` = `strawberry-graphql`). All other ecosystems (npm, Maven, Docker, …) match the name exactly. The ecosystem segment must equal the artifact ecosystem exactly. A NuGet or PyPI entry with a non-ASCII name is invalid; invalid entries are logged (`policy: ignoring invalid allowlist entry`) and allowlist nothing.
 
 ### Step 3: License Policy
 
@@ -195,6 +195,7 @@ Override names use the ecosystem's canonical form (`scanner.CanonicalPackageName
 
 - **NuGet** — lowercased (NuGet ids are case-insensitive).
 - **PyPI** — PEP 503 (`Strawberry_GraphQL` → `strawberry-graphql`).
+- Case folding covers ASCII `A`–`Z` only (no Unicode case mapping, so look-alikes such as the Kelvin sign U+212A never fold to `k`). NuGet and PyPI names must be ASCII: `POST /api/v1/overrides` and `POST /api/v1/projects/{id}/overrides` answer 400 for a non-ASCII name (`scanner.ValidatePackageName`), because Go and SQL `LOWER` (Unicode-aware on PostgreSQL) would fold such a name differently.
 - **Every other ecosystem** — as typed (npm, Maven, Go, RubyGems and Docker names are case-sensitive).
 - **Extra upstream indexes** (`nuget__<index>`, `pypi__<index>`) follow their base ecosystem's rules (`scanner.BaseEcosystem`).
 

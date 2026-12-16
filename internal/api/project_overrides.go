@@ -215,6 +215,10 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 	}
 	// Canonical name (NuGet lowercase, PyPI PEP 503) — the form policy
 	// lookups compare against.
+	if err := scanner.ValidatePackageName(scanner.Ecosystem(req.Ecosystem), req.Name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	req.Name = scanner.CanonicalPackageName(scanner.Ecosystem(req.Ecosystem), req.Name)
 	switch req.Scope {
 	case "package":

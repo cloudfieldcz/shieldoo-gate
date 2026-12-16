@@ -131,3 +131,26 @@ func TestUniqueActiveOverrideIndex_NuGetCaseVariant_Rejected(t *testing.T) {
 	_, err = db.Exec(ins, "npm", "leftpad", pid, now)
 	assert.NoError(t, err, "npm names are case-sensitive")
 }
+
+// Non-ASCII NuGet / PyPI names are rejected: Go and SQL fold case
+// differently outside ASCII (PostgreSQL LOWER is Unicode-aware), so such a
+// name could match differently in the engine and in the unique index.
+func TestCreateProjectOverride_NonASCIINuGetName_Returns400(t *testing.T) {
+	srv, _, svc := newTestServerWithProjects(t)
+	projectID := seedProject(t, svc, "nonascii")
+	for _, eco := range []string{"nuget", "pypi"} {
+		resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", projectID), map[string]string{
+			"ecosystem": eco, "name": "Kestrel.Lib", "scope": "package", "kind": "allow", "reason": "x",
+		})
+		assert.Equal(t, http.StatusBadRequest, resp.Code, "%s: %s", eco, resp.Body.String())
+	}
+}
+
+func TestCreateOverride_NonASCIINuGetName_Returns400(t *testing.T) {
+	srv, db := newTestServer(t)
+	pid := insertProjectRow(t, db, "nonascii-global")
+	resp := doJSON(t, srv, http.MethodPost, "/api/v1/overrides", map[string]any{
+		"ecosystem": "nuget", "name": "Kestrel.Lib", "scope": "package", "kind": "allow", "reason": "x", "project_id": pid,
+	})
+	assert.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+}

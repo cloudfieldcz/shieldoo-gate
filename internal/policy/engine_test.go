@@ -508,3 +508,10 @@ func TestPolicyEngine_AllowlistNpmDifferentCase_StillBlocks(t *testing.T) {
 	result := engine.Evaluate(context.Background(), art, results)
 	assert.Equal(t, policy.ActionBlock, result.Action)
 }
+
+func TestParseAllowlistEntry_NonASCIINuGetName_ReturnsError(t *testing.T) {
+	_, err := policy.ParseAllowlistEntry("nuget:Kestrel.Lib:==1.0.0")
+	assert.Error(t, err)
+	_, err = policy.ParseAllowlistEntry("pypi:réquests")
+	assert.Error(t, err)
+}

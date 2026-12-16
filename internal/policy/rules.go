@@ -84,6 +84,9 @@ func ParseAllowlistEntry(entry string) (AllowlistEntry, error) {
 		return AllowlistEntry{}, fmt.Errorf("policy: invalid allowlist entry %q: expected eco:name or eco:name:==version", entry)
 	}
 
+	if err := scanner.ValidatePackageName(scanner.Ecosystem(parts[0]), parts[1]); err != nil {
+		return AllowlistEntry{}, fmt.Errorf("policy: invalid allowlist entry %q: %w", entry, err)
+	}
 	e := AllowlistEntry{
 		Ecosystem: parts[0],
 		Name:      scanner.CanonicalPackageName(scanner.Ecosystem(parts[0]), parts[1]),
