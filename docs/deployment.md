@@ -232,6 +232,27 @@ neither queues behind the gate nor oversubscribes CPU; and `max_open_conns ≈
 connections. To reproduce/verify breaker behaviour under load locally, see
 `docker/docker-compose.local-repro.yml` and `scripts/local-repro-versiondiff-cascade.sh`.
 
+## Upgrade notes
+
+### SQLite: foreign keys enforced on every connection
+
+Older releases enabled `PRAGMA foreign_keys` on only one pooled SQLite connection. Deletes on the other connections skipped `ON DELETE CASCADE`, so a database may hold orphan rows. Orphans are harmless garbage: their parent rows are already gone. Now every connection enforces foreign keys (see [Data model](data-model.md#overview)), and an UPDATE or DELETE that touches an orphan can fail.
+
+Before upgrading, check a **copy** of the database:
+
+```sql
+PRAGMA foreign_key_check;
+SELECT count(*) FROM scan_findings WHERE scan_run_id NOT IN (SELECT id FROM scan_runs);
+```
+
+If either query reports rows, stop the gate and delete the orphans once:
+
+```sql
+DELETE FROM scan_findings WHERE scan_run_id NOT IN (SELECT id FROM scan_runs);
+```
+
+Re-run `PRAGMA foreign_key_check;` to confirm it returns nothing. Any other table it lists needs the same `DELETE ... WHERE <fk_column> NOT IN (SELECT id FROM <parent>)`. PostgreSQL deployments are not affected.
+
 ## Local Development (without Docker)
 
 ### Prerequisites

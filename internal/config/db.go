@@ -244,7 +244,9 @@ const sqliteDriverName = "sqlite3_gate"
 // busy_timeout are per-connection settings: executing them once through the
 // pool would configure a single connection only. journal_mode=WAL persists in
 // the database file, so repeating it is a cheap no-op (an in-memory database
-// reports "memory" and ignores it).
+// reports "memory" and ignores it). A read-only DSN (mode=ro) on a database
+// that is not already in WAL mode fails the journal_mode pragma, and with it
+// every connection.
 var sqliteConnPragmas = []string{
 	"PRAGMA journal_mode=WAL",
 	"PRAGMA foreign_keys=ON",
