@@ -94,6 +94,8 @@ export interface PolicyOverride {
   expires_at?: string
   revoked: boolean
   revoked_at?: string
+  /** Components of the owning project whose latest SBOM lists the package. */
+  components?: ArtifactComponentRef[]
 }
 
 interface ArtifactStatsSection {
@@ -344,6 +346,31 @@ export interface ProjectOverride {
   expires_at?: string
   revoked: boolean
   revoked_at?: string
+  /** Components of this project whose latest SBOM lists the package (list responses). */
+  components?: ArtifactComponentRef[]
+}
+
+/** Active CVE ignore of one of the project's components (read-only). */
+export interface ProjectCVEIgnore {
+  id: number
+  component_id: number
+  component_name: string
+  component_display_name?: string
+  cve_id: string
+  package_name: string
+  package_version?: string
+  reason: string
+  created_by_email: string
+  created_at: string
+  expires_at?: string
+}
+
+/** GET /projects/{id}/exceptions — every active exception of a project. */
+export interface ProjectExceptions {
+  project_id: number
+  project_label: string
+  overrides: ProjectOverride[]
+  cve_ignores: ProjectCVEIgnore[]
 }
 
 export type LicensePolicyMode = 'inherit' | 'override' | 'disabled'

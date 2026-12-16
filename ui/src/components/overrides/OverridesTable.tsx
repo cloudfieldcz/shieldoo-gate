@@ -21,7 +21,19 @@ export interface OverrideRowData {
   reason: string
   created_by: string
   created_at: string
+  expires_at?: string | null
   revoked: boolean
+  /** Components of the owning project that pull the package in (#392). */
+  components?: OverrideComponentRef[]
+}
+
+/** Component identity as returned in an override's `components` list. */
+export interface OverrideComponentRef {
+  id: number
+  project_id: number
+  project_label: string
+  name: string
+  display_name?: string
 }
 
 export type OverrideKey = { ecosystem: string; name: string; version: string }
@@ -30,6 +42,10 @@ interface Props {
   rows: OverrideRowData[]
   /** Show the Project column (the cross-project Overrides page). */
   showProject?: boolean
+  /** Show the Components column (components whose SBOM lists the package). */
+  showComponents?: boolean
+  /** Show the Expires column. */
+  showExpiry?: boolean
   /** Text of the empty row. */
   emptyText?: string
   loading?: boolean
@@ -80,6 +96,59 @@ export function OverrideKindBadge({ kind }: { kind: 'allow' | 'deny' }) {
   )
 }
 
+// One override can be pulled in by many components; cap the chips.
+const MAX_VISIBLE_COMPONENTS = 3
+
+/**
+ * Components of the owning project whose latest SBOM lists the overridden
+ * package. Informational only: the override applies to the whole project.
+ */
+export function ComponentsCell({ components }: { components?: OverrideComponentRef[] }) {
+  const list = components ?? []
+  if (list.length === 0) {
+    return (
+      <span className="text-xs text-gray-300" title="No component SBOM of this project lists the package (or the project has no vulnerability scan).">
+        —
+      </span>
+    )
+  }
+  const label = (c: OverrideComponentRef) => c.display_name || c.name
+  return (
+    <div className="flex flex-wrap gap-1 items-center" data-testid="override-components">
+      {list.slice(0, MAX_VISIBLE_COMPONENTS).map((c) => (
+        <Link
+          key={c.id}
+          to={`/vulnerabilities/components/${c.id}`}
+          className="inline-block max-w-[10rem] truncate px-1.5 py-0.5 rounded text-xs font-mono bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100"
+          title={`${c.project_label}/${c.name}`}
+        >
+          {label(c)}
+        </Link>
+      ))}
+      {list.length > MAX_VISIBLE_COMPONENTS && (
+        <span
+          className="inline-block px-1.5 py-0.5 rounded text-xs font-mono bg-gray-100 text-gray-600 border border-gray-200 cursor-help"
+          title={list.slice(MAX_VISIBLE_COMPONENTS).map(label).join(', ')}
+        >
+          +{list.length - MAX_VISIBLE_COMPONENTS}
+        </span>
+      )}
+    </div>
+  )
+}
+
+/** Expiry date, flagged when already past. */
+export function ExpiryCell({ expiresAt }: { expiresAt?: string | null }) {
+  if (!expiresAt) return <span className="text-xs text-gray-400">never</span>
+  const expired = new Date(expiresAt).getTime() < Date.now()
+  return (
+    <span className={`text-xs whitespace-nowrap ${expired ? 'text-red-600 font-medium' : 'text-gray-600'}`}>
+      {formatDate(expiresAt)}
+      {expired && ' (expired)'}
+    </span>
+  )
+}
+
 function ProjectCell({ row }: { row: OverrideRowData }) {
   if (row.project_id == null) {
     return <span className="text-gray-400 italic" title="Legacy global row: never matches (ADR-023)">global (legacy)</span>
@@ -98,6 +167,8 @@ function ProjectCell({ row }: { row: OverrideRowData }) {
 export default function OverridesTable({
   rows,
   showProject = false,
+  showComponents = false,
+  showExpiry = false,
   emptyText = 'No overrides found.',
   loading = false,
   selected,
@@ -105,15 +176,17 @@ export default function OverridesTable({
   onRevoke,
   revoking = false,
 }: Props) {
-  const columns = 5 + (showProject ? 1 : 0)
+  const columns = 5 + (showProject ? 1 : 0) + (showComponents ? 1 : 0) + (showExpiry ? 1 : 0)
   return (
     <table className="w-full divide-y divide-gray-200" aria-label="Policy overrides">
       <thead className="bg-gray-50">
         <tr>
           <th className={TH}>Package / scope</th>
           {showProject && <th className={TH}>Project</th>}
+          {showComponents && <th className={TH}>Components</th>}
           <th className={TH}>Reason</th>
           <th className={TH}>Created by</th>
+          {showExpiry && <th className={TH}>Expires</th>}
           <th className={TH}>Status</th>
           <th className={`${TH} text-right`}>Actions</th>
         </tr>
@@ -160,13 +233,23 @@ export default function OverridesTable({
                   <ProjectCell row={o} />
                 </td>
               )}
-              <td className="px-3 py-3 text-sm text-gray-600 max-w-[16rem]">
+              {showComponents && (
+                <td className="px-3 py-3 text-sm">
+                  <ComponentsCell components={o.components} />
+                </td>
+              )}
+              <td className="px-3 py-3 text-sm text-gray-600 min-w-[10rem] max-w-[16rem]">
                 <OverrideReason reason={o.reason} />
               </td>
               <td className="px-3 py-3 text-sm text-gray-600 max-w-[14rem]">
                 <div className="truncate" title={o.created_by}>{o.created_by || '—'}</div>
                 <div className="text-xs text-gray-400 whitespace-nowrap">{formatDate(o.created_at)}</div>
               </td>
+              {showExpiry && (
+                <td className="px-3 py-3">
+                  <ExpiryCell expiresAt={o.expires_at} />
+                </td>
+              )}
               <td className="px-3 py-3 text-sm">
                 {o.revoked ? (
                   <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600">

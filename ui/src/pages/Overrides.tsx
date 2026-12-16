@@ -147,6 +147,7 @@ export default function Overrides() {
             <OverridesTable
               rows={overrides}
               showProject
+              showComponents
               loading={listQuery.isLoading}
               selected={selectedOverride}
               onSelect={setSelectedOverride}
