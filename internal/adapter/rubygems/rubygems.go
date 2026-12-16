@@ -759,7 +759,9 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+		if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+			log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("rubygems: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
 		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
@@ -775,7 +777,9 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 	}
 
 	// 8. Allow — cache artifact and serve.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+	if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+		log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("rubygems: cache put failed; artifact will be re-fetched and re-scanned on next request")
+	}
 	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{

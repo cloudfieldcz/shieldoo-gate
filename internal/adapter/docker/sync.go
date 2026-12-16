@@ -317,7 +317,9 @@ func (s *SyncService) syncTag(ctx context.Context, repo DockerRepository, tag Do
 					SHA256:    manifestSHA,
 					SizeBytes: int64(len(manifestBytes)),
 				}
-				_ = s.cache.Put(ctx, cacheArtifact, cacheTmp)
+				if err := s.cache.Put(ctx, cacheArtifact, cacheTmp); err != nil {
+					log.Warn().Err(err).Str("artifact", cacheArtifact.ID).Msg("docker: cache put failed; artifact will be re-fetched and re-scanned on next request")
+				}
 			}
 		}
 	}

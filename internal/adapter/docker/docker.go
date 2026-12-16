@@ -1126,7 +1126,9 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 				SizeBytes:   int64(len(manifestBytes)),
 				UpstreamURL: scanArtifact.UpstreamURL,
 			}
-			_ = a.cache.Put(pctx, cacheArtifact, manifestTmp)
+			if err := a.cache.Put(pctx, cacheArtifact, manifestTmp); err != nil {
+				log.Warn().Err(err).Str("artifact", cacheArtifact.ID).Msg("docker: cache put failed; artifact will be re-fetched and re-scanned on next request")
+			}
 		}
 
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
@@ -1161,7 +1163,9 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			SizeBytes:   int64(len(manifestBytes)),
 			UpstreamURL: scanArtifact.UpstreamURL,
 		}
-		_ = a.cache.Put(pctx, cacheArtifact, manifestTmp)
+		if err := a.cache.Put(pctx, cacheArtifact, manifestTmp); err != nil {
+			log.Warn().Err(err).Str("artifact", cacheArtifact.ID).Msg("docker: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
 		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 	}
 

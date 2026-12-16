@@ -802,7 +802,9 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			Reason:     policyResult.Reason,
 		})
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+		if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+			log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("maven: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
 		return
@@ -825,7 +827,9 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 8. Allow — cache artifact and serve.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+	if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+		log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("maven: cache put failed; artifact will be re-fetched and re-scanned on next request")
+	}
 	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
