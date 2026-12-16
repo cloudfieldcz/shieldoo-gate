@@ -95,3 +95,33 @@ func TestValidatePackageName_OtherEcosystems_AcceptsNonASCII(t *testing.T) {
 		t.Errorf("npm: %v", err)
 	}
 }
+
+// Refs #406: NuGet versions are case-insensitive (SemVer pre-release labels);
+// the flat container serves the lowercase form.
+func TestCanonicalVersion_NuGet_LowercasesASCII(t *testing.T) {
+	for _, eco := range []Ecosystem{EcosystemNuGet, Ecosystem("nuget__corp")} {
+		if got := CanonicalVersion(eco, "2.0.0-RC1"); got != "2.0.0-rc1" {
+			t.Errorf("CanonicalVersion(%s) = %q, want 2.0.0-rc1", eco, got)
+		}
+	}
+	if got := CanonicalVersion(EcosystemNuGet, "1.0.0-\u212Abeta"); got != "1.0.0-\u212Abeta" {
+		t.Errorf("non-ASCII must not be folded, got %q", got)
+	}
+}
+
+func TestCanonicalVersion_OtherEcosystems_Unchanged(t *testing.T) {
+	for _, eco := range []Ecosystem{EcosystemPyPI, EcosystemNPM, Ecosystem("pypi__corp")} {
+		if got := CanonicalVersion(eco, "1.0.0-RC1"); got != "1.0.0-RC1" {
+			t.Errorf("CanonicalVersion(%s) = %q, want unchanged", eco, got)
+		}
+	}
+}
+
+func TestCanonicalArtifactID_NuGet_FoldsNameAndVersion(t *testing.T) {
+	if got := CanonicalArtifactID(Ecosystem("nuget__corp"), "Corp.Lib", "2.0.0-RC1"); got != "nuget__corp:corp.lib:2.0.0-rc1" {
+		t.Errorf("got %q", got)
+	}
+	if got := CanonicalArtifactID(EcosystemNPM, "Foo", "1.0.0-RC1"); got != "npm:Foo:1.0.0-RC1" {
+		t.Errorf("got %q", got)
+	}
+}

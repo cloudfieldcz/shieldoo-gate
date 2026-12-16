@@ -515,3 +515,14 @@ func TestParseAllowlistEntry_NonASCIINuGetName_ReturnsError(t *testing.T) {
 	_, err = policy.ParseAllowlistEntry("pypi:réquests")
 	assert.Error(t, err)
 }
+
+// Refs #406: an allowlist entry with a mixed-case NuGet pre-release version
+// matches the canonical (lowercase) artifact version.
+func TestPolicyEngine_AllowlistNuGetVersionCasing_AllowsMalicious(t *testing.T) {
+	cfg := defaultEngineConfig()
+	cfg.Allowlist = []string{"nuget:Foo.Lib:==2.0.0-RC1"}
+	engine := policy.NewEngine(cfg, nil)
+	art := scanner.Artifact{ID: "x", Ecosystem: scanner.EcosystemNuGet, Name: "foo.lib", Version: "2.0.0-rc1"}
+	results := []scanner.ScanResult{{ScannerID: "guarddog", Verdict: scanner.VerdictMalicious, Confidence: 0.99}}
+	assert.Equal(t, policy.ActionAllow, engine.Evaluate(context.Background(), art, results).Action)
+}

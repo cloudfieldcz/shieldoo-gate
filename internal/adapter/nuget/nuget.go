@@ -284,6 +284,9 @@ func (a *NuGetAdapter) handleRegistration(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
+	// NuGet ids are case-insensitive: key everything (typosquat block rows,
+	// audit, upstream path) on the canonical lowercase id (issue #406).
+	id = scanner.CanonicalPackageName(scanner.EcosystemNuGet, id)
 	// Pre-scan for typosquatting BEFORE contacting upstream.
 	if a.blockIfTyposquat(w, r, id, "") {
 		return
@@ -461,6 +464,16 @@ func (a *NuGetAdapter) handleNupkgDownload(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// NuGet ids and versions are case-insensitive. Canonicalise both at the
+	// boundary so every spelling shares one artifact ID — and so one verdict,
+	// one cache entry and one (manual / threat-feed) quarantine — and so
+	// version-scoped overrides match (issue #406). The flat container serves
+	// `{lower-id}/{lower-version}/{lower-id}.{lower-version}.nupkg`, so the
+	// upstream request uses the same canonical form.
+	id = scanner.CanonicalPackageName(scanner.EcosystemNuGet, id)
+	version = scanner.CanonicalVersion(scanner.EcosystemNuGet, version)
+	filename = id + "." + version + ".nupkg"
+
 	// Pre-scan for typosquatting BEFORE contacting upstream.
 	if a.blockIfTyposquat(w, r, id, version) {
 		return
@@ -556,7 +569,9 @@ func typosquatBlockReason(result scanner.ScanResult) string {
 func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, upstreamURL, pkgID, version string, idx adapter.ResolvedIndex) {
 	ctx := r.Context()
 	eco := adapter.NamespacedEcosystem(string(scanner.EcosystemNuGet), idx.Name)
-	artifactID := fmt.Sprintf("%s:%s:%s", eco, pkgID, version)
+	// Callers pass the canonical id/version; CanonicalArtifactID is a no-op
+	// then and keeps the ID canonical should a new caller forget.
+	artifactID := scanner.CanonicalArtifactID(scanner.Ecosystem(eco), pkgID, version)
 	authHeader := a.resolver.AuthHeader(idx)
 
 	// 1. Check cache.
