@@ -15,6 +15,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 type projectCreateRequest struct {
@@ -163,7 +164,15 @@ type projectArtifactRow struct {
 
 // rowKey identifies a project artifact row across the three source tables.
 // version="" is the package-scope key used by package-scoped overrides.
+// Name is canonical (see newRowKey), so a NuGet artifact `Contoso.Lib` and
+// its override `contoso.lib` land on the same row.
 type rowKey struct{ Ecosystem, Name, Version string }
+
+// newRowKey builds a rowKey with the name in canonical form
+// (scanner.CanonicalPackageName on the base ecosystem).
+func newRowKey(ecosystem, name, version string) rowKey {
+	return rowKey{ecosystem, scanner.CanonicalPackageName(scanner.Ecosystem(ecosystem), name), version}
+}
 
 // handleListProjectArtifacts returns the project's per-package decisions —
 // pulled artifacts, license-blocked attempts (from audit_log), and active
@@ -237,7 +246,7 @@ func (s *Server) loadProjectPulledArtifacts(r *http.Request, projectID int64, me
 			log.Warn().Err(err).Msg("api: scan pulled artifact row failed")
 			continue
 		}
-		key := rowKey{ecosystem, name, version}
+		key := newRowKey(ecosystem, name, version)
 		merged[key] = &projectArtifactRow{
 			ID:          id,
 			Ecosystem:   ecosystem,
@@ -292,7 +301,7 @@ func (s *Server) loadProjectBlockedAttempts(r *http.Request, projectID int64, me
 		if eco == "" {
 			continue // unparseable — skip rather than poison the list
 		}
-		key := rowKey{eco, name, ver}
+		key := newRowKey(eco, name, ver)
 
 		reason := coerceString(reasonAny)
 		blockedLicense := extractLicenseFromReason(reason)
@@ -352,7 +361,7 @@ func (s *Server) loadProjectOverrides(r *http.Request, projectID int64, merged m
 			log.Warn().Err(err).Msg("api: scan override row failed")
 			continue
 		}
-		key := rowKey{ecosystem, name, version}
+		key := newRowKey(ecosystem, name, version)
 		row, exists := merged[key]
 		if !exists {
 			row = &projectArtifactRow{

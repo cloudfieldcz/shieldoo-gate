@@ -16,6 +16,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
@@ -359,12 +360,13 @@ func (s *Server) handleRevokeProjectOverride(w http.ResponseWriter, r *http.Requ
 
 // isDuplicateOverride reports whether an active override matching req already
 // exists for the project, so the create handler can map a unique-constraint
-// failure to a 409.
+// failure to a 409. req.Name is canonical; the stored name is compared via
+// policy.OverrideNameColumn so a legacy mixed-case NuGet row also counts.
 func isDuplicateOverride(s *Server, r *http.Request, projectID int64, req projectOverrideRequest) bool {
 	var n int
 	err := s.db.QueryRowContext(r.Context(),
 		`SELECT COUNT(*) FROM policy_overrides
-		  WHERE project_id = ? AND ecosystem = ? AND name = ? AND version = ?
+		  WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(req.Ecosystem))+` = ? AND version = ?
 		    AND scope = ? AND kind = ? AND revoked = FALSE`,
 		projectID, req.Ecosystem, req.Name, req.Version, req.Scope, req.Kind).Scan(&n)
 	return err == nil && n > 0

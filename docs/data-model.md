@@ -61,6 +61,7 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-level data backfills (see [`data_migrations`](#data_migrations) below). These run after schema migrations and use independent numbering. Current entries:
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
 - `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
+- `045_override_unique_index_canonical_name` — re-runs the `025` canonicalisation (idempotent; catches rows written since), then rebuilds `idx_policy_overrides_unique_active` with a case-insensitive NuGet name expression. A Go data migration rather than an SQL file because SQL migrations run before data migrations, and the new index would fail on a legacy NuGet `Foo` + `foo` pair that `025` has not yet merged. Runs inside `runDataMigrations` (db-only).
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
 SQLite PRAGMAs applied at startup:
@@ -388,7 +389,7 @@ Key method: `Matches(ecosystem, name, version string) bool` — checks if the ov
 
 **Indexes:**
 - `idx_policy_overrides_lookup ON (ecosystem, name, version, revoked)` — fast override lookup
-- `idx_policy_overrides_unique_active ON (ecosystem, name, version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Replaces the pre-026 unique index, which did not include `project_id` or `kind`.
+- `idx_policy_overrides_unique_active ON (ecosystem, (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END), version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. NuGet names (also `nuget__<index>`) are compared case-insensitively; every other ecosystem compares the stored name exactly. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Created by migration 026 with a case-exact `name`; rebuilt in its current form by data migration `045_override_unique_index_canonical_name`.
 - `idx_policy_overrides_project_lookup ON (project_id, ecosystem, name, version, revoked)` — fast per-project override lookup (added by migration 026)
 
 #### License-block releases live per-project (migration 036)

@@ -2457,6 +2457,14 @@ components:
               example: "pypi:requests:2.31.0"
             status:
               $ref: "#/components/schemas/ArtifactStatusObject"
+            has_override:
+              type: boolean
+              description: |
+                TRUE when at least one active (not revoked, not expired)
+                per-project override (ALLOW or DENY) covers this artifact —
+                version-scoped for this version or package-scoped. Names are
+                compared in canonical form (NuGet case-insensitive, PyPI
+                PEP 503). Set on both the list and the detail endpoint.
             components:
               type: array
               description: |

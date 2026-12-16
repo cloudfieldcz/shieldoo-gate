@@ -447,6 +447,8 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := toArtifactResponse(row)
+	// Same meaning as the list endpoint: any active per-project override.
+	resp.HasOverride = len(activeOverrides) > 0
 	type detailResponse struct {
 		artifactResponse
 		ScanResults     []model.ScanResult     `json:"scan_results"`

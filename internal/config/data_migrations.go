@@ -26,6 +26,7 @@ type dataMigration struct {
 var dataMigrations = []dataMigration{
 	{name: "024_pypi_canonical_names", fn: migratePyPICanonicalNames},
 	{name: "025_override_canonical_names", fn: migrateOverrideCanonicalNames},
+	{name: "045_override_unique_index_canonical_name", fn: migrateOverrideUniqueIndexCanonicalName},
 }
 
 // runDataMigrations applies any pending Go-level data migrations. Tracked in
@@ -299,6 +300,12 @@ func canonicalizePopularPackagesPyPI(ctx context.Context, db *sqlx.DB) error {
 // row. ALLOW and DENY never collide (kind is part of the key). Runs in one
 // transaction; idempotent.
 func migrateOverrideCanonicalNames(ctx context.Context, db *sqlx.DB) error {
+	return canonicalizeOverrideNames(ctx, db, "025")
+}
+
+// canonicalizeOverrideNames is the body of migrateOverrideCanonicalNames;
+// migration labels the revocation reason ("revoked by migration <label>").
+func canonicalizeOverrideNames(ctx context.Context, db *sqlx.DB, migration string) error {
 	type row struct {
 		ID        int64         `db:"id"`
 		Ecosystem string        `db:"ecosystem"`
@@ -384,7 +391,7 @@ func migrateOverrideCanonicalNames(ctx context.Context, db *sqlx.DB) error {
 			if r.ID == keep.ID {
 				continue
 			}
-			suffix := fmt.Sprintf(" (revoked by migration 025: duplicate of override #%d after package-name normalisation)", keep.ID)
+			suffix := fmt.Sprintf(" (revoked by migration %s: duplicate of override #%d after package-name normalisation)", migration, keep.ID)
 			if _, err := tx.ExecContext(ctx, revokeSQL, now, suffix, r.ID); err != nil {
 				return fmt.Errorf("revoking duplicate override %d: %w", r.ID, err)
 			}
@@ -403,5 +410,47 @@ func migrateOverrideCanonicalNames(ctx context.Context, db *sqlx.DB) error {
 	}
 	log.Info().Int("renamed", len(renames)).Int("revoked_duplicates", revoked).
 		Msg("policy override canonical-name migration done")
+	return nil
+}
+
+// overrideUniqueActiveIndexSQL is the partial unique index on active
+// overrides. The name column is compared case-insensitively for NuGet
+// (`nuget` and `nuget__<index>`), matching policy.OverrideNameColumn, so a
+// legacy `Contoso.Lib` and a new `contoso.lib` cannot both be active. PyPI
+// names are canonicalised on every write path (PEP 503 is not expressible in
+// portable SQL), all other ecosystems are case-sensitive. Valid in SQLite
+// (3.23+) and PostgreSQL alike.
+const overrideUniqueActiveIndexSQL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_overrides_unique_active
+	ON policy_overrides (
+		ecosystem,
+		(CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END),
+		version, scope, COALESCE(project_id, 0), kind)
+	WHERE revoked = FALSE`
+
+// migrateOverrideUniqueIndexCanonicalName replaces the case-exact
+// idx_policy_overrides_unique_active with overrideUniqueActiveIndexSQL. It is
+// a Go data migration, not an SQL file, because it must run after 025 has
+// renamed and de-duplicated legacy names (SQL migrations run before data
+// migrations; building the index first would fail on a legacy `Foo` + `foo`
+// pair). It re-runs the idempotent name canonicalisation first so rows
+// written between 025 and this migration cannot block the index either.
+func migrateOverrideUniqueIndexCanonicalName(ctx context.Context, db *sqlx.DB) error {
+	if err := canonicalizeOverrideNames(ctx, db, "045"); err != nil {
+		return err
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.ExecContext(ctx, `DROP INDEX IF EXISTS idx_policy_overrides_unique_active`); err != nil {
+		return fmt.Errorf("dropping unique index: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, overrideUniqueActiveIndexSQL); err != nil {
+		return fmt.Errorf("creating unique index: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
 	return nil
 }
