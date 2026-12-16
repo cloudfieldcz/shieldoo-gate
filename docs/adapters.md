@@ -553,6 +553,9 @@ When `sync.enabled: true` is set in the Docker upstream config, a `SyncService` 
 4. **Rescan interval:** If the digest is unchanged but `rescan_interval` has elapsed since the last scan, the image is re-scanned anyway (catches new CVE database entries).
 5. **Policy evaluation** runs on re-scanned images. If a previously clean image now triggers quarantine, it is quarantined.
 6. Concurrency is controlled by a semaphore (`max_concurrent`).
+7. **Atomic tag move (#416):** the artifact row (`sha256`, status), the tag and the cached manifest change together under the per-artifact lock (`adapter.ArtifactLocker`). A quarantined re-scan also deletes the previous digest's cached manifest, so the row's new `sha256` never meets the old file (a later release re-fetches instead of ending in an integrity quarantine).
+
+**Cache-hit integrity and sync.** A cache hit reads the cached manifest without the lock. During a tag move it can see the new `sha256` with the old manifest. Every unlocked cache hit (all adapters and the rescan scheduler) therefore uses `adapter.VerifyCacheHitIntegrity`: on a mismatch it takes the artifact lock, re-reads the cache entry and the DB `sha256`, and quarantines (`INTEGRITY_VIOLATION`, hard) only if the mismatch is still there. The request then serves the re-read entry. If the entry is gone (the sync quarantined the new digest), the request is refused with `403 integrity_violation`, without a quarantine. Callers that already hold the lock (the post-lock re-check of every adapter) call `VerifyCacheIntegrity` directly, because the lock is not reentrant.
 
 **Error handling:**
 

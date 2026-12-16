@@ -825,11 +825,50 @@ func ComputeSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// CacheReader is the read side of cache.CacheStore, used to re-read a cache
+// entry under the artifact lock.
+type CacheReader interface {
+	Get(ctx context.Context, artifactID string) (localPath string, err error)
+}
+
+// VerifyCacheHitIntegrity verifies a cache entry read WITHOUT holding
+// ArtifactLocker (the unlocked fast path of a cache hit). A writer that
+// replaces an existing artifact id (Docker tag sync) updates artifacts.sha256
+// and the cache under ArtifactLocker, so an unlocked reader can see the new
+// sha256 with the old file (#416). On a mismatch it therefore takes the lock,
+// re-reads the cache entry and the DB sha256 and calls VerifyCacheIntegrity,
+// which quarantines only if the mismatch persists. It returns the path to
+// serve: localPath, or the re-read entry. A cache miss on the re-read is an
+// error without a quarantine (the writer removed the entry). FAIL-CLOSED.
+//
+// The caller MUST NOT hold ArtifactLocker for artifactID (the lock is not
+// reentrant); a caller that holds it calls VerifyCacheIntegrity directly.
+func VerifyCacheHitIntegrity(ctx context.Context, db *config.GateDB, store CacheReader, artifactID, localPath string) (string, error) {
+	var dbSHA256 string
+	if err := db.Get(&dbSHA256, `SELECT sha256 FROM artifacts WHERE id = ?`, artifactID); err == nil {
+		if fileSHA256, err := ComputeSHA256(localPath); err == nil && fileSHA256 == dbSHA256 {
+			return localPath, nil
+		}
+	}
+	unlock := ArtifactLocker.Lock(artifactID)
+	defer unlock()
+	fresh, err := store.Get(ctx, artifactID)
+	if err != nil {
+		return "", fmt.Errorf("integrity: re-reading cache entry of %s: %w", artifactID, err)
+	}
+	if err := VerifyCacheIntegrity(db, artifactID, fresh); err != nil {
+		return "", err
+	}
+	return fresh, nil
+}
+
 // VerifyCacheIntegrity verifies that the cached file at localPath matches
 // the SHA256 stored in the artifacts table. FAIL-CLOSED: returns error on
 // any failure (DB error, IO error, mismatch). On SHA256 mismatch, the
 // artifact is automatically quarantined and an INTEGRITY_VIOLATION audit
-// event is written.
+// event is written. The caller must hold ArtifactLocker for artifactID (or
+// otherwise exclude a concurrent writer of the id); an unlocked cache hit
+// uses VerifyCacheHitIntegrity.
 func VerifyCacheIntegrity(db *config.GateDB, artifactID, localPath string) error {
 	var dbSHA256 string
 	err := db.Get(&dbSHA256, `SELECT sha256 FROM artifacts WHERE id = ?`, artifactID)

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter/docker"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
@@ -600,4 +603,122 @@ func TestSyncService_ActionBlock_DoesNotPersistClean(t *testing.T) {
 	var auditCount int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE event_type = 'SCAN_UNAVAILABLE'`).Scan(&auditCount))
 	assert.GreaterOrEqual(t, auditCount, 1)
+}
+
+// blockingPutCache delays every Put until release is closed, so a test can
+// observe the window between the sync's DB write and its cache write (#416).
+type blockingPutCache struct {
+	cache.CacheStore
+	inPut   chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingPutCache) Put(ctx context.Context, a scanner.Artifact, p string) error {
+	close(b.inPut)
+	<-b.release
+	return b.CacheStore.Put(ctx, a, p)
+}
+
+// A tag move by sync and a concurrent cache-hit GET must not produce an
+// integrity quarantine: the GET sees the new DB sha256 with the old cached
+// manifest, waits for the sync's artifact lock, re-reads the cache and serves
+// the new manifest (#416).
+func TestSyncService_TagMoveConcurrentCacheHit_NoIntegrityQuarantine(t *testing.T) {
+	oldManifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"digest":"sha256:old"}}`)
+	newManifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"digest":"sha256:new"}}`)
+	a, upstream, db, store := setupTestDocker(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.docker.distribution.manifest.v2+json")
+		_, _ = w.Write(newManifest)
+	})
+
+	repo, artifactID := seedCachedNginxLatest(t, db, store, oldManifest)
+
+	blocking := &blockingPutCache{CacheStore: store, inPut: make(chan struct{}), release: make(chan struct{})}
+	svc := docker.NewSyncService(db, blocking, scanner.NewEngine(nil, 30*time.Second, 0),
+		policy.NewEngine(policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious}, db),
+		docker.NewRegistryResolver(config.DockerUpstreamConfig{DefaultRegistry: upstream.URL}),
+		config.DockerSyncConfig{Enabled: true, RescanInterval: "24h", MaxConcurrent: 1})
+
+	syncDone := make(chan struct{})
+	go func() { defer close(syncDone); svc.SyncRepositoryByID(context.Background(), repo.ID) }()
+	select {
+	case <-blocking.inPut: // DB holds the new sha256, the cache the old manifest
+	case <-time.After(10 * time.Second):
+		t.Fatal("sync never reached cache.Put")
+	}
+
+	w := httptest.NewRecorder()
+	getDone := make(chan struct{})
+	go func() {
+		defer close(getDone)
+		a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v2/library/nginx/manifests/latest", nil))
+	}()
+	select {
+	case <-getDone: // without the lock the GET finishes (and quarantines) here
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(blocking.release)
+	<-syncDone
+	<-getDone
+
+	var status, reason string
+	require.NoError(t, db.QueryRow(`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, artifactID).Scan(&status, &reason))
+	assert.Equal(t, "CLEAN", status, "a tag move racing a cache hit must not quarantine (reason %q)", reason)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, string(newManifest), w.Body.String())
+}
+
+// seedCachedNginxLatest stores manifest as the cached, clean docker.io/library/nginx:latest
+// with its tag, and returns the repository and the artifact id.
+func seedCachedNginxLatest(t *testing.T, db *config.GateDB, store cache.CacheStore, manifest []byte) (*docker.DockerRepository, string) {
+	t.Helper()
+	repo, err := docker.EnsureRepository(db, "docker.io", "library/nginx", false)
+	require.NoError(t, err)
+	safe := docker.MakeSafeName("docker.io", "library/nginx")
+	artifactID := "docker:" + safe + ":latest"
+	sum := sha256.Sum256(manifest)
+	tmp := filepath.Join(t.TempDir(), "m.json")
+	require.NoError(t, os.WriteFile(tmp, manifest, 0o644))
+	require.NoError(t, store.Put(context.Background(), scanner.Artifact{ID: artifactID, Ecosystem: scanner.EcosystemDocker,
+		Name: safe, Version: "latest"}, tmp))
+	now := time.Now().UTC()
+	_, err = db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES (?, 'docker', ?, 'latest', '', ?, ?, ?, ?, '')`,
+		artifactID, safe, hex.EncodeToString(sum[:]), len(manifest), now, now)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason) VALUES (?, 'CLEAN', '')`, artifactID)
+	require.NoError(t, err)
+	require.NoError(t, docker.UpsertTag(db, repo.ID, "latest", "sha256:"+hex.EncodeToString(sum[:]), artifactID))
+	return repo, artifactID
+}
+
+// A sync that quarantines the tag's new digest drops the previous digest's
+// cached manifest, so the row's new sha256 never meets it: after a release
+// the next pull re-fetches instead of ending in an integrity quarantine (#416).
+func TestSyncService_TagMoveQuarantined_DropsStaleCachedManifest(t *testing.T) {
+	newManifest := []byte(`{"schemaVersion":2,"config":{"digest":"sha256:suspicious"}}`)
+	_, upstream, db, store := setupTestDocker(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.docker.distribution.manifest.v2+json")
+		_, _ = w.Write(newManifest)
+	})
+	repo, artifactID := seedCachedNginxLatest(t, db, store, []byte(`{"schemaVersion":2,"config":{"digest":"sha256:old"}}`))
+
+	flagger := &dockerTestScanner{
+		name:       "flagger",
+		ecosystems: []scanner.Ecosystem{scanner.EcosystemDocker},
+		scanFn: func(context.Context, scanner.Artifact) (scanner.ScanResult, error) {
+			return scanner.ScanResult{ScannerID: "flagger", Verdict: scanner.VerdictSuspicious, Confidence: 1.0}, nil
+		},
+	}
+	svc := docker.NewSyncService(db, store, scanner.NewEngine([]scanner.Scanner{flagger}, 30*time.Second, 0),
+		policy.NewEngine(policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious}, db),
+		docker.NewRegistryResolver(config.DockerUpstreamConfig{DefaultRegistry: upstream.URL}),
+		config.DockerSyncConfig{Enabled: true, RescanInterval: "24h", MaxConcurrent: 1})
+	svc.SyncRepositoryByID(context.Background(), repo.ID)
+
+	var status string
+	require.NoError(t, db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = ?`, artifactID).Scan(&status))
+	assert.Equal(t, "QUARANTINED", status)
+	_, err := store.Get(context.Background(), artifactID)
+	assert.ErrorIs(t, err, cache.ErrNotFound, "the previous digest's manifest must not stay cached under the quarantined row")
 }
