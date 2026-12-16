@@ -1941,10 +1941,16 @@ paths:
 
   /api/v1/vulnerabilities/components/{id}/ignores:
     get:
-      summary: List CVE ignore records for a component (active + revoked + expired)
+      summary: List CVE ignore records for a component (active; `include=expired` adds recently revoked/expired)
       operationId: listComponentIgnores
       tags: [vuln-scan]
-      parameters: [{ name: id, in: path, required: true, schema: { type: integer, format: int64 } }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+        - name: include
+          in: query
+          required: false
+          description: "`expired` adds `expired`: ignores revoked (manually or by the expiry sweep) in the last 60 days."
+          schema: { type: string, enum: [expired] }
       responses:
         "200":
           description: Ignore list
@@ -1955,6 +1961,11 @@ paths:
                 properties:
                   items:
                     type: array
+                    description: Active ignores (not revoked, not past `expires_at`).
+                    items: { $ref: "#/components/schemas/Ignore" }
+                  expired:
+                    type: array
+                    description: Present only with `include=expired`.
                     items: { $ref: "#/components/schemas/Ignore" }
 
     post:
@@ -2901,7 +2912,7 @@ components:
           items: { $ref: "#/components/schemas/ProjectOverride" }
         cve_ignores:
           type: array
-          description: Active (not revoked) CVE ignores of every component of the project (disabled components included, flagged by `component_enabled`), ordered by component name and CVE id.
+          description: Active (not revoked, not past `expires_at`) CVE ignores of every component of the project (disabled components included, flagged by `component_enabled`), ordered by component name and CVE id.
           items: { $ref: "#/components/schemas/ProjectCVEIgnore" }
 
     PolicyOverridePage:

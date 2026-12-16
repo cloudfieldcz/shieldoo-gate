@@ -381,6 +381,15 @@ const ignoreColumns = `id, component_id, cve_id, package_name,
 // Uses RETURNING id for Postgres compatibility (lib/pq doesn't support
 // LastInsertId; modern SQLite ≥3.35 supports RETURNING).
 func (s *Store) CreateIgnore(ctx context.Context, ig *Ignore) (*Ignore, error) {
+	// expires_at is always persisted in UTC. On SQLite the column is TEXT and every
+	// active-ignore comparison binds a UTC "now", so a value kept with the client's
+	// offset (RFC3339 "+14:00") would compare lexically wrong and keep suppressing for
+	// up to 14 h past real expiry (or expire early for negative offsets).
+	var expiresAt *time.Time
+	if ig.ExpiresAt != nil {
+		utc := ig.ExpiresAt.UTC()
+		expiresAt = &utc
+	}
 	var id int64
 	err := s.db.QueryRowxContext(ctx,
 		`INSERT INTO cve_ignores
@@ -390,7 +399,7 @@ func (s *Store) CreateIgnore(ctx context.Context, ig *Ignore) (*Ignore, error) {
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 RETURNING id`,
 		ig.ComponentID, ig.CVEID, ig.PackageName, nullIfEmpty(ig.PackageVersion), ig.Reason,
-		ig.AIDraftAccepted, ig.ExpiresAt, ig.CreatedAgainstRunID,
+		ig.AIDraftAccepted, expiresAt, ig.CreatedAgainstRunID,
 		ig.CreatedByEmail, time.Now().UTC()).Scan(&id)
 	if err != nil {
 		// Unique-violation surface; both backends carry "UNIQUE" / "duplicate" in error text.
@@ -423,13 +432,29 @@ func (s *Store) RevokeIgnore(ctx context.Context, id int64, byEmail string) erro
 	return err
 }
 
-// ListActiveIgnores returns all active (not revoked) ignores for a component.
+// IgnoreExpirySystemActor is the revoked_by_email recorded when the expiry sweep
+// revokes an ignore that crossed its expires_at.
+const IgnoreExpirySystemActor = "system:ignore-expiry"
+
+// ActiveIgnorePredicate is the single SQL definition of an active CVE ignore: not
+// revoked and not past expires_at. It takes one bind parameter, the current time in
+// UTC (expires_at is stored in UTC; on SQLite the comparison is textual). Every query
+// that treats an ignore as in force (scan-time suppression, critical notifications,
+// ignore lists, project exceptions) MUST use it, so an ignore that crossed expires_at
+// stops suppressing new scans and notifications immediately. The suppression already
+// stamped on the latest run is cleared by the hourly expiry sweep (ExpireDue). The
+// optional prefix is the table alias including the dot ("ci.").
+func ActiveIgnorePredicate(prefix string) string {
+	return prefix + "revoked_at IS NULL AND (" + prefix + "expires_at IS NULL OR " + prefix + "expires_at > ?)"
+}
+
+// ListActiveIgnores returns all active (not revoked, not expired) ignores for a component.
 func (s *Store) ListActiveIgnores(ctx context.Context, componentID int64) ([]*Ignore, error) {
 	rows := []Ignore{}
 	err := s.db.SelectContext(ctx, &rows,
 		`SELECT `+ignoreColumns+` FROM cve_ignores
-		 WHERE component_id = ? AND revoked_at IS NULL
-		 ORDER BY created_at DESC`, componentID)
+		 WHERE component_id = ? AND `+ActiveIgnorePredicate("")+`
+		 ORDER BY created_at DESC`, componentID, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -440,13 +465,14 @@ func (s *Store) ListActiveIgnores(ctx context.Context, componentID int64) ([]*Ig
 	return out, nil
 }
 
-// ListExpiredIgnores returns ignores past expires_at and not yet expired-event-emitted.
-// Caller is responsible for emitting the expired event and tracking which were processed.
+// ListExpiredIgnores returns ignores that are not revoked yet but whose expires_at is
+// at or before now — the rows the expiry sweep still has to revoke. The boundary is
+// the complement of ActiveIgnorePredicate (expires_at > now).
 func (s *Store) ListExpiredIgnores(ctx context.Context, now time.Time) ([]*Ignore, error) {
 	rows := []Ignore{}
 	err := s.db.SelectContext(ctx, &rows,
 		`SELECT `+ignoreColumns+` FROM cve_ignores
-		 WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at < ?`, now)
+		 WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`, now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -455,6 +481,26 @@ func (s *Store) ListExpiredIgnores(ctx context.Context, now time.Time) ([]*Ignor
 		out[i] = &rows[i]
 	}
 	return out, nil
+}
+
+// ExpireIgnore revokes an ignore whose expires_at is at or before now, recording
+// IgnoreExpirySystemActor as the revoker. The UPDATE is conditional, so concurrent
+// sweeps (several replicas, or Create racing the watcher) revoke a row once: only the
+// caller that gets true owns the follow-up (suppression clear, audit row).
+func (s *Store) ExpireIgnore(ctx context.Context, id int64, now time.Time) (bool, error) {
+	now = now.UTC()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE cve_ignores SET revoked_at = ?, revoked_by_email = ?
+		 WHERE id = ? AND revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
+		now, IgnoreExpirySystemActor, id, now)
+	if err != nil {
+		return false, fmt.Errorf("cve_ignores: expiring ignore %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("cve_ignores: expiring ignore %d: rows affected: %w", id, err)
+	}
+	return n > 0, nil
 }
 
 // ListRecentRevokedIgnores returns ignores whose revoked_at falls after the
@@ -492,8 +538,9 @@ type IgnoreKey struct {
 	PackageVersion string
 }
 
-// FindActiveIgnoresForRun returns active ignores for the component owning runID, keyed
-// by IgnoreKey. Used by scan-time suppression. A version-pinned ignore lands under a key
+// FindActiveIgnoresForRun returns active (not revoked, not expired) ignores for the
+// component owning runID, keyed by IgnoreKey. Used by scan-time suppression and by the
+// critical-notification filter. A version-pinned ignore lands under a key
 // carrying its version, so it can only ever match the exact version it was raised against.
 func (s *Store) FindActiveIgnoresForRun(ctx context.Context, runID int64) (map[IgnoreKey]int64, error) {
 	componentID, err := s.componentIDForRun(ctx, runID)
@@ -509,7 +556,7 @@ func (s *Store) FindActiveIgnoresForRun(ctx context.Context, runID int64) (map[I
 	err = s.db.SelectContext(ctx, &rows,
 		`SELECT id, cve_id, package_name, COALESCE(package_version, '') AS package_version
 		   FROM cve_ignores
-		 WHERE component_id = ? AND revoked_at IS NULL`, componentID)
+		 WHERE component_id = ? AND `+ActiveIgnorePredicate(""), componentID, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}

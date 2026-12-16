@@ -24,6 +24,8 @@ fixed version (when known), a link to the component page and a link to the proje
 Before mailing, the notifier recomputes the delta for each run and drops findings covered
 by a currently active [CVE ignore](vulnerability-scan.md#cve-suppression-scope). An ignore
 created after the scan finished but before the message went out still prevents the mail.
+An ignore past its `expires_at` does not, even before the hourly expiry sweep has revoked it
+(see [Ignore expiry](vulnerability-scan.md#ignore-expiry)).
 
 Nothing is sent when:
 

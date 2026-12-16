@@ -230,6 +230,24 @@ func TestCriticalNotifier_RunCycle_ActiveIgnore_SendsNothing(t *testing.T) {
 	assert.Empty(t, h.audit.entries)
 }
 
+// An ignore past expires_at must not suppress the mail even before the hourly expiry
+// sweep has revoked it.
+func TestCriticalNotifier_RunCycle_ExpiredIgnore_StillSends(t *testing.T) {
+	h := newHarness(t)
+	p := seedProject(t, h.db, "shop")
+	h.setRecipients(t, p, "ops@example.com")
+	c := seedComponent(t, h.db, p, "api")
+	seedRun(t, h.db, c, "upload", 0)
+	seedRun(t, h.db, c, "rescan", 1, finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"})
+	_, err := h.db.Exec(`INSERT INTO cve_ignores (component_id, cve_id, package_name, reason, created_by_email, expires_at)
+	                     VALUES (?, 'CVE-2026-1111', 'urllib3', 'temporary', 'ops@example.com', ?)`,
+		c, time.Now().UTC().Add(-time.Minute))
+	require.NoError(t, err)
+
+	require.NoError(t, h.n.RunCycle(context.Background()))
+	assert.Len(t, h.mailer.sent, 1)
+}
+
 func TestCriticalNotifier_RunCycle_RevokedIgnore_StillSends(t *testing.T) {
 	h := newHarness(t)
 	p := seedProject(t, h.db, "shop")

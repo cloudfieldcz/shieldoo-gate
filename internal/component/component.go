@@ -240,6 +240,10 @@ type IgnoreService interface {
 	Get(ctx context.Context, id int64) (*Ignore, error)
 	ListActive(ctx context.Context, componentID int64) ([]*Ignore, error)
 	ListExpired(ctx context.Context, now time.Time) ([]*Ignore, error)
+	// ExpireDue revokes every ignore whose expires_at is at or before now, clears its
+	// suppression on the component's latest done run and writes one ignore_expired
+	// audit row per revoked ignore. Returns how many ignores it revoked.
+	ExpireDue(ctx context.Context, now time.Time) (int, error)
 	// ListRecentRevoked returns ignores revoked within the last `since` duration
 	// for the given component. Used by the UI to render an "expired ignores" pane
 	// where each row offers a Restore action that re-creates the ignore.
