@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -664,8 +665,11 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	var body struct {
 		Scope string `json:"scope"`
 	}
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	// Decode whenever there is a body: a chunked request has ContentLength
+	// -1, and gating on ContentLength > 0 would silently turn its
+	// {"scope":"version"} into the default "file". An empty body is io.EOF.
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
