@@ -333,6 +333,27 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
 | `PROJECT_NOT_FOUND` | Strict-mode request referenced an unknown project label |
 | `SBOM_GENERATED` | Per-project CycloneDX 1.5 SBOM exported via `GET /api/v1/projects/{id}/sbom` (`metadata_json`: `project_label`, `size_bytes`, `format`) |
+| `INTEGRITY_VIOLATION` | Cached or upstream artifact bytes no longer match the recorded SHA-256 |
+| `ARTIFACT_DELETED` | Artifact removed from cache and store via the admin API |
+| `SCANNER_VERDICT_DOWNGRADED` | version-diff downgraded a scanner verdict (`metadata_json`: scanner, original/downgraded verdict, AI confidence) |
+| `sbom_uploaded` | SBOM uploaded for a project |
+| `scan_run_failed` | A vulnerability scan run failed |
+| `scan_run_reaped` | Stale-run reaper aged out a scan run stuck in `pending`/`running` (janitorial, not a failure) |
+| `rescan_triggered` | Vulnerability rescan triggered |
+| `ignore_created` / `ignore_revoked` / `ignore_expired` | Vulnerability ignore rule lifecycle |
+| `ai_draft_called` / `ai_draft_accepted` | AI-drafted ignore justification requested / accepted |
+| `anomaly_acknowledged` | Scan anomaly acknowledged by an admin |
+| `api_key_scope_changed` | API key scopes edited (`metadata_json`: old/new scopes, added/removed) |
+| `api_key_renamed` | API key renamed (no scope change) |
+| `api_key_regenerated` | API key got a new secret; the old one stopped working |
+| `super_token_used` | Global super-token authenticated a request |
+| `repo_url_changed` | Project repository URL edited |
+| `sbom_integrity_violation` | Stored SBOM SHA-256 mismatch detected on read |
+| `vuln_notification_sent` | Per-project e-mail about new CRITICAL findings sent (recipient addresses are not stored) |
+| `notification_recipients_changed` | Project notification recipient list edited |
+| `scan.new_critical` / `scan.new_high` / `scan.anomaly_detected` / `ignore.expired` | Vulnerability scan alert events consumed by the alerter (opt-in) |
+
+The `event_type` enums in `docs/api/openapi.yaml` (`AuditEntry` and the `listAudit` filter) must list every `model.EventType` constant; `TestAuditEventTypes_OpenAPIEnums_ContainEveryConstant` in `internal/model` fails when one is missing.
 
 **Go struct:** `model.AuditEntry` (`internal/model/audit.go`)
 
