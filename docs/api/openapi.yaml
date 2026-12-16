@@ -30,7 +30,8 @@ info:
       The admin API fails closed: scope enforcement is active whenever `auth` **or**
       `proxy_auth` is enabled; only the fully unauthenticated dev mode leaves it open.
     - **API-key management** (`/api/v1/api-keys`): additionally requires `keys:manage`,
-      and a key cannot be minted with scopes the caller does not itself hold.
+      and a key cannot be minted with, or later given, scopes the caller does not
+      itself hold. Regenerating a key requires holding all of its scopes.
     - **Proxy** (package pulls): require `proxy:fetch`.
     - **Scan-upload**: requires `scan:upload`.
     - **CSRF**: cookie-authenticated mutations must be same-origin (or carry the
@@ -423,7 +424,7 @@ paths:
           description: Filter by event type
           schema:
             type: string
-            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED]
+            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, api_key_scope_changed, api_key_renamed, api_key_regenerated]
       responses:
         "200":
           description: Paginated list of audit log entries
@@ -786,7 +787,10 @@ paths:
               properties:
                 name:
                   type: string
-                  description: Human-readable label for the key
+                  description: |
+                    Human-readable label for the key. Surrounding whitespace is
+                    trimmed; the result must be 1-255 bytes long and contain no
+                    control characters.
                   example: ci-pipeline
                 scopes:
                   type: array
@@ -806,7 +810,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/APIKeyCreateResponse"
         "400":
-          description: Invalid request (missing name, name too long, or invalid scope)
+          description: Invalid request (missing or blank name, name too long or with control characters, or invalid scope)
         "403":
           description: Missing keys:manage scope, or attempt to grant a scope the caller does not hold
 
@@ -816,6 +820,8 @@ paths:
       tags: [api-keys]
       description: |
         Returns API keys owned by the authenticated user (enabled and disabled).
+        Active keys come first, then revoked ones; each group is ordered by
+        creation time, newest first.
         The key hash and plaintext are never included in the response.
         Only available when both `auth.enabled` and `proxy_auth.enabled` are true.
         Returns 401 if authentication is missing or invalid.
@@ -830,6 +836,93 @@ paths:
                   $ref: "#/components/schemas/APIKey"
 
   /api/v1/api-keys/{id}:
+    patch:
+      summary: Rename an API key or change its scopes
+      operationId: updateAPIKey
+      tags: [api-keys]
+      description: |
+        Changes the name and/or scopes of an active API key owned by the caller.
+        The token itself does not change; new scopes apply to its next request.
+
+        Requires `admin:write` and `keys:manage` (OIDC operator sessions have both).
+        Only scopes being *added* must be held by the caller; scopes the key already
+        has may be kept, and any scope may be removed. Revoked keys cannot be edited.
+
+        `scopes` replaces the whole list, so a client that shows the current scopes and
+        lets a user change them should send those scopes as `expected_scopes`. If the key
+        was changed elsewhere since, the request fails with 409 instead of silently
+        restoring or dropping scopes.
+
+        Each effective change writes one audit entry: `api_key_scope_changed` when the
+        scopes changed, otherwise `api_key_renamed`. A request that changes nothing
+        returns 200 and writes none.
+
+        Only available when both `auth.enabled` and `proxy_auth.enabled` are true.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/APIKeyUpdateRequest"
+      responses:
+        "200":
+          description: The updated key (or the unchanged key if there was nothing to change)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKey"
+        "400":
+          description: |
+            Invalid key id or JSON, data after the JSON object, unknown field, neither
+            `name` nor `scopes` present, invalid name (blank, over-long or with control
+            characters), or an empty list or unknown scope in `scopes` or
+            `expected_scopes`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required, or the caller has no email (e.g. the global token)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: |
+            Missing `admin:write` or `keys:manage`, the key belongs to another user, or
+            the request adds a scope the caller does not hold
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Key not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: |
+            The key is revoked, its scopes differ from `expected_scopes`, or it was
+            revoked or changed while the request was processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Database error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
     delete:
       summary: Revoke an API key
       operationId: revokeAPIKey
@@ -862,6 +955,86 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Key not found
+
+  /api/v1/api-keys/{id}/regenerate:
+    post:
+      summary: Regenerate the token of an API key
+      operationId: regenerateAPIKey
+      tags: [api-keys]
+      description: |
+        Replaces the secret of an active API key owned by the caller and returns the new
+        token once. The id, name, scopes and creation date stay the same. The old token
+        stops working immediately; there is no period in which both work.
+
+        Requires `admin:write` and `keys:manage` (OIDC operator sessions have both).
+        Because the response reveals a working token, the caller must hold **all** scopes
+        of the key. A key may regenerate itself if it has the required scopes.
+
+        If the response is lost, the new token cannot be shown again; regenerate once
+        more. Every regeneration writes one `api_key_regenerated` audit entry, which never
+        contains a token or its hash.
+
+        The request takes no body. Only available when both `auth.enabled` and
+        `proxy_auth.enabled` are true.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Token regenerated
+          headers:
+            Cache-Control:
+              description: Always `no-store`, because the body contains a secret
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKeyCreateResponse"
+        "400":
+          description: Invalid key id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required, or the caller has no email (e.g. the global token)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: |
+            Missing `admin:write` or `keys:manage`, the key belongs to another user, or it
+            has a scope the caller does not hold
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Key not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: |
+            The key is revoked, or it was revoked, regenerated or had its scopes changed
+            while the request was processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Database error. If the old token stopped working, regenerate again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/admin/policy-mode:
     get:
@@ -1896,10 +2069,42 @@ components:
         - `scan:upload` — POST CycloneDX SBOMs to `/api/v1/projects/{label}/components/{name}/scans`.
         - `admin:read` — read-only admin API (artifacts, vulnerabilities, audit log).
         - `admin:write` — write admin API (overrides, ignores, deletes, rescan).
-        - `keys:manage` — create/list/revoke API keys (`/api/v1/api-keys`).
+        - `keys:manage` — create, list, update, regenerate and revoke API keys (`/api/v1/api-keys`).
+
+    APIKeyUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        Fields to change; at least one of `name` and `scopes` is required. An omitted or
+        null field is left unchanged.
+      properties:
+        name:
+          type: [string, "null"]
+          description: |
+            New label. Surrounding whitespace is trimmed; the result must be 1-255
+            bytes long and contain no control characters.
+          example: ci-pipeline-main
+        scopes:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/APIKeyScope" }
+          description: |
+            Complete new scope list (replaces the current one). An empty list is
+            rejected; unlike on create, it does not default to `proxy:fetch`.
+            Duplicates are removed and the canonical order is applied.
+          example: ["proxy:fetch", "scan:upload"]
+        expected_scopes:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/APIKeyScope" }
+          description: |
+            Optional precondition: the scopes the client believes the key has now (a
+            legacy empty value counts as `proxy:fetch`). Compared as a set; a mismatch
+            returns 409 and changes nothing. It never grants a scope and is not a change
+            by itself. When omitted or null, no check is made.
+          example: ["proxy:fetch"]
 
     APIKeyCreateResponse:
       type: object
+      description: Returned when a key is created and when its token is regenerated.
       properties:
         id:
           type: integer
@@ -2226,7 +2431,7 @@ components:
           format: date-time
         event_type:
           type: string
-          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING]
+          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, api_key_scope_changed, api_key_renamed, api_key_regenerated]
         artifact_id:
           type: string
         client_ip:

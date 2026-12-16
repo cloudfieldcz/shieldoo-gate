@@ -70,6 +70,16 @@ Empty-state pages need no data. The data-driven detail pages
 those specs run; without it they **self-skip** rather than fail. The default CI
 run is token-less (empty-state visual + flow coverage only).
 
+## Mocked endpoints
+
+The gate under test runs without auth, so endpoints that need OIDC are not
+registered. [`flows/api-keys.spec.ts`](../../ui/e2e/flows/api-keys.spec.ts) covers the
+API-key edit and token regeneration dialogs anyway by mocking `/api/v1/api-keys` with Playwright's `page.route`
+and asserting on the requests the page sends. Mocked tokens must be obviously fake, because
+CI uploads the traces of failed runs. Use this pattern only when the real
+endpoint is unreachable here, and cover the server side with Go tests: a mock does not
+notice when the API contract changes.
+
 ## Running
 
 ```bash

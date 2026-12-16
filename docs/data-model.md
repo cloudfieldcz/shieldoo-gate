@@ -460,7 +460,7 @@ API keys for proxy endpoint authentication. Keys are either per-user PATs (gener
 | `enabled` | INTEGER NOT NULL DEFAULT 1 | Whether the key is active |
 | `created_at` | DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP | Creation timestamp |
 | `last_used_at` | DATETIME | Last time the key was used for authentication |
-| `expires_at` | DATETIME | Optional expiration (null = never expires) |
+| `expires_at` | DATETIME | Reserved. Not read or enforced: a token stays valid until the key is revoked or regenerated |
 | `scopes` | TEXT NOT NULL DEFAULT '' | Comma-separated capability tokens (added by migration 032). Empty string is treated as legacy `proxy:fetch` only. |
 
 **Go struct:** `model.APIKey` (`internal/model/apikey.go`)
@@ -468,6 +468,8 @@ API keys for proxy endpoint authentication. Keys are either per-user PATs (gener
 **Indexes:** `idx_api_keys_owner_email ON (owner_email)`
 
 **Scope vocabulary** (`model.AllScopes`): `proxy:fetch`, `scan:upload`, `admin:read`, `admin:write`, `keys:manage`. Enforced by the `auth.RequireScope` middleware. The global super-token (`proxy_auth.global_token_env`) carries an implicit `*` wildcard; OIDC operator sessions are injected the full explicit `auth.operatorScopes` set (every scope above).
+
+**Mutability:** `name` and `scopes` of an active key can be changed by its owner through `PATCH /api/v1/api-keys/{id}`; `key_hash` is not touched by such an edit, so the token stays valid and the new scopes apply to its next request. `key_hash` changes only through `POST /api/v1/api-keys/{id}/regenerate`, which issues a new token and ends the old one at once; the row, including `created_at`, stays otherwise the same. Each of these changes is written together with its `audit_log` row in one transaction. Revocation (`enabled = 0`) is permanent, and revoked keys can be neither edited nor regenerated.
 
 ### `sessions`
 
@@ -845,7 +847,10 @@ The new event types written by the vuln-scan pipeline:
 | `ignore_created` / `ignore_revoked` / `ignore_expired` | CVE-ignore lifecycle |
 | `ai_draft_called` / `ai_draft_accepted` | AI drafter invocation + acceptance |
 | `anomaly_acknowledged` | Operator dismissed a 3σ banner |
-| `api_key_scope_changed` / `super_token_used` | Auth-scope churn / global-token usage (both PAT and Basic-auth paths) |
+| `api_key_scope_changed` | An API key's scopes were changed (the name may have changed in the same edit). `metadata_json` holds the old and new name and scopes plus `added` / `removed`; `api_key_id` is the edited key |
+| `api_key_renamed` | Only the name of an API key was changed; same metadata shape |
+| `api_key_regenerated` | An API key got a new token and the old one stopped working. `metadata_json` holds `name`, `scopes` and `self` (true when the key regenerated itself), never a token or its hash; `api_key_id` is the key |
+| `super_token_used` | Global-token usage (both PAT and Basic-auth paths) |
 | `repo_url_changed` | PATCH on component metadata |
 | `sbom_integrity_violation` | SBOM SHA-256 mismatch on read |
 | `scan.new_critical` / `scan.new_high` / `scan.anomaly_detected` / `ignore.expired` | Alert events (audit-only today; channel dispatch is a follow-up) |

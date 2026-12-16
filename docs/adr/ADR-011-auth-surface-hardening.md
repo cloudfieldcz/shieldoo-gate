@@ -94,6 +94,35 @@ wildcard: consistent with this ADR's least-privilege stance (`keys:manage` was s
 of `admin:write` for the same reason), introducing a new scope must be a deliberate
 decision about whether operators should hold it, not a silent auto-grant.
 
+**Addendum — editing keys.** `PATCH /api/v1/api-keys/{id}` lets the owner rename an active
+key or change its scopes without rotating the token. The subset rule applies to the scopes
+being **added** (new minus current). Scopes the key already has are not re-checked:
+keeping them grants nothing new, and checking them would stop a limited PAT from
+renaming a key or reducing its privileges. Removing a scope is therefore always allowed.
+An empty scope list is rejected rather than defaulted to `proxy:fetch`, and revoked keys
+cannot be edited. The change and its audit row (`api_key_scope_changed` or
+`api_key_renamed`) commit in one transaction, so a privilege change cannot go unrecorded.
+
+Because `scopes` replaces the whole list, an edit based on an outdated view could restore a
+scope that was removed elsewhere, and the subset rule would not stop an operator, who holds
+every scope. The optional `expected_scopes` field is a precondition for this: if it differs
+from the key's current effective scopes, the request fails with 409. It is only compared,
+never granted, and the admin UI always sends it with `scopes`. It is optional so that
+scripts can still set an absolute scope list.
+
+**Addendum — regenerating tokens.** `POST /api/v1/api-keys/{id}/regenerate` replaces the
+secret of an active key and returns the new token once, so tokens can be rotated without
+creating another key. Unlike an edit, it requires the caller to hold **all** scopes of the
+key, not only added ones: the caller of an edit never learns the secret, but here it
+receives a working token. The same rule lets a key with `admin:write` and `keys:manage`
+rotate itself. The update also matches the previous hash and scopes, so of two parallel
+regenerations one fails with 409, and nobody receives a token stronger than the one that
+was authorized.
+
+The old token stops working at once. A grace period would need a second hash per key and
+would keep a possibly leaked token alive. The new hash and the `api_key_regenerated` audit
+row commit in one transaction; neither the tokens nor their hashes are logged or audited.
+
 ### 9. Audit fail-closed for super-token use (MEDIUM)
 
 Both auth paths previously ignored the `super_token_used` audit-write error. They now fail

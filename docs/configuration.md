@@ -348,7 +348,7 @@ alerts:
     # Valid event types: SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED,
     #   SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED,
     #   ALLOWED_WITH_WARNING, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
-    #   PROJECT_NOT_FOUND, SBOM_GENERATED
+    #   PROJECT_NOT_FOUND, SBOM_GENERATED, api_key_scope_changed, api_key_renamed, api_key_regenerated
 
   slack:
     enabled: false
@@ -648,7 +648,7 @@ The configuration is deserialized into Go structs defined in `internal/config/co
 - When `proxy_auth.enabled` is `true`: at least one auth method must be available — either `global_token_env` references a set env var, or `auth.enabled` is `true` (for PAT support via admin API). If neither is available, startup fails. When both `auth` and `proxy_auth` are enabled, users can generate Personal Access Tokens (PATs) from the **Profile** page in the admin UI (`/profile`).
 - When `auth.enabled` is `true`: `auth.redirect_url`, if set, must use `https://` unless `auth.cookie_insecure=true` (local-HTTP-dev opt-out) — the session cookie is a credential and must not traverse cleartext. `auth.session_ttl`, if set, must be a valid Go duration.
 - **Admin API auth fails closed.** Scope enforcement is active whenever `auth` **or** `proxy_auth` is enabled; the admin API is open only in the fully unauthenticated dev mode (neither enabled). In proxy-auth-only mode, administer via the global token as `Authorization: Bearer <token>` (scope `*`). See [ADR-011](adr/ADR-011-auth-surface-hardening.md).
-- **API-key management** requires the `keys:manage` scope (OIDC operator sessions have it); a key cannot be minted with scopes the caller does not hold. OIDC operator sessions hold the explicit `auth.operatorScopes` set — every defined scope (`admin:read`, `admin:write`, `keys:manage`, `proxy:fetch`, `scan:upload`) — so an interactive admin can mint a key of any scope from the UI, including the default `proxy:fetch` key. (The set is an explicit literal, not `*`, so a newly added scope is not silently granted to operators.)
+- **API-key management** requires the `keys:manage` scope (OIDC operator sessions have it); a key cannot be minted with scopes the caller does not hold. Keys can be renamed and their scopes changed later (`PATCH /api/v1/api-keys/{id}` or the pencil button on `/profile`) without changing the token: only newly added scopes must be held by the caller, removing a scope is always allowed, and revoked keys cannot be edited. Clients can send `expected_scopes` (the UI always does when changing scopes) to get a 409 instead of overwriting a scope change made elsewhere. The UI offers every scope except `keys:manage`, which can be granted or removed only through the API. A key's token can be regenerated (`POST /api/v1/api-keys/{id}/regenerate` or the regenerate button on `/profile`): the key keeps its name and scopes, the old token stops working immediately, and the new one is shown once. The caller must hold all scopes of the key. OIDC operator sessions hold the explicit `auth.operatorScopes` set — every defined scope (`admin:read`, `admin:write`, `keys:manage`, `proxy:fetch`, `scan:upload`) — so an interactive admin can mint a key of any scope from the UI, including the default `proxy:fetch` key. (The set is an explicit literal, not `*`, so a newly added scope is not silently granted to operators.)
 
 ## Rescan Scheduler (v1.1)
 

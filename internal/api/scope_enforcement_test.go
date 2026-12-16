@@ -3,12 +3,14 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 )
 
 // newScopeTestServer builds a Server whose admin API is gated by the PAT-Bearer
@@ -16,10 +18,24 @@ import (
 // authorization — mirroring a secured deployment (auth/proxy_auth enabled).
 func newScopeTestServer(t *testing.T) (http.Handler, func(scopes string) string) {
 	t.Helper()
+	handler, mintToken, _ := newScopeTestServerWith(t, func(*Server) {})
+	return handler, mintToken
+}
+
+// newAPIKeysScopeTestServer additionally enables auth + proxy_auth, without which
+// the /api-keys routes are not registered.
+func newAPIKeysScopeTestServer(t *testing.T) (http.Handler, func(scopes string) string, *config.GateDB) {
+	t.Helper()
+	return newScopeTestServerWith(t, func(s *Server) { s.SetProxyAuth(true, true) })
+}
+
+func newScopeTestServerWith(t *testing.T, configure func(*Server)) (http.Handler, func(scopes string) string, *config.GateDB) {
+	t.Helper()
 	s, db := setupTestServer(t)
 	pat := auth.NewPATBearerMiddleware(db, "", nil)
 	s.SetAdminAuthChain(auth.NewAdminAuthChain(pat, nil), pat)
 	s.SetAdminScopeEnforcement(true)
+	configure(s)
 	handler := s.Routes()
 
 	// mintToken inserts a PAT with the given comma-separated scopes and returns
@@ -31,15 +47,23 @@ func newScopeTestServer(t *testing.T) (http.Handler, func(scopes string) string)
 		require.NoError(t, err)
 		return plaintext
 	}
-	return handler, mintToken
+	return handler, mintToken, db
 }
 
 func doBearer(handler http.Handler, method, path, token string) int {
-	req := httptest.NewRequest(method, path, nil)
+	return doBearerBody(handler, method, path, token, "")
+}
+
+func doBearerBody(handler http.Handler, method, path, token, body string) int {
+	return doBearerRecorder(handler, method, path, token, body).Code
+}
+
+func doBearerRecorder(handler http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	return rec.Code
+	return rec
 }
 
 func TestAdminAPI_ProxyFetchToken_ForbiddenOnEverything(t *testing.T) {
@@ -136,4 +160,92 @@ func TestHealth_NoCredentials_Unaffected(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	assert.NotEqual(t, http.StatusForbidden, rec.Code, "health must not require a scope")
 	assert.NotEqual(t, http.StatusUnauthorized, rec.Code, "health must stay unauthenticated")
+}
+
+// patchOwnKeyWith mints a caller PAT with the given scopes plus a target key of the
+// same owner, renames the target through the full router and returns the status and
+// the target's resulting name.
+func patchOwnKeyWith(t *testing.T, scopes string) (int, string) {
+	t.Helper()
+	handler, mint, db := newAPIKeysScopeTestServer(t)
+	tok := mint(scopes)
+	id, err := db.CreateAPIKey("target-hash", "target", "op@example.com")
+	require.NoError(t, err)
+
+	code := doBearerBody(handler, "PATCH", "/api/v1/api-keys/"+itoa(id), tok, `{"name":"renamed"}`)
+
+	key, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+	return code, key.Name
+}
+
+func TestAPIKeysPatch_AdminWriteWithoutKeysManage_Returns403(t *testing.T) {
+	code, name := patchOwnKeyWith(t, "admin:write")
+	assert.Equal(t, http.StatusForbidden, code)
+	assert.Equal(t, "target", name)
+}
+
+func TestAPIKeysPatch_KeysManageWithoutAdminWrite_Returns403(t *testing.T) {
+	code, name := patchOwnKeyWith(t, "keys:manage")
+	assert.Equal(t, http.StatusForbidden, code)
+	assert.Equal(t, "target", name)
+}
+
+func TestAPIKeysPatch_BothScopes_Returns200(t *testing.T) {
+	code, name := patchOwnKeyWith(t, "admin:write,keys:manage")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "renamed", name)
+}
+
+// regenerateByPAT mints a caller PAT with callerScopes plus a sibling key of the same
+// owner, and asks for the sibling's regeneration through the full router.
+func regenerateByPAT(t *testing.T, callerScopes, siblingScopes string) (http.Handler, *config.GateDB, *httptest.ResponseRecorder) {
+	t.Helper()
+	handler, mint, db := newAPIKeysScopeTestServer(t)
+	tok := mint(callerScopes)
+	id, err := db.CreateAPIKeyWithScopes(sha256Hex(testOldToken), "sibling", "op@example.com", siblingScopes)
+	require.NoError(t, err)
+	return handler, db, doBearerRecorder(handler, "POST", "/api/v1/api-keys/"+itoa(id)+"/regenerate", tok, "")
+}
+
+func TestAPIKeysRegenerate_AdminWriteWithoutKeysManage_Returns403(t *testing.T) {
+	_, db, rec := regenerateByPAT(t, "proxy:fetch,admin:write", "proxy:fetch")
+	assertNotRegenerated(t, db, rec, http.StatusForbidden)
+}
+
+func TestAPIKeysRegenerate_KeysManageWithoutAdminWrite_Returns403(t *testing.T) {
+	_, db, rec := regenerateByPAT(t, "proxy:fetch,keys:manage", "proxy:fetch")
+	assertNotRegenerated(t, db, rec, http.StatusForbidden)
+}
+
+func TestAPIKeysRegenerate_SiblingByPAT_OldBearer401NewBearerRecognised(t *testing.T) {
+	handler, db, rec := regenerateByPAT(t, "proxy:fetch,admin:write,keys:manage", "proxy:fetch")
+	resp := decodeRegenerated(t, rec)
+
+	assert.Equal(t, http.StatusUnauthorized, doBearer(handler, "GET", "/api/v1/artifacts", testOldToken))
+	// 403 rather than 401: the new token is recognised, it only lacks admin:read.
+	assert.Equal(t, http.StatusForbidden, doBearer(handler, "GET", "/api/v1/artifacts", resp.Token))
+
+	rows := apiKeyAuditRows(t, db)
+	require.Len(t, rows, 1)
+	assert.Contains(t, rows[0].MetadataJSON, `"self":false`)
+}
+
+// Also guards the coupling between the handler's self detection and the rate-limit key
+// set by the Bearer PAT middleware.
+func TestAPIKeysRegenerate_SelfByPAT_OldBearer401NewBearer200(t *testing.T) {
+	handler, mint, db := newAPIKeysScopeTestServer(t)
+	oldToken := mint("admin:write,keys:manage")
+	keys, err := db.ListAPIKeys()
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+
+	resp := decodeRegenerated(t, doBearerRecorder(handler, "POST", "/api/v1/api-keys/"+itoa(keys[0].ID)+"/regenerate", oldToken, ""))
+
+	assert.Equal(t, http.StatusUnauthorized, doBearer(handler, "GET", "/api/v1/api-keys", oldToken))
+	assert.Equal(t, http.StatusOK, doBearer(handler, "GET", "/api/v1/api-keys", resp.Token))
+
+	rows := apiKeyAuditRows(t, db)
+	require.Len(t, rows, 1)
+	assert.Contains(t, rows[0].MetadataJSON, `"self":true`)
 }

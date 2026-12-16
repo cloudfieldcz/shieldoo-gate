@@ -1,16 +1,15 @@
 import { useEffect, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { userApi, apiKeysApi, configApi } from '../api/client'
-import { Key, Plus, Copy, Check, Trash2, AlertTriangle } from 'lucide-react'
+import { Key, Plus, Trash2, AlertTriangle, Pencil, RefreshCw } from 'lucide-react'
 import type { APIKey, PublicURLs, APIKeyScope } from '../api/types'
 import { ALL_SCOPES } from '../api/types'
-
-const SCOPE_LABELS: Record<APIKeyScope, { title: string; help: string }> = {
-  'proxy:fetch':  { title: 'Proxy fetch',   help: 'Required for Basic-auth proxy traffic (pip/npm/docker/etc).' },
-  'scan:upload':  { title: 'Scan upload',   help: 'POST CycloneDX SBOMs to /api/v1/projects/{label}/components/{name}/scans.' },
-  'admin:read':   { title: 'Admin read',    help: 'Read-only admin API: artifacts, vulnerabilities, audit log.' },
-  'admin:write':  { title: 'Admin write',   help: 'Write admin API: ignores, overrides, deletes, rescan.' },
-}
+import APIKeyEditModal from '../components/apikeys/APIKeyEditModal'
+import APIKeyRegenerateDialog from '../components/apikeys/APIKeyRegenerateDialog'
+import ScopeCheckboxes from '../components/apikeys/ScopeCheckboxes'
+import ScopeChips from '../components/apikeys/ScopeChips'
+import TokenModal from '../components/apikeys/TokenModal'
+import { parseScopes } from '../components/apikeys/scopes'
 
 export default function Profile() {
   const queryClient = useQueryClient()
@@ -25,6 +24,9 @@ export default function Profile() {
     queryKey: ['api-keys'],
     queryFn: apiKeysApi.list,
     staleTime: 2 * 60 * 1000,
+    // A background refetch that gets 401 navigates to the login page, which would lose a
+    // token that is being shown and cannot be shown again.
+    refetchOnReconnect: false,
     retry: (count, error) => {
       // Don't retry on 404 (proxy_auth disabled).
       if ((error as { response?: { status: number } })?.response?.status === 404) return false
@@ -99,22 +101,19 @@ function APIKeysSection({
   const [newToken, setNewToken] = useState<string | null>(null)
   const [newKeyName, setNewKeyName] = useState('')
   const [nameError, setNameError] = useState('')
-  const [selectedScopes, setSelectedScopes] = useState<APIKeyScope[]>(['proxy:fetch'])
+  const [selectedScopes, setSelectedScopes] = useState<string[]>(['proxy:fetch'])
 
   // Deep-link: ?scope=scan:upload pre-checks the box and opens the create panel.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const wanted = params.getAll('scope').filter((s): s is APIKeyScope => (ALL_SCOPES as string[]).includes(s))
     if (wanted.length === 0) return
-    setSelectedScopes((prev) => {
-      const merged = new Set<APIKeyScope>([...prev, ...wanted])
-      return ALL_SCOPES.filter((s) => merged.has(s))
-    })
+    setSelectedScopes((prev) => [...new Set([...prev, ...wanted])])
     setShowCreate(true)
   }, [])
 
   const createMutation = useMutation({
-    mutationFn: ({ name, scopes }: { name: string; scopes: APIKeyScope[] }) =>
+    mutationFn: ({ name, scopes }: { name: string; scopes: string[] }) =>
       apiKeysApi.create(name, scopes),
     onSuccess: (data) => {
       setNewToken(data.token)
@@ -125,15 +124,6 @@ function APIKeysSection({
       queryClient.invalidateQueries({ queryKey: ['api-keys'] })
     },
   })
-
-  const toggleScope = (scope: APIKeyScope) => {
-    setSelectedScopes((prev) => {
-      const has = prev.includes(scope)
-      const next = has ? prev.filter((s) => s !== scope) : [...prev, scope]
-      // keep canonical order (matches ALL_SCOPES)
-      return ALL_SCOPES.filter((s) => next.includes(s))
-    })
-  }
 
   const handleCreate = () => {
     const trimmed = newKeyName.trim()
@@ -189,31 +179,7 @@ function APIKeysSection({
           </div>
           <div>
             <label className="block text-xs font-medium text-gray-600 mb-2">Scopes</label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {ALL_SCOPES.map((scope) => {
-                const meta = SCOPE_LABELS[scope]
-                const checked = selectedScopes.includes(scope)
-                return (
-                  <label
-                    key={scope}
-                    className={`flex items-start gap-2 px-3 py-2 rounded-lg border text-sm cursor-pointer ${
-                      checked ? 'border-blue-400 bg-blue-50' : 'border-gray-200 bg-white hover:border-gray-300'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleScope(scope)}
-                      className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-                    />
-                    <span className="flex-1">
-                      <span className="font-mono text-xs text-gray-700">{scope}</span>
-                      <span className="block text-xs text-gray-500 mt-0.5">{meta.help}</span>
-                    </span>
-                  </label>
-                )
-              })}
-            </div>
+            <ScopeCheckboxes selected={selectedScopes} onChange={setSelectedScopes} />
           </div>
           {nameError && <p className="text-xs text-red-500">{nameError}</p>}
           {createMutation.isError && <p className="text-xs text-red-500">Failed to create key.</p>}
@@ -252,57 +218,6 @@ function APIKeysSection({
   )
 }
 
-// --- Token Modal (non-dismissible) ---
-
-function TokenModal({ token, onClose }: { token: string; onClose: () => void }) {
-  const [copied, setCopied] = useState(false)
-
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(token)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className="bg-white rounded-xl shadow-2xl p-6 max-w-lg w-full mx-4 space-y-4">
-        <div className="flex items-center gap-2 text-amber-600">
-          <AlertTriangle className="w-5 h-5" />
-          <h3 className="text-base font-semibold">Save Your API Key</h3>
-        </div>
-        <p className="text-sm text-gray-600">
-          Make sure you have copied the token. You will not be able to see it again.
-        </p>
-        <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2">
-          <code className="flex-1 text-sm font-mono text-gray-900 break-all select-all">{token}</code>
-          <button
-            onClick={handleCopy}
-            className="flex-shrink-0 p-1.5 text-gray-500 hover:text-blue-600 rounded"
-            title="Copy to clipboard"
-          >
-            {copied ? <Check className="w-4 h-4 text-green-600" /> : <Copy className="w-4 h-4" />}
-          </button>
-        </div>
-        <div className="text-xs text-gray-600 bg-blue-50 border border-blue-200 rounded-lg p-3 space-y-1">
-          <p className="font-medium text-gray-900">How to use:</p>
-          <p>
-            HTTP Basic Auth — <code className="px-1 bg-white border rounded">PROJECT</code> in the username field, the token in the password field.
-          </p>
-          <p>
-            <strong>What to put in <code className="px-1 bg-white border rounded">PROJECT</code>:</strong> any label from <code className="px-1 bg-white border rounded">[a-z0-9][a-z0-9_-]{'{0,63}'}</code> (your team, service, or pipeline name). Shieldoo Gate uses it to segment audit events and per-project artifact usage. If you don't need segmentation, use <code className="px-1 bg-white border rounded">default</code>. Full examples are in the <em>Usage</em> section below.
-          </p>
-        </div>
-        <button
-          onClick={onClose}
-          className="w-full px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700"
-        >
-          I have copied this token
-        </button>
-      </div>
-    </div>
-  )
-}
-
 // --- Keys Table ---
 
 function KeysTable({
@@ -313,17 +228,45 @@ function KeysTable({
   queryClient: ReturnType<typeof useQueryClient>
 }) {
   const [confirmRevoke, setConfirmRevoke] = useState<APIKey | null>(null)
+  // Snapshot of the key being edited; later list refetches must not change it.
+  const [editing, setEditing] = useState<APIKey | null>(null)
+  const [editError, setEditError] = useState('')
+  const [regenerating, setRegenerating] = useState<APIKey | null>(null)
+
+  const refreshKeys = () => queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+
+  // The cached row may be outdated, so the dialog always starts from a fresh one.
+  const openEditor = useMutation({
+    mutationFn: async (key: APIKey) => {
+      const fresh = await queryClient.fetchQuery({ queryKey: ['api-keys'], queryFn: apiKeysApi.list, staleTime: 0 })
+      return fresh?.find((k) => k.id === key.id)
+    },
+    onMutate: () => setEditError(''),
+    onSuccess: (fresh, key) => {
+      if (fresh?.enabled) setEditing((current) => current ?? fresh)
+      else setEditError(fresh ? `"${fresh.name}" has been revoked and can no longer be edited.` : `"${key.name}" no longer exists.`)
+    },
+    onError: (_, key) => setEditError(`Could not load the current state of "${key.name}". Please try again.`),
+  })
+
+  // The page behind an open dialog stays reachable by keyboard, so block its row actions.
+  const rowActionsDisabled =
+    openEditor.isPending || editing !== null || confirmRevoke !== null || regenerating !== null
+  const handleEdit = (key: APIKey) => {
+    if (!rowActionsDisabled) openEditor.mutate(key)
+  }
 
   const revokeMutation = useMutation({
     mutationFn: (id: number) => apiKeysApi.revoke(id),
     onSuccess: () => {
       setConfirmRevoke(null)
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+      refreshKeys()
     },
   })
 
   return (
     <>
+      {editError && <p role="alert" className="text-sm text-red-500">{editError}</p>}
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead>
@@ -337,22 +280,14 @@ function KeysTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
-            {keys.map((key) => {
-              const keyScopes = (key.scopes ? key.scopes.split(',').map((s) => s.trim()).filter(Boolean) : ['proxy:fetch']) as APIKeyScope[]
-              return (
+            {keys.map((key) => (
               <tr key={key.id} className={key.enabled ? '' : 'opacity-50'}>
                 <td className="py-2.5 font-mono flex items-center gap-2">
                   <Key className="w-3.5 h-3.5 text-gray-400" />
                   {key.name}
                 </td>
                 <td className="py-2.5">
-                  <div className="flex flex-wrap gap-1">
-                    {keyScopes.map((s) => (
-                      <span key={s} className="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono bg-gray-100 text-gray-700 border border-gray-200">
-                        {s}
-                      </span>
-                    ))}
-                  </div>
+                  <ScopeChips scopes={parseScopes(key.scopes)} />
                 </td>
                 <td className="py-2.5 text-gray-500">{formatDate(key.created_at)}</td>
                 <td className="py-2.5 text-gray-500">{key.last_used_at ? formatDate(key.last_used_at) : 'Never'}</td>
@@ -363,23 +298,65 @@ function KeysTable({
                     <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-500">Revoked</span>
                   )}
                 </td>
-                <td className="py-2.5 text-right">
+                <td className="py-2.5 text-right whitespace-nowrap">
                   {key.enabled && (
-                    <button
-                      onClick={() => setConfirmRevoke(key)}
-                      className="text-red-500 hover:text-red-700 p-1"
-                      title="Revoke key"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <>
+                      <button
+                        onClick={() => handleEdit(key)}
+                        disabled={rowActionsDisabled}
+                        className="text-gray-500 hover:text-blue-600 p-1 disabled:opacity-50"
+                        title="Edit key"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => setRegenerating(key)}
+                        disabled={rowActionsDisabled}
+                        className="text-gray-500 hover:text-amber-600 p-1 disabled:opacity-50"
+                        title="Regenerate token"
+                      >
+                        <RefreshCw className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => setConfirmRevoke(key)}
+                        disabled={rowActionsDisabled}
+                        className="text-red-500 hover:text-red-700 p-1 disabled:opacity-50"
+                        title="Revoke key"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
                   )}
                 </td>
               </tr>
-              )
-            })}
+            ))}
           </tbody>
         </table>
       </div>
+
+      {editing && (
+        <APIKeyEditModal
+          initialKey={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            // A slow save may finish after this dialog was closed and another one opened.
+            setEditing((current) => (current === editing ? null : current))
+            refreshKeys()
+          }}
+          onConflict={refreshKeys}
+        />
+      )}
+
+      {regenerating && (
+        <APIKeyRegenerateDialog
+          apiKey={regenerating}
+          onClose={(regenerated) => {
+            setRegenerating(null)
+            if (regenerated) refreshKeys()
+          }}
+          onConflict={refreshKeys}
+        />
+      )}
 
       {/* Revoke confirmation */}
       {confirmRevoke && (
