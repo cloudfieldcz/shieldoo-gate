@@ -79,8 +79,14 @@ export const artifactsApi = {
   rescan: (id: string) =>
     api.post(`/artifacts/${encodeURIComponent(id)}/rescan`).then((r) => r.data),
 
-  quarantine: (id: string) =>
-    api.post(`/artifacts/${encodeURIComponent(id)}/quarantine`).then((r) => r.data),
+  /**
+   * Hard manual quarantine. scope "version" (per-file Maven artifacts only)
+   * quarantines every file of the version; default is the artifact itself.
+   */
+  quarantine: (id: string, scope?: 'file' | 'version') =>
+    api
+      .post(`/artifacts/${encodeURIComponent(id)}/quarantine`, scope ? { scope } : undefined)
+      .then((r) => r.data),
 
   /** Per-project release (ADR-023): creates an ALLOW override for one project. */
   release: (id: string, body: ReleaseArtifactRequest) =>

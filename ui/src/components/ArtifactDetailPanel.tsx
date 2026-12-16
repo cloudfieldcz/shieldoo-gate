@@ -9,6 +9,7 @@ import { OverrideReason, OverrideKindBadge } from './overrides/OverridesTable'
 import { X, RefreshCw, ShieldX, ShieldCheck, Trash2, FileText, Info } from 'lucide-react'
 import { formatBytes } from '../utils/format'
 import { parseQuarantineReason } from '../utils/overrides'
+import { isMavenFileId } from '../utils/mavenId'
 
 interface ArtifactDetailByIdProps {
   artifactId: string
@@ -65,7 +66,8 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
   })
 
   const quarantineMutation = useMutation({
-    mutationFn: (id: string) => artifactsApi.quarantine(id),
+    mutationFn: ({ id, scope }: { id: string; scope?: 'file' | 'version' }) =>
+      artifactsApi.quarantine(id, scope),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['artifacts'] })
       void qc.invalidateQueries({ queryKey: ['artifact-detail', resolvedId] })
@@ -248,12 +250,25 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
 
           {status !== 'QUARANTINED' && (
             <button
-              onClick={() => quarantineMutation.mutate(resolvedId!)}
+              onClick={() => quarantineMutation.mutate({ id: resolvedId! })}
               disabled={quarantineMutation.isPending}
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
             >
               <ShieldX className="w-3.5 h-3.5" />
               Quarantine
+            </button>
+          )}
+
+          {/* Maven: one artifact per file; this blocks every file of the version. */}
+          {isMavenFileId(resolvedId) && (
+            <button
+              onClick={() => quarantineMutation.mutate({ id: resolvedId!, scope: 'version' })}
+              disabled={quarantineMutation.isPending}
+              title="Hard quarantine of every file of this Maven version (jar, sources, javadoc, natives)"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
+            >
+              <ShieldX className="w-3.5 h-3.5" />
+              Quarantine all files of version
             </button>
           )}
 

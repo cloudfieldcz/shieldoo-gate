@@ -29,6 +29,7 @@ var dataMigrations = []dataMigration{
 	// Must stay after 025: it relies on 025 having merged legacy duplicates.
 	{name: "045_override_unique_index_canonical_name", fn: migrateOverrideUniqueIndexCanonicalName},
 	{name: "046_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
+	{name: "047_maven_artifact_file_ids", fn: migrateMavenArtifactFileIDs},
 }
 
 // runDataMigrations applies any pending Go-level data migrations in slice

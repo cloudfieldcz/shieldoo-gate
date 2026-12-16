@@ -84,4 +84,58 @@ test_maven() {
     else
         log_fail "Maven: gate logs do not contain 'scan result' or 'policy decision' entries"
     fi
+
+    test_maven_per_file_ids
+}
+
+# _mvn_file_sha256 <path> → lowercase hex sha256 of a file.
+_mvn_file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    fi
+}
+
+# Two files of one GAV are separate artifacts (#411): after the main jar is
+# cached, the -sources.jar request must return the sources bytes (not the
+# cached main jar), and each file must come back unchanged from its own cache
+# slot on the second fetch.
+test_maven_per_file_ids() {
+    local base="${E2E_MAVEN_URL}/org/slf4j/slf4j-api/2.0.13"
+    local jar="slf4j-api-2.0.13.jar" src="slf4j-api-2.0.13-sources.jar"
+    local workdir
+    workdir=$(mktemp -d)
+
+    local f ok=1
+    for f in "${jar}" "${src}" "${jar}.2" "${src}.2"; do
+        if ! curl -sf "${E2E_CURL_AUTH[@]}" --max-time 300 -o "${workdir}/${f}" "${base}/${f%.2}"; then
+            log_skip "Maven per-file IDs: fetch of ${f%.2} failed (upstream or scanner unavailable)"
+            ok=0
+            break
+        fi
+    done
+    if [ "$ok" = "1" ]; then
+        local jar_sha src_sha
+        jar_sha=$(_mvn_file_sha256 "${workdir}/${jar}")
+        src_sha=$(_mvn_file_sha256 "${workdir}/${src}")
+        if [ -n "$jar_sha" ] && [ "$jar_sha" != "$src_sha" ]; then
+            log_pass "Maven per-file IDs: -sources.jar differs from the cached main jar"
+        else
+            log_fail "Maven per-file IDs: -sources.jar has the main jar's bytes (sha ${src_sha})"
+        fi
+        assert_eq "Maven per-file IDs: main jar unchanged on the second (cached) fetch" \
+            "$jar_sha" "$(_mvn_file_sha256 "${workdir}/${jar}.2")"
+        assert_eq "Maven per-file IDs: -sources.jar unchanged on the second (cached) fetch" \
+            "$src_sha" "$(_mvn_file_sha256 "${workdir}/${src}.2")"
+        assert_eq "Maven per-file IDs: main jar has its own artifact row" \
+            "maven:org.slf4j:slf4j-api:2.0.13:${jar}" \
+            "$(e2e_artifact_field "maven:org.slf4j:slf4j-api:2.0.13:${jar}" '.id // empty')"
+        assert_eq "Maven per-file IDs: -sources.jar has its own artifact row" \
+            "maven:org.slf4j:slf4j-api:2.0.13:${src}" \
+            "$(e2e_artifact_field "maven:org.slf4j:slf4j-api:2.0.13:${src}" '.id // empty')"
+    fi
+    rm -rf "$workdir"
 }
