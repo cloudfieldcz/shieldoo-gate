@@ -472,6 +472,27 @@ func (a *NuGetAdapter) handleNupkgDownload(w http.ResponseWriter, r *http.Reques
 	// upstream request uses the same canonical form.
 	id = scanner.CanonicalPackageName(scanner.EcosystemNuGet, id)
 	version = scanner.CanonicalVersion(scanner.EcosystemNuGet, version)
+	// This route scans and serves exactly the package archive. Any other
+	// filename (.nuspec, .snupkg, another id or version) is refused rather
+	// than silently answered with the .nupkg bytes.
+	if asciiLower(filename) != id+"."+version+".nupkg" {
+		adapter.WriteJSONError(w, http.StatusNotFound, adapter.ErrorResponse{
+			Error:  "not found",
+			Reason: "only {id}.{version}.nupkg is served from the flat container",
+		})
+		return
+	}
+	// `1.0`, `1.0.0.0` and `01.0.0` are the same NuGet version as `1.0.0` but
+	// would get separate artifact IDs and so miss a quarantine or a
+	// version-scoped override on `1.0.0`. NuGet clients always request the
+	// normalised form; refuse everything else (fail closed).
+	if !isNormalizedNuGetVersion(version) {
+		adapter.WriteJSONError(w, http.StatusNotFound, adapter.ErrorResponse{
+			Error:  "not found",
+			Reason: "version is not in NuGet normalised form",
+		})
+		return
+	}
 	filename = id + "." + version + ".nupkg"
 
 	// Pre-scan for typosquatting BEFORE contacting upstream.
@@ -963,4 +984,47 @@ func downloadToTempAuthed(ctx context.Context, rawURL, authHeader string, client
 		return "", 0, "", fmt.Errorf("nuget: download: writing temp file: %w", err)
 	}
 	return tmp.Name(), size, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// asciiLower folds ASCII A-Z only (same rule as scanner.CanonicalPackageName).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// isNormalizedNuGetVersion reports whether v is a NuGet normalised version
+// as the flat container addresses it: 3 or 4 numeric parts without leading
+// zeros, a 4th part only when it is not 0, an optional non-empty pre-release
+// label after the first '-', and no build metadata.
+func isNormalizedNuGetVersion(v string) bool {
+	core, pre, hasPre := strings.Cut(v, "-")
+	if hasPre && pre == "" {
+		return false
+	}
+	if strings.Contains(v, "+") {
+		return false
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 && len(parts) != 4 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || (len(p) > 1 && p[0] == '0') {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	if len(parts) == 4 && parts[3] == "0" {
+		return false
+	}
+	return true
 }

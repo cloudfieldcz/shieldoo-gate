@@ -904,3 +904,64 @@ func TestNuGetAdapter_ExtraIndexNupkgDownload_MixedCase_CanonicalNamespacedID(t 
 	require.NoError(t, err)
 	require.NotNil(t, status)
 }
+
+// Security review of #406: the scanned route serves exactly
+// `{id}.{version}.nupkg`; any other filename (.nuspec, .snupkg, another id)
+// is refused instead of silently getting the .nupkg bytes.
+func TestNuGetAdapter_NupkgDownload_FilenameMismatch_Returns404(t *testing.T) {
+	hits := 0
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("bytes"))
+	})
+	for _, path := range []string{
+		"/v3-flatcontainer/foo.bar/1.0.0/foo.bar.nuspec",
+		"/v3-flatcontainer/foo.bar/1.0.0/foo.bar.1.0.0.snupkg",
+		"/v3-flatcontainer/foo.bar/1.0.0/other.lib.1.0.0.nupkg",
+		"/v3-flatcontainer/foo.bar/1.0.0/foo.bar.1.0.1.nupkg",
+	} {
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, path)
+	}
+	assert.Equal(t, 0, hits, "nothing may reach upstream")
+
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v3-flatcontainer/Foo.Bar/1.0.0/FOO.BAR.1.0.0.NUPKG", nil))
+	assert.Equal(t, http.StatusOK, rec.Code, "filename casing is folded like id and version")
+}
+
+// Security review of #406: `1.0`, `1.0.0.0` and `01.0.0` name the same NuGet
+// package as `1.0.0` but would get separate artifact IDs (and miss a manual
+// quarantine or version DENY on `1.0.0`). Clients request the normalised
+// form; anything else is refused.
+func TestNuGetAdapter_NupkgDownload_NonNormalisedVersion_Returns404(t *testing.T) {
+	hits := 0
+	a, _ := setupTestNuGet(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("bytes"))
+	})
+	for _, v := range []string{"1.0", "1", "1.0.0.0", "01.0.0", "1.00.0", "1.0.0.0-beta", "1.0.0-", "1.0.0.1.1", "1..0"} {
+		path := "/v3-flatcontainer/foo.bar/" + v + "/foo.bar." + v + ".nupkg"
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code, v)
+	}
+	assert.Equal(t, 0, hits)
+
+	// Build metadata is never part of a normalised version; ValidateVersion
+	// already rejects '+' with 400.
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v3-flatcontainer/foo.bar/1.0.0+build.5/foo.bar.1.0.0+build.5.nupkg", nil))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, 0, hits)
+
+	for _, v := range []string{"1.0.0", "0.0.0", "10.20.30", "1.0.0.1", "2.0.0-RC1", "1.0.0-beta.01", "1.0.0.1-alpha"} {
+		path := "/v3-flatcontainer/foo.bar/" + v + "/foo.bar." + v + ".nupkg"
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, http.StatusOK, rec.Code, v)
+	}
+}
