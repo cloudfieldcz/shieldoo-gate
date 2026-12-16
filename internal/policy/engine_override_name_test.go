@@ -3,8 +3,10 @@ package policy_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
@@ -66,4 +68,44 @@ func TestEngine_HasOverride_NPMDifferentCase_DoesNotMatch(t *testing.T) {
 
 	_, ok := engine.HasOverride(withProject(context.Background(), projectID, "acme"), scanner.EcosystemNPM, "Left-Pad", "")
 	assert.False(t, ok, "npm names are case-sensitive")
+}
+
+func TestEngine_Evaluate_NamespacedNuGetMixedCaseDeny_Blocks(t *testing.T) {
+	db := setupTestDB(t)
+	projectID := insertTestProject(t, db, "acme")
+	insertTestOverride(t, db, "nuget__corp", "Corp.Lib", "", "package", "deny", &projectID)
+	engine := policy.NewEngine(policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, MinimumConfidence: 0.7}, db)
+
+	artifact := scanner.Artifact{Ecosystem: "nuget__corp", Name: "corp.lib", Version: "1.0.0"}
+	res := engine.Evaluate(withProject(context.Background(), projectID, "acme"), artifact, []scanner.ScanResult{{Verdict: scanner.VerdictClean, Confidence: 1}})
+	assert.Equal(t, policy.ActionBlock, res.Action, "a DENY on an extra NuGet index must match the lowercased request name")
+	assert.Equal(t, policy.OverrideKindDeny, res.OverrideKind)
+}
+
+func TestEngine_HasOverride_NamespacedPyPINonCanonicalRequest_Matches(t *testing.T) {
+	db := setupTestDB(t)
+	projectID := insertTestProject(t, db, "acme")
+	id := insertTestOverride(t, db, "pypi__corp", "foo-bar", "", "package", "allow", &projectID)
+	engine := policy.NewEngine(policy.EngineConfig{}, db)
+
+	got, ok := engine.HasOverride(withProject(context.Background(), projectID, "acme"), "pypi__corp", "Foo_Bar", "")
+	assert.True(t, ok, "PEP 503 applies on an extra PyPI index too")
+	assert.Equal(t, id, got)
+}
+
+// The cache-hit gate resolves the override from the stored artifact row; a
+// mixed-case NuGet DENY must still win there.
+func TestEngine_LookupOverrideForArtifact_NuGetMixedCaseDeny_Matches(t *testing.T) {
+	db := setupTestDB(t)
+	projectID := insertTestProject(t, db, "acme")
+	denyID := insertTestOverride(t, db, "nuget", "Contoso.Lib", "", "package", "deny", &projectID)
+	_, err := db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES ('nuget:contoso.lib:1.0.0', 'nuget', 'contoso.lib', '1.0.0', '', 'x', 1, ?, ?, '/x')`, time.Now().UTC(), time.Now().UTC())
+	require.NoError(t, err)
+	engine := policy.NewEngine(policy.EngineConfig{}, db)
+
+	hit, ok := engine.LookupOverrideForArtifact(withProject(context.Background(), projectID, "acme"), "nuget:contoso.lib:1.0.0")
+	require.True(t, ok)
+	assert.Equal(t, policy.OverrideKindDeny, hit.Kind)
+	assert.Equal(t, denyID, hit.ID)
 }

@@ -261,11 +261,12 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 
 // OverrideNameColumn returns the SQL expression for policy_overrides.name to
 // compare against a scanner.CanonicalPackageName-normalised name. NuGet ids
-// are case-insensitive, so it compares LOWER(name): rows written before
+// are case-insensitive (also on an extra index, `nuget__<index>`), so it
+// compares LOWER(name): rows written before
 // override names were normalised on every write path keep matching. Other
 // ecosystems compare the column as is.
 func OverrideNameColumn(ecosystem scanner.Ecosystem) string {
-	if ecosystem == scanner.EcosystemNuGet {
+	if scanner.BaseEcosystem(ecosystem) == scanner.EcosystemNuGet {
 		return "LOWER(name)"
 	}
 	return "name"

@@ -21,8 +21,12 @@ var pypiNameSeparatorRe = regexp.MustCompile(`[-_.]+`)
 // the client actually sends, silently re-opening dependency-confusion (the very
 // thing `packages` scoping exists to prevent). See issue #32 security review.
 // Other ecosystems: returned unchanged.
+//
+// A namespaced ecosystem of an extra upstream index (`nuget__corp`,
+// `pypi__corp`, see adapter.NamespacedEcosystem) follows the rules of its base
+// ecosystem.
 func CanonicalPackageName(eco Ecosystem, name string) string {
-	switch eco {
+	switch BaseEcosystem(eco) {
 	case EcosystemPyPI:
 		return strings.ToLower(pypiNameSeparatorRe.ReplaceAllString(name, "-"))
 	case EcosystemNuGet:
@@ -30,4 +34,15 @@ func CanonicalPackageName(eco Ecosystem, name string) string {
 	default:
 		return name
 	}
+}
+
+// BaseEcosystem strips the `__<index>` suffix of a namespaced ecosystem
+// (adapter.NamespacedEcosystem): `nuget__corp` → `nuget`. A bare ecosystem is
+// returned unchanged. Index names never contain "__", so the first
+// separator is the boundary.
+func BaseEcosystem(eco Ecosystem) Ecosystem {
+	if base, _, ok := strings.Cut(string(eco), "__"); ok {
+		return Ecosystem(base)
+	}
+	return eco
 }
