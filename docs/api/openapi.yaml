@@ -789,7 +789,8 @@ paths:
                   type: string
                   description: |
                     Human-readable label for the key. Surrounding whitespace is
-                    trimmed; the result must be 1-255 bytes long.
+                    trimmed; the result must be 1-255 bytes long and contain no
+                    control characters.
                   example: ci-pipeline
                 scopes:
                   type: array
@@ -809,7 +810,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/APIKeyCreateResponse"
         "400":
-          description: Invalid request (missing or blank name, name too long, or invalid scope)
+          description: Invalid request (missing or blank name, name too long or with control characters, or invalid scope)
         "403":
           description: Missing keys:manage scope, or attempt to grant a scope the caller does not hold
 
@@ -847,6 +848,11 @@ paths:
         Only scopes being *added* must be held by the caller; scopes the key already
         has may be kept, and any scope may be removed. Revoked keys cannot be edited.
 
+        `scopes` replaces the whole list, so a client that shows the current scopes and
+        lets a user change them should send those scopes as `expected_scopes`. If the key
+        was changed elsewhere since, the request fails with 409 instead of silently
+        restoring or dropping scopes.
+
         Each effective change writes one audit entry: `api_key_scope_changed` when the
         scopes changed, otherwise `api_key_renamed`. A request that changes nothing
         returns 200 and writes none.
@@ -874,8 +880,10 @@ paths:
                 $ref: "#/components/schemas/APIKey"
         "400":
           description: |
-            Invalid key id or JSON, unknown field, no field to change, blank or
-            over-long name, empty scope list, or unknown scope
+            Invalid key id or JSON, data after the JSON object, unknown field, neither
+            `name` nor `scopes` present, invalid name (blank, over-long or with control
+            characters), or an empty list or unknown scope in `scopes` or
+            `expected_scopes`
           content:
             application/json:
               schema:
@@ -901,7 +909,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: The key is revoked, or was revoked or changed while being edited
+          description: |
+            The key is revoked, its scopes differ from `expected_scopes`, or it was
+            revoked or changed while the request was processed
           content:
             application/json:
               schema:
@@ -1985,14 +1995,14 @@ components:
       type: object
       additionalProperties: false
       description: |
-        Fields to change; at least one is required. An omitted or null field is left
-        unchanged.
+        Fields to change; at least one of `name` and `scopes` is required. An omitted or
+        null field is left unchanged.
       properties:
         name:
           type: [string, "null"]
           description: |
             New label. Surrounding whitespace is trimmed; the result must be 1-255
-            bytes long.
+            bytes long and contain no control characters.
           example: ci-pipeline-main
         scopes:
           type: [array, "null"]
@@ -2002,6 +2012,15 @@ components:
             rejected; unlike on create, it does not default to `proxy:fetch`.
             Duplicates are removed and the canonical order is applied.
           example: ["proxy:fetch", "scan:upload"]
+        expected_scopes:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/APIKeyScope" }
+          description: |
+            Optional precondition: the scopes the client believes the key has now (a
+            legacy empty value counts as `proxy:fetch`). Compared as a set; a mismatch
+            returns 409 and changes nothing. It never grants a scope and is not a change
+            by itself. When omitted or null, no check is made.
+          example: ["proxy:fetch"]
 
     APIKeyCreateResponse:
       type: object

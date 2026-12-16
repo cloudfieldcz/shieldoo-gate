@@ -251,3 +251,23 @@ func TestUpdateAPIKeyWithAudit_WrongOwner_ReturnsNotEditable(t *testing.T) {
 	require.ErrorIs(t, err, ErrAPIKeyNotEditable)
 	assert.Zero(t, countAuditRows(t, db))
 }
+
+// A privilege change must not survive when its audit row cannot be written.
+func TestUpdateAPIKeyWithAudit_AuditInsertFails_RollsBackUpdate(t *testing.T) {
+	db := setupTestDB(t)
+	id, err := db.CreateAPIKey("hash-rollback", "old", "user@example.com")
+	require.NoError(t, err)
+	_, err = db.Exec("ALTER TABLE audit_log RENAME TO audit_log_unavailable")
+	require.NoError(t, err)
+
+	err = db.UpdateAPIKeyWithAudit(context.Background(), APIKeyUpdate{
+		ID: id, OwnerEmail: "user@example.com",
+		OldName: "old", OldScopes: "proxy:fetch", NewName: "new", NewScopes: "admin:write",
+	}, model.AuditEntry{EventType: model.EventAPIKeyScopeChanged})
+	require.ErrorContains(t, err, "writing audit row")
+
+	key, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+	assert.Equal(t, "old", key.Name)
+	assert.Equal(t, "proxy:fetch", key.Scopes)
+}

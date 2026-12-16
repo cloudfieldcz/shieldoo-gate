@@ -361,6 +361,88 @@ func TestUpdateAPIKey_EmptyBody_Returns400(t *testing.T) {
 	assertUpdateRejected400(t, ``, `{}`, `{"name":null,"scopes":null}`, `not json`)
 }
 
+func TestUpdateAPIKey_TrailingData_Returns400(t *testing.T) {
+	assertUpdateRejected400(t, `{"name":"new"}{"name":"other"}`, `{"name":"new"} x`, `{"name":"new"}}`)
+}
+
+func TestUpdateAPIKey_ControlCharInName_Returns400(t *testing.T) {
+	assertUpdateRejected400(t, `{"name":"a\u0000b"}`, `{"name":"a\nb"}`, `{"name":"a\u007fb"}`)
+}
+
+// expected_scopes is only a precondition, so it is not an update by itself.
+func TestUpdateAPIKey_InvalidExpectedScopes_Returns400(t *testing.T) {
+	assertUpdateRejected400(t,
+		`{"expected_scopes":["scan:upload"]}`,
+		`{"name":"new","expected_scopes":[]}`,
+		`{"name":"new","expected_scopes":["nope"]}`)
+}
+
+func TestUpdateAPIKey_StaleExpectedScopes_Returns409(t *testing.T) {
+	for name, tc := range map[string]struct{ current, body string }{
+		// The client still shows admin:write, which was removed elsewhere.
+		"removed elsewhere": {"proxy:fetch", `{"scopes":["proxy:fetch","scan:upload","admin:write"],"expected_scopes":["proxy:fetch","admin:write"]}`},
+		// The client does not know about keys:manage, which was added elsewhere.
+		"added elsewhere": {"proxy:fetch,keys:manage", `{"scopes":["proxy:fetch","scan:upload"],"expected_scopes":["proxy:fetch"]}`},
+		// The requested state already holds, but the client's view was still stale.
+		"would be a no-op": {"proxy:fetch", `{"scopes":["proxy:fetch"],"expected_scopes":["proxy:fetch","admin:write"]}`},
+		"rename only":      {"proxy:fetch", `{"name":"new","expected_scopes":["admin:read"]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, db := setupTestServer(t)
+			id := seedAPIKey(t, db, "h", "ci", tc.current)
+			rec := patchAPIKey(s, itoa(id), tc.body, "alice@example.com", "*")
+			assert.Equal(t, http.StatusConflict, rec.Code)
+			assert.Contains(t, rec.Body.String(), "scopes were changed in the meantime")
+			assertAPIKeyUnchanged(t, db, id, "ci", tc.current)
+		})
+	}
+}
+
+func TestUpdateAPIKey_MatchingExpectedScopes_Returns200(t *testing.T) {
+	for _, current := range []string{"proxy:fetch,admin:read", "admin:read, proxy:fetch"} {
+		s, db := setupTestServer(t)
+		id := seedAPIKey(t, db, "h", "ci", current)
+		rec := patchAPIKey(s, itoa(id), `{"scopes":["scan:upload"],"expected_scopes":["admin:read","proxy:fetch","admin:read"]}`, "alice@example.com", "*")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		key, err := db.GetAPIKey(id)
+		require.NoError(t, err)
+		assert.Equal(t, "scan:upload", key.Scopes)
+	}
+}
+
+func TestUpdateAPIKey_ExpectedScopesLegacyEmpty_MatchesProxyFetch(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, "h", "ci", "")
+	rec := patchAPIKey(s, itoa(id), `{"scopes":["proxy:fetch","scan:upload"],"expected_scopes":["proxy:fetch"]}`, "alice@example.com", "*")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// Without the precondition the last write wins, as before it existed.
+func TestUpdateAPIKey_OmittedExpectedScopes_ReplacesScopes(t *testing.T) {
+	for _, body := range []string{`{"scopes":["scan:upload"]}`, `{"scopes":["scan:upload"],"expected_scopes":null}`} {
+		s, db := setupTestServer(t)
+		id := seedAPIKey(t, db, "h", "ci", "proxy:fetch,admin:read")
+		rec := patchAPIKey(s, itoa(id), body, "alice@example.com", "*")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		key, err := db.GetAPIKey(id)
+		require.NoError(t, err)
+		assert.Equal(t, "scan:upload", key.Scopes)
+	}
+}
+
+// Claiming a scope in expected_scopes must not exempt it from the subset rule.
+func TestUpdateAPIKey_ExpectedScopes_NeverGrant(t *testing.T) {
+	s, db := setupTestServer(t)
+	id := seedAPIKey(t, db, "h", "ci", "proxy:fetch")
+	rec := patchAPIKey(s, itoa(id), `{"scopes":["proxy:fetch","scan:upload"],"expected_scopes":["proxy:fetch","scan:upload"]}`,
+		"alice@example.com", model.ScopeAdminWrite, model.ScopeKeysManage)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	rec = patchAPIKey(s, itoa(id), `{"scopes":["proxy:fetch","scan:upload"],"expected_scopes":["proxy:fetch"]}`,
+		"alice@example.com", model.ScopeAdminWrite, model.ScopeKeysManage)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assertAPIKeyUnchanged(t, db, id, "ci", "proxy:fetch")
+}
+
 // An edit must never fall back to the create-time proxy:fetch default.
 func TestUpdateAPIKey_EmptyScopes_Returns400(t *testing.T) {
 	assertUpdateRejected400(t, `{"scopes":[]}`, `{"scopes":["", " "]}`, `{"name":"new","scopes":[]}`)
@@ -544,6 +626,18 @@ func TestCreateAPIKey_WhitespaceName_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
+func TestCreateAPIKey_ControlCharInName_Returns400(t *testing.T) {
+	s, db := setupTestServer(t)
+	req := httptest.NewRequest("POST", "/api/v1/api-keys", strings.NewReader(`{"name":"a\u0000b"}`))
+	req = withScopes(withUser(req, "alice@example.com", "Alice"), "*")
+	rec := httptest.NewRecorder()
+	s.handleCreateAPIKey(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	keys, err := db.ListAPIKeys()
+	require.NoError(t, err)
+	assert.Empty(t, keys)
+}
+
 func TestCreateAPIKey_NameTrimmed_StoresTrimmed(t *testing.T) {
 	s, db := setupTestServer(t)
 	req := httptest.NewRequest("POST", "/api/v1/api-keys", strings.NewReader(`{"name":"  ci  "}`))
@@ -568,7 +662,7 @@ func TestNormalizeAPIKeyName_Inputs_TrimmedOrRejected(t *testing.T) {
 	require.NoError(t, err, "the limit applies after trimming")
 	assert.Len(t, name, 255)
 
-	for _, bad := range []string{"", "  ", strings.Repeat("a", 256), strings.Repeat("ž", 128)} {
+	for _, bad := range []string{"", "  ", strings.Repeat("a", 256), strings.Repeat("ž", 128), "a\x00b", "a\tb", "a\u0085b"} {
 		_, err = normalizeAPIKeyName(bad)
 		assert.Error(t, err, "%q", bad)
 	}

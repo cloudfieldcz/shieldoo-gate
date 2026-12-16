@@ -103,6 +103,13 @@ An empty scope list is rejected rather than defaulted to `proxy:fetch`, and revo
 cannot be edited. The change and its audit row (`api_key_scope_changed` or
 `api_key_renamed`) commit in one transaction, so a privilege change cannot go unrecorded.
 
+Because `scopes` replaces the whole list, an edit based on an outdated view could restore a
+scope that was removed elsewhere, and the subset rule would not stop an operator, who holds
+every scope. The optional `expected_scopes` field is a precondition for this: if it differs
+from the key's current effective scopes, the request fails with 409. It is only compared,
+never granted, and the admin UI always sends it with `scopes`. It is optional so that
+scripts can still set an absolute scope list.
+
 ### 9. Audit fail-closed for super-token use (MEDIUM)
 
 Both auth paths previously ignored the `super_token_used` audit-write error. They now fail

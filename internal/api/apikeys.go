@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
@@ -37,10 +39,13 @@ type apiKeyCreateRequest struct {
 }
 
 // apiKeyUpdateRequest is the JSON body for PATCH /api/v1/api-keys/{id}.
-// A nil field (omitted or null) leaves the stored value unchanged.
+// A nil Name or Scopes (omitted or null) leaves the stored value unchanged.
 type apiKeyUpdateRequest struct {
 	Name   *string   `json:"name"`
 	Scopes *[]string `json:"scopes"`
+	// ExpectedScopes is an optional precondition: the effective scopes the client
+	// based its edit on. It is only ever compared, never stored or granted.
+	ExpectedScopes *[]string `json:"expected_scopes"`
 }
 
 // apiKeyCreateResponse is the JSON response for POST /api/v1/api-keys.
@@ -122,7 +127,9 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-// normalizeAPIKeyName trims the name and rejects an empty or over-long result.
+// normalizeAPIKeyName trims the name and rejects a result that is empty, over-long or
+// contains control characters (PostgreSQL cannot store NUL, and the others would
+// garble lists and audit output).
 func normalizeAPIKeyName(raw string) (string, error) {
 	name := strings.TrimSpace(raw)
 	if name == "" {
@@ -130,6 +137,9 @@ func normalizeAPIKeyName(raw string) (string, error) {
 	}
 	if len(name) > apiKeyNameMax {
 		return "", fmt.Errorf("name too long (max %d bytes)", apiKeyNameMax)
+	}
+	if strings.ContainsFunc(name, unicode.IsControl) {
+		return "", errors.New("name must not contain control characters")
 	}
 	return name, nil
 }
@@ -245,6 +255,10 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body: unexpected data after the JSON object")
+		return
+	}
 	if req.Name == nil && req.Scopes == nil {
 		writeError(w, http.StatusBadRequest, "nothing to update: provide name and/or scopes")
 		return
@@ -264,6 +278,19 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(reqScopes) == 0 {
 			writeError(w, http.StatusBadRequest, "at least one scope is required")
+			return
+		}
+	}
+	// A key always has at least one effective scope, so an empty expectation is a client
+	// bug rather than a conflict.
+	var expectedScopes []string
+	if req.ExpectedScopes != nil {
+		if expectedScopes, err = validateScopes(*req.ExpectedScopes); err != nil {
+			writeError(w, http.StatusBadRequest, "expected_scopes: "+err.Error())
+			return
+		}
+		if len(expectedScopes) == 0 {
+			writeError(w, http.StatusBadRequest, "expected_scopes: at least one scope is required")
 			return
 		}
 	}
@@ -287,6 +314,18 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Comparisons use effective scopes, so a legacy empty column counts as proxy:fetch.
+	oldScopes := model.ScopeList(key.Scopes)
+
+	// The UPDATE below only guards this handler's own read-to-write window. Clients send
+	// expected_scopes to also detect a change made since they loaded the key; without it
+	// a stale page would restore scopes removed elsewhere or drop ones added elsewhere.
+	if req.ExpectedScopes != nil &&
+		len(scopesNotIn(expectedScopes, oldScopes))+len(scopesNotIn(oldScopes, expectedScopes)) > 0 {
+		writeError(w, http.StatusConflict, "the key's scopes were changed in the meantime; reload and try again")
+		return
+	}
+
 	upd := config.APIKeyUpdate{
 		ID: id, OwnerEmail: user.Email,
 		OldName: key.Name, OldScopes: key.Scopes,
@@ -295,9 +334,7 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 	if req.Name != nil {
 		upd.NewName = reqName
 	}
-	// Compare effective scopes, so a legacy empty column (= proxy:fetch) is only
-	// rewritten when the key's real permissions change.
-	oldScopes := model.ScopeList(key.Scopes)
+	// The scopes column is only rewritten when the key's effective permissions change.
 	newScopes := oldScopes
 	added, removed := []string{}, []string{}
 	if req.Scopes != nil {
