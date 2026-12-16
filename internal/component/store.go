@@ -369,6 +369,15 @@ const ignoreColumns = `id, component_id, cve_id, package_name,
 // Uses RETURNING id for Postgres compatibility (lib/pq doesn't support
 // LastInsertId; modern SQLite ≥3.35 supports RETURNING).
 func (s *Store) CreateIgnore(ctx context.Context, ig *Ignore) (*Ignore, error) {
+	// expires_at is always persisted in UTC. On SQLite the column is TEXT and every
+	// active-ignore comparison binds a UTC "now", so a value kept with the client's
+	// offset (RFC3339 "+14:00") would compare lexically wrong and keep suppressing for
+	// up to 14 h past real expiry (or expire early for negative offsets).
+	var expiresAt *time.Time
+	if ig.ExpiresAt != nil {
+		utc := ig.ExpiresAt.UTC()
+		expiresAt = &utc
+	}
 	var id int64
 	err := s.db.QueryRowxContext(ctx,
 		`INSERT INTO cve_ignores
@@ -378,7 +387,7 @@ func (s *Store) CreateIgnore(ctx context.Context, ig *Ignore) (*Ignore, error) {
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 RETURNING id`,
 		ig.ComponentID, ig.CVEID, ig.PackageName, nullIfEmpty(ig.PackageVersion), ig.Reason,
-		ig.AIDraftAccepted, ig.ExpiresAt, ig.CreatedAgainstRunID,
+		ig.AIDraftAccepted, expiresAt, ig.CreatedAgainstRunID,
 		ig.CreatedByEmail, time.Now().UTC()).Scan(&id)
 	if err != nil {
 		// Unique-violation surface; both backends carry "UNIQUE" / "duplicate" in error text.
@@ -416,11 +425,13 @@ func (s *Store) RevokeIgnore(ctx context.Context, id int64, byEmail string) erro
 const IgnoreExpirySystemActor = "system:ignore-expiry"
 
 // ActiveIgnorePredicate is the single SQL definition of an active CVE ignore: not
-// revoked and not past expires_at. It takes one bind parameter, the current time.
-// Every query that treats an ignore as in force (scan-time suppression, critical
-// notifications, ignore lists, project exceptions) MUST use it, so an ignore that
-// crossed expires_at stops suppressing at once rather than at the next hourly
-// expiry sweep. The optional prefix is the table alias including the dot ("ci.").
+// revoked and not past expires_at. It takes one bind parameter, the current time in
+// UTC (expires_at is stored in UTC; on SQLite the comparison is textual). Every query
+// that treats an ignore as in force (scan-time suppression, critical notifications,
+// ignore lists, project exceptions) MUST use it, so an ignore that crossed expires_at
+// stops suppressing new scans and notifications immediately. The suppression already
+// stamped on the latest run is cleared by the hourly expiry sweep (ExpireDue). The
+// optional prefix is the table alias including the dot ("ci.").
 func ActiveIgnorePredicate(prefix string) string {
 	return prefix + "revoked_at IS NULL AND (" + prefix + "expires_at IS NULL OR " + prefix + "expires_at > ?)"
 }
@@ -449,7 +460,7 @@ func (s *Store) ListExpiredIgnores(ctx context.Context, now time.Time) ([]*Ignor
 	rows := []Ignore{}
 	err := s.db.SelectContext(ctx, &rows,
 		`SELECT `+ignoreColumns+` FROM cve_ignores
-		 WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`, now)
+		 WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`, now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -465,6 +476,7 @@ func (s *Store) ListExpiredIgnores(ctx context.Context, now time.Time) ([]*Ignor
 // sweeps (several replicas, or Create racing the watcher) revoke a row once: only the
 // caller that gets true owns the follow-up (suppression clear, audit row).
 func (s *Store) ExpireIgnore(ctx context.Context, id int64, now time.Time) (bool, error) {
+	now = now.UTC()
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE cve_ignores SET revoked_at = ?, revoked_by_email = ?
 		 WHERE id = ? AND revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`,

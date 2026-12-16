@@ -168,3 +168,50 @@ func TestIgnoreService_Create_ExpiredUnsweptIgnore_Succeeds(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, prev.RevokedAt)
 }
+
+// On SQLite expires_at is TEXT and compared lexically with a UTC "now". An ignore
+// submitted with a +14:00 offset must still stop suppressing at its real instant.
+func TestFindActiveIgnoresForRun_NonUTCOffsetExpiredIgnore_Excluded(t *testing.T) {
+	db := newTestDB(t)
+	store := component.NewStore(db)
+	ctx := context.Background()
+
+	componentID, runID, _ := seedRunWithFindings(t, db, "api", "CVE-2026-1111", "urllib3", "1.26.0")
+	kiritimati := time.FixedZone("+14", 14*3600)
+	past := time.Now().Add(-time.Hour).In(kiritimati)
+	createIgnoreExpiring(t, store, componentID, "CVE-2026-1111", "urllib3", &past)
+
+	mapping, err := store.FindActiveIgnoresForRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Empty(t, mapping, "an ignore one hour past expiry must not suppress, whatever offset it was written with")
+}
+
+// A negative offset must not expire an ignore early either.
+func TestFindActiveIgnoresForRun_NegativeOffsetLiveIgnore_Included(t *testing.T) {
+	db := newTestDB(t)
+	store := component.NewStore(db)
+	ctx := context.Background()
+
+	componentID, runID, _ := seedRunWithFindings(t, db, "api", "CVE-2026-1111", "urllib3", "1.26.0")
+	future := time.Now().Add(time.Hour).In(time.FixedZone("-12", -12*3600))
+	createIgnoreExpiring(t, store, componentID, "CVE-2026-1111", "urllib3", &future)
+
+	mapping, err := store.FindActiveIgnoresForRun(ctx, runID)
+	require.NoError(t, err)
+	assert.Len(t, mapping, 1)
+}
+
+func TestIgnoreService_Create_NonUTCExpiry_StoredAsUTC(t *testing.T) {
+	db := newTestDB(t)
+	store := component.NewStore(db)
+	svc := component.NewIgnoreService(component.IgnoreServiceConfig{}, store, nil)
+
+	componentID, _, _ := seedRunWithFindings(t, db, "api", "CVE-2026-1111", "urllib3", "1.26.0")
+	exp := time.Now().Add(48 * time.Hour).In(time.FixedZone("+14", 14*3600))
+	ig, err := svc.Create(context.Background(), componentID, "CVE-2026-1111", "urllib3", "", "temporary", &exp, false, "ops@example.com", 0)
+	require.NoError(t, err)
+
+	var raw string
+	require.NoError(t, db.Get(&raw, `SELECT CAST(expires_at AS TEXT) FROM cve_ignores WHERE id = ?`, ig.ID))
+	assert.Contains(t, raw, "+00:00", "expires_at must be persisted in UTC")
+}

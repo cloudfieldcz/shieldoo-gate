@@ -26,6 +26,7 @@ type dataMigration struct {
 var dataMigrations = []dataMigration{
 	{name: "024_pypi_canonical_names", fn: migratePyPICanonicalNames},
 	{name: "025_override_canonical_names", fn: migrateOverrideCanonicalNames},
+	{name: "026_cve_ignore_expiry_utc", fn: migrateCVEIgnoreExpiryUTC},
 }
 
 // runDataMigrations applies any pending Go-level data migrations. Tracked in
@@ -403,5 +404,49 @@ func migrateOverrideCanonicalNames(ctx context.Context, db *sqlx.DB) error {
 	}
 	log.Info().Int("renamed", len(renames)).Int("revoked_duplicates", revoked).
 		Msg("policy override canonical-name migration done")
+	return nil
+}
+
+// migrateCVEIgnoreExpiryUTC rewrites cve_ignores.expires_at to UTC on SQLite.
+// Before issue #394 the API stored the client's RFC3339 offset verbatim
+// ("... +14:00"), and SQLite compares the TEXT column lexically against a UTC
+// "now", so such an ignore stayed active for up to 14 h past its real expiry
+// (or expired early with a negative offset). The instant is preserved; only
+// the representation changes. PostgreSQL stores TIMESTAMPTZ and compares
+// instants, so this is a no-op there. Idempotent.
+func migrateCVEIgnoreExpiryUTC(ctx context.Context, db *sqlx.DB) error {
+	if db.DriverName() != "sqlite3" {
+		return nil
+	}
+	type row struct {
+		ID        int64        `db:"id"`
+		ExpiresAt sql.NullTime `db:"expires_at"`
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var rows []row
+	if err := tx.SelectContext(ctx, &rows,
+		`SELECT id, expires_at FROM cve_ignores WHERE expires_at IS NOT NULL`); err != nil {
+		return fmt.Errorf("listing cve_ignores: %w", err)
+	}
+	for _, r := range rows {
+		if !r.ExpiresAt.Valid {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE cve_ignores SET expires_at = ? WHERE id = ?`,
+			r.ExpiresAt.Time.UTC(), r.ID); err != nil {
+			return fmt.Errorf("rewriting cve_ignores %d expires_at: %w", r.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	if len(rows) > 0 {
+		log.Info().Int("rows", len(rows)).Msg("data migration 026: cve_ignores.expires_at normalised to UTC")
+	}
 	return nil
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
@@ -189,17 +191,29 @@ func (s *ignoreServiceImpl) ExpireDue(ctx context.Context, now time.Time) (int, 
 			continue
 		}
 		expired++
-		if latestID, err := s.store.LatestDoneRunID(ctx, ig.ComponentID); err == nil {
-			_ = s.store.ClearSuppression(ctx, ig.ID, latestID)
+		// The revoke above is the security-relevant step and already committed; the
+		// follow-ups are best effort but must not fail silently.
+		latestID, err := s.store.LatestDoneRunID(ctx, ig.ComponentID)
+		switch {
+		case err == nil:
+			if err := s.store.ClearSuppression(ctx, ig.ID, latestID); err != nil {
+				log.Warn().Err(err).Int64("ignore_id", ig.ID).Int64("run_id", latestID).
+					Msg("ignore expiry: clearing suppression on latest run")
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			log.Warn().Err(err).Int64("ignore_id", ig.ID).Int64("component_id", ig.ComponentID).
+				Msg("ignore expiry: looking up latest done run")
 		}
 		if s.audit != nil {
-			_ = s.audit.WriteVulnEvent(ctx, model.AuditEntry{
+			if err := s.audit.WriteVulnEvent(ctx, model.AuditEntry{
 				EventType:   model.EventIgnoreExpired,
 				ComponentID: ptrInt64(ig.ComponentID),
 				IgnoreID:    ptrInt64(ig.ID),
 				UserEmail:   IgnoreExpirySystemActor,
 				Reason:      fmt.Sprintf("ignore expired: %s on %s", ig.CVEID, ig.PackageName),
-			})
+			}); err != nil {
+				log.Warn().Err(err).Int64("ignore_id", ig.ID).Msg("ignore expiry: writing ignore_expired audit row")
+			}
 		}
 	}
 	return expired, nil
