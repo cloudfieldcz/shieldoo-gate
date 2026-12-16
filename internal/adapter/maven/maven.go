@@ -359,7 +359,7 @@ func (a *MavenAdapter) handleTyposquatPreScan(w http.ResponseWriter, r *http.Req
 
 	// Detached audit context — the request may cancel mid-flight but audit
 	// writes must still land. Mirrors policy.hasDBOverride rationale.
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	// Active policy override allows the request through.

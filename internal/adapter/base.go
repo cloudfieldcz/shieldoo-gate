@@ -474,6 +474,16 @@ func WriteAuditLogCtx(ctx context.Context, db *config.GateDB, entry model.AuditE
 	return WriteAuditLog(db, entry)
 }
 
+// DetachedAuditContext returns a context for writing audit rows after the
+// response may already have been sent: it is NOT cancelled when parent is
+// (client disconnects must not drop audit rows) but keeps every request-scoped
+// value of parent — most importantly the resolved project, so
+// WriteAuditLogCtx still stamps project_id. The returned context has its own
+// timeout; callers must call the returned cancel func.
+func DetachedAuditContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), timeout)
+}
+
 // isLicenseReason returns true when the reason string came from the license
 // policy evaluator (e.g. `license "GPL-3.0-only" blocked by …`). Kept as a
 // prefix match — the evaluator emits a stable shape, no need for regex.

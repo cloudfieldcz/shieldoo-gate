@@ -417,7 +417,7 @@ func (a *GoModAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, 
 
 	artifactID := fmt.Sprintf("%s:%s:%s", string(scanner.EcosystemGo), modulePath, adapter.TyposquatPlaceholderVersion)
 
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	if a.policyEngine != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
@@ -540,4 +541,18 @@ func TestWriteSBOMForResults_NilWriter_NoOp(t *testing.T) {
 	results := []scanner.ScanResult{{SBOMContent: []byte("x"), SBOMFormat: "cyclonedx-json"}}
 	err := adapter.WriteSBOMForResults(context.Background(), "pypi:x:1", results)
 	require.NoError(t, err, "no configured writer must be a silent no-op")
+}
+
+func TestDetachedAuditContext_CancelledParent_KeepsProjectAndStaysAlive(t *testing.T) {
+	parent, cancel := context.WithCancel(project.WithContext(context.Background(), &project.Project{ID: 42, Label: "team-a"}))
+	ctx, auditCancel := adapter.DetachedAuditContext(parent, 5*time.Second)
+	defer auditCancel()
+	cancel()
+
+	require.NoError(t, ctx.Err(), "audit context must not inherit parent cancellation")
+	p := project.FromContext(ctx)
+	require.NotNil(t, p, "audit context must carry the request project")
+	assert.Equal(t, int64(42), p.ID)
+	_, hasDeadline := ctx.Deadline()
+	assert.True(t, hasDeadline, "audit context must have its own timeout")
 }

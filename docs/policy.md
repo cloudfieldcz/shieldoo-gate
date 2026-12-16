@@ -337,7 +337,7 @@ Override list responses carry `components`: the enabled components **of the over
 
 **Duplicate rows (#389).** Before migration 041 the list could show the same package twice, for example `python-jose`: migration 036 copied a global `manual release` row into the project and kept the global row, and the list had no project column, so both rows looked the same. Migration 041 revokes the global row. The active list now shows one row per project, labelled with the project.
 
-**Typosquat block release.** The typosquat pre-scan persists name-only blocks (e.g. npm metadata fetches) with `version="*"` because no version is known at metadata-fetch time. Releasing such an artifact creates a **package-scoped** project override (covers all versions). The pre-scan path consults overrides via `engine.go:HasOverride()` before blocking, so a future request from the same project for the same package will pass through to upstream.
+**Typosquat block release.** The typosquat pre-scan persists name-only blocks (e.g. npm metadata fetches) with `version="*"` because no version is known at metadata-fetch time. Releasing such an artifact creates a **package-scoped** project override (covers all versions). The pre-scan path consults overrides via `engine.go:HasOverride()` before blocking, so a future request from the same project for the same package will pass through to upstream. Both audit rows the pre-scan writes — `BLOCKED` and the `SERVED` row with `override_id` when an override lets the name through — carry the requesting project's `project_id`; they are written on a context detached from request cancellation (`adapter.DetachedAuditContext`) that keeps the request's project.
 
 ### Deduplication
 

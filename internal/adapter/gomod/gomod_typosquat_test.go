@@ -1,6 +1,7 @@
 package gomod_test
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -242,6 +243,44 @@ func TestGoModAdapter_TyposquatOverride_PackageScopeOverride(t *testing.T) {
 	).Scan(&metadataJSON)
 	require.NoError(t, err)
 	assert.Contains(t, metadataJSON, fmt.Sprintf(`"override_id":%d`, overrideID))
+
+	var auditProjectID sql.NullInt64
+	require.NoError(t, db.QueryRow(
+		`SELECT project_id FROM audit_log
+		  WHERE artifact_id = ? AND event_type = 'SERVED' AND reason = 'typosquat pre-scan overridden'
+		  ORDER BY id DESC LIMIT 1`,
+		"go:github.com/spf13/vipper:*",
+	).Scan(&auditProjectID))
+	require.True(t, auditProjectID.Valid, "override SERVED audit row must carry the request project")
+	assert.Equal(t, projID, auditProjectID.Int64)
+}
+
+// TestGoModAdapter_TyposquatBlock_AuditRowCarriesProject verifies the BLOCKED
+// audit row written by the typosquat pre-scan keeps the request's project even
+// though it is written on a context detached from request cancellation.
+func TestGoModAdapter_TyposquatBlock_AuditRowCarriesProject(t *testing.T) {
+	a, _, db := setupTestGoModOverrideAware(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("upstream must not be reached for blocked typosquat")
+	})
+
+	projRes, err := db.Exec(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled)
+		VALUES ('typo-block', '', '', ?, 'test', 1)`, time.Now().UTC())
+	require.NoError(t, err)
+	projID, _ := projRes.LastInsertId()
+
+	req := httptest.NewRequest(http.MethodGet, "/github.com/spf13/vipper/@v/v1.0.0.zip", nil)
+	req = req.WithContext(project.WithContext(req.Context(), &project.Project{ID: projID, Label: "typo-block"}))
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, req)
+	require.Equal(t, http.StatusGone, w.Code)
+
+	var auditProjectID sql.NullInt64
+	require.NoError(t, db.QueryRow(
+		`SELECT project_id FROM audit_log WHERE artifact_id = ? AND event_type = 'BLOCKED' ORDER BY id DESC LIMIT 1`,
+		"go:github.com/spf13/vipper:*",
+	).Scan(&auditProjectID))
+	require.True(t, auditProjectID.Valid, "typosquat BLOCKED audit row must carry the request project")
+	assert.Equal(t, projID, auditProjectID.Int64)
 }
 
 // TestGoModAdapter_LegitimateModule_NotBlocked is the positive control:

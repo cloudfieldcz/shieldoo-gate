@@ -776,7 +776,7 @@ func (a *NPMAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, pk
 
 	// Detached audit context — the request may be canceled (slow client) but
 	// audit-log writes must still land. Mirrors policy.hasDBOverride rationale.
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	// Active policy override allows the request through.
