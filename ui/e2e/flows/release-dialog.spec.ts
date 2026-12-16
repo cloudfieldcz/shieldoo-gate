@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test'
 
 // Per-project release from the artifact detail panel (ADR-023). The dialog needs
 // a project, sends the typed reason (or "manual release" when empty), and shows
-// the server's 409 hard_quarantine as a message. Quarantined artifacts cannot be
+// the server's 409 hard_quarantine and 409 project_deny_override as messages. Quarantined artifacts cannot be
 // produced through the deterministic test gate's open API, so the artifact,
 // project and release endpoints are mocked with page.route. Server behaviour
 // (project required, 409 on hard quarantine, reason stored) is covered by the
@@ -64,8 +64,8 @@ async function mockGate(page: Page): Promise<MockServer> {
     }
     if (path === `/api/v1/artifacts/${ARTIFACT_ID}/release` && req.method() === 'POST') {
       server.releases.push(req.postDataJSON())
-      // A 409 means the artifact became hard-quarantined meanwhile.
-      if (server.releaseReply.status === 409) server.reason = 'threat feed: known malicious'
+      // A 409 hard_quarantine means the artifact became hard-quarantined meanwhile.
+      if ((server.releaseReply.json as { error?: string }).error === 'hard_quarantine') server.reason = 'threat feed: known malicious'
       return route.fulfill(server.releaseReply)
     }
     if (path === `/api/v1/artifacts/${ARTIFACT_ID}/licenses`) {
@@ -158,6 +158,34 @@ test('409 hard_quarantine is shown in the dialog', async ({ page }) => {
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(page.getByText('hard', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Release' })).toHaveCount(0)
+})
+
+test('409 project_deny_override is shown in the dialog', async ({ page }) => {
+  const server = await mockGate(page)
+  server.releaseReply = {
+    status: 409,
+    json: {
+      error: 'project_deny_override',
+      message: 'project 8 has an active DENY override #5 for this artifact; DENY wins over a release, revoke the DENY override first',
+      deny_override_id: 5,
+    },
+  }
+  await openPanel(page)
+  await page.getByRole('button', { name: 'Release' }).click()
+
+  const dialog = page.getByRole('dialog', { name: 'Release for a project' })
+  await dialog.getByLabel('Project').selectOption('8')
+  await dialog.getByRole('button', { name: 'Release' }).click()
+
+  await expect(dialog.getByRole('alert')).toContainText('active deny override')
+  await expect(dialog.getByRole('alert')).toContainText('Revoke the deny override')
+  await expect(dialog).toBeVisible()
+  expect(server.releases).toEqual([{ project_id: 8, reason: 'manual release' }])
+
+  // The quarantine is still soft: the panel keeps offering Release.
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page.getByText('soft', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Release' })).toBeVisible()
 })
 
 test('hard quarantine offers no Release button', async ({ page }) => {

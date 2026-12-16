@@ -400,7 +400,9 @@ paths:
 
         A hard quarantine (any reason without the `soft quarantine: ` marker, for example
         integrity, tag mutability, sandbox, manual, threat feed, or an empty reason) cannot
-        be released; the endpoint returns 409.
+        be released; the endpoint returns 409 `hard_quarantine`. If the project has an
+        active DENY override for the artifact, the release would not take effect (DENY wins),
+        so the endpoint returns 409 `project_deny_override`.
 
         Artifact IDs may need URL encoding when they contain special characters: `%2A` for
         the trailing `*` (typosquat synthetic rows), and `%2F` for slashes inside gomod
@@ -456,28 +458,47 @@ paths:
           description: Unknown artifact or project
           $ref: "#/components/responses/NotFound"
         "503":
-          description: The status read failed; no override is created
+          description: The status or override read failed; no override is created
         "409":
-          description: The artifact is under a hard quarantine. No override lifts it.
+          description: |
+            The release cannot take effect; no override is created.
+            - `hard_quarantine`: the artifact is under a hard quarantine. No override lifts it.
+            - `project_deny_override`: the chosen project has an active DENY override for the
+              artifact (version- or package-scoped). DENY wins over ALLOW, so revoke the DENY
+              override first.
           content:
             application/json:
               schema:
-                type: object
-                required: [error, reason, next_action]
-                properties:
-                  error:
-                    type: string
-                    example: hard_quarantine
-                  reason:
-                    type: string
-                    example: "manual quarantine via API"
-                  next_action:
-                    type: object
-                    required: [hint]
+                oneOf:
+                  - type: object
+                    required: [error, reason, next_action]
                     properties:
-                      hint:
+                      error:
                         type: string
-                        example: a hard quarantine blocks every project and cannot be released or rescanned; delete the artifact to re-fetch it
+                        enum: [hard_quarantine]
+                      reason:
+                        type: string
+                        example: "manual quarantine via API"
+                      next_action:
+                        type: object
+                        required: [hint]
+                        properties:
+                          hint:
+                            type: string
+                            example: a hard quarantine blocks every project and cannot be released or rescanned; delete the artifact to re-fetch it
+                  - type: object
+                    required: [error, message, deny_override_id]
+                    properties:
+                      error:
+                        type: string
+                        enum: [project_deny_override]
+                      message:
+                        type: string
+                        example: "project 3 has an active DENY override #12 for this artifact; DENY wins over a release, revoke the DENY override first"
+                      deny_override_id:
+                        type: integer
+                        format: int64
+                        example: 12
 
   /api/v1/audit:
     get:

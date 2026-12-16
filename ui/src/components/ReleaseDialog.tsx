@@ -20,7 +20,13 @@ const DEFAULT_RELEASE_REASON = 'manual release'
 function releaseErrorMessage(e: unknown): string {
   if (axios.isAxiosError(e)) {
     const status = e.response?.status
-    const data = e.response?.data as { error?: string; next_action?: { hint?: string } } | undefined
+    const data = e.response?.data as { error?: string; message?: string; next_action?: { hint?: string } } | undefined
+    if (status === 409 && data?.error === 'project_deny_override') {
+      return (
+        'This project has an active deny override for this artifact. A deny override wins over a release, ' +
+        'so the artifact would stay blocked. Revoke the deny override in the project first.'
+      )
+    }
     if (status === 409 && data?.error === 'hard_quarantine') {
       return (
         'This artifact is under a hard quarantine. A hard quarantine blocks every project and cannot be released. ' +
@@ -62,9 +68,9 @@ export default function ReleaseDialog({ artifact, usedByProjects = [], onClose, 
       }),
     onSuccess: onReleased,
     onError: (e) => {
-      // A 409 means the status changed to a hard quarantine since the panel
+      // A 409 hard_quarantine means the status changed since the panel
       // loaded: refresh it so it stops offering Release.
-      if (axios.isAxiosError(e) && e.response?.status === 409) {
+      if (axios.isAxiosError(e) && e.response?.status === 409 && e.response.data?.error === 'hard_quarantine') {
         void qc.invalidateQueries({ queryKey: ['artifact-detail', artifact.id] })
         void qc.invalidateQueries({ queryKey: ['artifacts'] })
       }

@@ -803,6 +803,31 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	// DENY beats ALLOW within a project (ADR-023): an ALLOW override behind an
+	// active DENY would not release anything, so refuse instead of reporting
+	// a release that does not take effect.
+	var denyID int64
+	err = tx.QueryRowContext(r.Context(),
+		`SELECT id FROM policy_overrides
+		  WHERE project_id = ? AND ecosystem = ? AND name = ? AND kind = 'deny' AND revoked = FALSE
+		    AND (expires_at IS NULL OR expires_at > ?)
+		    AND (scope = 'package' OR (scope = 'version' AND version = ?))
+		  ORDER BY created_at DESC, id DESC LIMIT 1`,
+		body.ProjectID, artEcosystem, artName, now, artVersion,
+	).Scan(&denyID)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":            "project_deny_override",
+			"message":          fmt.Sprintf("project %d has an active DENY override #%d for this artifact; DENY wins over a release, revoke the DENY override first", body.ProjectID, denyID),
+			"deny_override_id": denyID,
+		})
+		return
+	case !errors.Is(err, sql.ErrNoRows):
+		writeError(w, http.StatusServiceUnavailable, "failed to read project overrides")
+		return
+	}
+
 	userEmail := userEmailFromRequest(r)
 	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
 		ProjectID: body.ProjectID, Ecosystem: artEcosystem, Name: artName, Version: overrideVersion,
