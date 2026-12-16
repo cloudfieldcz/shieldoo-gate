@@ -1395,6 +1395,7 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/ProjectOverride" }
+        "400": { description: "`auto_added` is not a boolean" }
         "404": { description: Project not found }
     post:
       summary: Create a per-project policy override (whitelist or blacklist)

@@ -81,12 +81,22 @@ func (s *Server) handleListProjectOverrides(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	autoAdded := false
+	if v := r.URL.Query().Get("auto_added"); v != "" {
+		parsed, perr := strconv.ParseBool(v)
+		if perr != nil {
+			writeError(w, http.StatusBadRequest, "invalid auto_added value: expected a boolean")
+			return
+		}
+		autoAdded = parsed
+	}
+
 	query := `SELECT id, project_id, ecosystem, name, version, scope, kind, reason,
 		        created_by, created_at, expires_at, revoked, revoked_at
 		   FROM policy_overrides
 		  WHERE project_id = ?`
 	args := []any{projectID}
-	if r.URL.Query().Get("auto_added") == "true" {
+	if autoAdded {
 		query += ` AND reason LIKE ? ESCAPE '\'`
 		args = append(args, "%"+escapeLike(AutoAddedOverrideReasonMarker))
 	}

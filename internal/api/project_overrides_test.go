@@ -410,3 +410,14 @@ func TestListProjectOverrides_AutoAddedFilter_ReturnsOnlyMigrationCopies(t *test
 	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &got))
 	assert.Len(t, got.Items, 2, "no filter returns everything")
 }
+
+func TestListProjectOverrides_InvalidAutoAdded_Returns400(t *testing.T) {
+	srv, _, svc := newTestServerWithProjects(t)
+	a := seedProject(t, svc, "acme")
+
+	resp := doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides?auto_added=maybe", a), nil)
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+
+	resp = doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides?auto_added=1", a), nil)
+	assert.Equal(t, http.StatusOK, resp.Code, "ParseBool forms are accepted")
+}
