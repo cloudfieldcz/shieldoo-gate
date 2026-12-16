@@ -155,13 +155,12 @@ Two structural problems made remediation harder than it should be:
   force-purge above — removed from the dpkg DB, so the scanner no longer reports it.
 - Remaining no-upstream-fix OS CVEs (e.g. `ncurses`, `libsqlite3` at the 2026-06-15
   snapshot) are not fixable by `apt upgrade`. They can be suppressed with
-  `cve_ignore` records, but with an important caveat: **ignore expiry is notify-only**
-  — the expiry watcher ([`ignore_expiry.go`](../../internal/scheduler/ignore_expiry.go))
-  emits an `ignore_expired` audit event but does **not** auto-revoke, and
-  `FindActiveIgnoresForRun` does not filter on `expires_at`, so a suppression persists
-  until an operator manually revokes it. Suppressing a *critical* finding this way is
-  therefore effectively permanent-until-manual-action and must not be treated as
-  self-healing. The durable fix for the `perl-base` criticals is a perl-free base
+  `cve_ignore` records with an `expires_at`. *(Amended 2026-12, issue #394: at the
+  time of this ADR expiry was notify-only — the watcher only emitted `ignore_expired`
+  and `FindActiveIgnoresForRun` ignored `expires_at`, so an expired ignore kept
+  suppressing until manually revoked. Every active-ignore query now excludes expired
+  rows and the watcher revokes them, see
+  [Ignore expiry](../vulnerability-scan.md#ignore-expiry).) The durable fix for the `perl-base` criticals is a perl-free base
   image (distroless / minimal), tracked as a follow-up.
 
 ## References
