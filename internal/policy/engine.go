@@ -88,9 +88,12 @@ func NewEngine(cfg EngineConfig, db *config.GateDB, opts ...EngineOption) *Engin
 	var parsed []AllowlistEntry
 	for _, raw := range cfg.Allowlist {
 		entry, err := ParseAllowlistEntry(raw)
-		if err == nil {
-			parsed = append(parsed, entry)
+		if err != nil {
+			// Fail closed: an unparsable entry allowlists nothing.
+			log.Warn().Err(err).Msg("policy: ignoring invalid allowlist entry")
+			continue
 		}
+		parsed = append(parsed, entry)
 	}
 	if cfg.OnScanError == "" {
 		cfg.OnScanError = ScanErrorModeQuarantine

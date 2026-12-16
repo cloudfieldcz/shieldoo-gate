@@ -637,6 +637,13 @@ curl http://localhost:8080/api/v1/health
 
 For production with multiple replicas, you must use PostgreSQL and a shared cache backend (S3, Azure Blob, or GCS). SQLite and local cache do not support multi-replica deployments -- the chart will fail validation if you try.
 
+Replicas may start (or roll) at the same time: on PostgreSQL the schema and data migrations run under a session advisory lock (`pg_try_advisory_lock`, held on a dedicated connection), so one replica applies pending migrations while the others wait and then start against the migrated schema. See [Data Model → Migrations](data-model.md#data_migrations).
+
+- A waiting replica logs `waiting for migration lock held by another replica` (with the holder's backend pid) every 30 s. It gives up after **15 minutes** and fails startup with `timed out … waiting for the database migration lock (held by backend pid N …)`; the orchestrator restarts it. If that happens, look up the pid in `pg_stat_activity` — the holder is either still migrating or hung.
+- The lock connection is dialled with a 30 s timeout, so an unreachable database fails startup instead of hanging.
+- **Direct connection or session-mode pooler only.** The DSN must reach PostgreSQL directly or through a pooler in *session* mode. PgBouncer in *transaction* (or statement) mode hands each statement to a different server connection, so a session advisory lock is not held where it was taken and the replicas are no longer serialised.
+- **`idle_session_timeout` / `idle_in_transaction_session_timeout`.** The lock connection sits idle while migrations run on the pool connections. If the server (or a proxy) closes idle sessions faster than your longest migration takes, the lock is silently released mid-migration. Keep these timeouts unset (`0`) for the gate's role, or longer than the slowest expected migration.
+
 ```bash
 # Create a secret with credentials
 kubectl create secret generic shieldoo-secrets \

@@ -63,3 +63,35 @@ func TestCanonicalPackageName_NamespacedEcosystem_UsesBaseRules(t *testing.T) {
 		}
 	}
 }
+
+// Only ASCII A-Z is folded: Unicode case mapping would turn the Kelvin sign
+// (U+212A) into "k" and let a look-alike name match a real one.
+func TestCanonicalPackageName_NonASCII_NotFolded(t *testing.T) {
+	kelvin := "Kestrel.Lib"
+	for _, eco := range []Ecosystem{EcosystemNuGet, Ecosystem("nuget__corp"), EcosystemPyPI} {
+		got := CanonicalPackageName(eco, kelvin)
+		if got == "kestrel.lib" || got == "kestrel-lib" {
+			t.Errorf("CanonicalPackageName(%s, Kelvin) folded to ASCII: %q", eco, got)
+		}
+	}
+	if got := CanonicalPackageName(EcosystemNuGet, "Ÿ.Pkg"); got != "Ÿ.pkg" {
+		t.Errorf("non-ASCII letter must stay as is, got %q", got)
+	}
+}
+
+func TestValidatePackageName_NonASCIINuGetPyPI_ReturnsError(t *testing.T) {
+	for _, eco := range []Ecosystem{EcosystemNuGet, Ecosystem("nuget__corp"), EcosystemPyPI, Ecosystem("pypi__corp")} {
+		if err := ValidatePackageName(eco, "Kestrel"); err == nil {
+			t.Errorf("%s: non-ASCII name must be rejected", eco)
+		}
+		if err := ValidatePackageName(eco, "Newtonsoft.Json"); err != nil {
+			t.Errorf("%s: ASCII name rejected: %v", eco, err)
+		}
+	}
+}
+
+func TestValidatePackageName_OtherEcosystems_AcceptsNonASCII(t *testing.T) {
+	if err := ValidatePackageName(EcosystemNPM, "ünïcode"); err != nil {
+		t.Errorf("npm: %v", err)
+	}
+}
