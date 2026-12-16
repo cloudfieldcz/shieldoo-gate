@@ -9,6 +9,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/rs/zerolog/log"
@@ -136,5 +137,32 @@ func copyMavenArtifact(ctx context.Context, db *sqlx.DB, oldID, newID string) er
 		FROM artifact_status WHERE artifact_id = ?`), newID, oldID); err != nil {
 		return fmt.Errorf("insert artifact_status row: %w", err)
 	}
+
+	// A copy that inherits a quarantine gets a QUARANTINED audit row in the
+	// same transaction, so the per-file artifact's history says where its
+	// quarantine came from. audit_log is append-only (INSERT only, security
+	// invariant 5); user_email "migration:047" marks the writer, and the plain
+	// INSERT (not adapter.WriteAuditLog) raises no alert.
+	var status string
+	var reason sql.NullString
+	if err := tx.QueryRowxContext(ctx, db.Rebind(
+		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`), newID,
+	).Scan(&status, &reason); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("reading copied status: %w", err)
+	}
+	if status == string(model.StatusQuarantined) {
+		if _, err := tx.ExecContext(ctx, db.Rebind(`INSERT INTO audit_log (ts, event_type, artifact_id, reason, metadata_json, user_email)
+			VALUES (?, ?, ?, ?, ?, ?)`),
+			time.Now().UTC(), string(model.EventQuarantined), newID,
+			fmt.Sprintf("quarantine carried over from legacy Maven GAV artifact %s by migration %s: %s", oldID, mavenFileIDsMigration, reason.String),
+			fmt.Sprintf(`{"legacy_artifact_id":%q,"migration":%q}`, oldID, mavenFileIDsMigration),
+			"migration:"+mavenFileIDsMigration,
+		); err != nil {
+			return fmt.Errorf("auditing carried-over quarantine: %w", err)
+		}
+	}
 	return tx.Commit()
 }
+
+// mavenFileIDsMigration is the number used in this migration's audit rows.
+const mavenFileIDsMigration = "047"

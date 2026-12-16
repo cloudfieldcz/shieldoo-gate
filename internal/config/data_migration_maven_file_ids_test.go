@@ -119,4 +119,22 @@ func runMavenFileIDMigrationTest(t *testing.T, db *GateDB) {
 	var n int
 	require.NoError(t, db.QueryRow(db.Rebind(`SELECT COUNT(*) FROM artifacts WHERE name LIKE ?`), g+"%").Scan(&n))
 	assert.Equal(t, 10, n, "7 seeded + 3 per-file copies")
+
+	// One QUARANTINED audit row per copy that inherited a quarantine (lib 1.0
+	// and 3.0), written by the migration and not repeated on a second run.
+	type auditRow struct {
+		ArtifactID string `db:"artifact_id"`
+		UserEmail  string `db:"user_email"`
+		Reason     string `db:"reason"`
+	}
+	var audits []auditRow
+	require.NoError(t, db.Select(&audits, db.Rebind(`SELECT artifact_id, user_email, reason FROM audit_log
+		WHERE event_type = 'QUARANTINED' AND artifact_id LIKE ? ORDER BY artifact_id`), "%"+g+"%"))
+	require.Len(t, audits, 2)
+	assert.Equal(t, "maven:"+g+":lib:1.0:lib-1.0.jar", audits[0].ArtifactID)
+	assert.Equal(t, "maven:"+g+":lib:3.0:lib-3.0.jar", audits[1].ArtifactID)
+	for _, a := range audits {
+		assert.Equal(t, "migration:047", a.UserEmail)
+		assert.Contains(t, a.Reason, hard)
+	}
 }
