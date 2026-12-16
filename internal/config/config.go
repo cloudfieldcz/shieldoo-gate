@@ -184,8 +184,12 @@ type AuthConfig struct {
 	// Must be registered in the IdP client's allowed post-logout redirect URIs. Empty → "/".
 	PostLogoutRedirectURL string   `mapstructure:"post_logout_redirect_url"`
 	Scopes                []string `mapstructure:"scopes"`
-	// SessionTTL is the admin UI session lifetime (e.g. "15m"). Default 15m.
+	// SessionTTL is the admin UI idle timeout (e.g. "15m"). Default 15m. The UI slides
+	// it while the user is active, up to SessionMaxLifetime.
 	SessionTTL string `mapstructure:"session_ttl"`
+	// SessionMaxLifetime is the absolute admin UI session lifetime measured from login
+	// (e.g. "12h"). Default 12h. Must be >= the idle TTL.
+	SessionMaxLifetime string `mapstructure:"session_max_lifetime"`
 	// CookieInsecure drops the Secure attribute from auth cookies. Explicit opt-out
 	// for local HTTP dev ONLY — default false keeps cookies Secure in production.
 	CookieInsecure bool `mapstructure:"cookie_insecure"`
@@ -1012,9 +1016,26 @@ func (c *Config) validateAuth() error {
 	if !c.Auth.CookieInsecure && c.Auth.RedirectURL != "" && !strings.HasPrefix(c.Auth.RedirectURL, "https://") {
 		return fmt.Errorf("config: auth.redirect_url must use https:// (set auth.cookie_insecure=true to allow http for local dev)")
 	}
+	idleTTL := 15 * time.Minute
 	if c.Auth.SessionTTL != "" {
-		if _, err := time.ParseDuration(c.Auth.SessionTTL); err != nil {
+		d, err := time.ParseDuration(c.Auth.SessionTTL)
+		if err != nil {
 			return fmt.Errorf("config: auth.session_ttl %q is not a valid duration: %w", c.Auth.SessionTTL, err)
+		}
+		if d > 0 {
+			idleTTL = d
+		}
+	}
+	if c.Auth.SessionMaxLifetime != "" {
+		d, err := time.ParseDuration(c.Auth.SessionMaxLifetime)
+		if err != nil {
+			return fmt.Errorf("config: auth.session_max_lifetime %q is not a valid duration: %w", c.Auth.SessionMaxLifetime, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("config: auth.session_max_lifetime must be positive, got %q", c.Auth.SessionMaxLifetime)
+		}
+		if d < idleTTL {
+			return fmt.Errorf("config: auth.session_max_lifetime %q must not be shorter than auth.session_ttl (%s)", c.Auth.SessionMaxLifetime, idleTTL)
 		}
 	}
 	if c.Auth.PostLogoutRedirectURL != "" {
