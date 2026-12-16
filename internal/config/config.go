@@ -220,6 +220,8 @@ var knownEventTypes = map[string]bool{
 	"LICENSE_CHECK_SKIPPED": true,
 	"PROJECT_NOT_FOUND":     true,
 	"SBOM_GENERATED":        true,
+	"api_key_scope_changed": true,
+	"api_key_renamed":       true,
 }
 
 type ServerConfig struct {

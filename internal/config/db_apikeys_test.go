@@ -1,10 +1,14 @@
 package config
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
 func setupTestDB(t *testing.T) *GateDB {
@@ -104,4 +108,146 @@ func TestTouchAPIKeyLastUsed_UpdatesTimestamp(t *testing.T) {
 	key, err = db.GetAPIKeyByHash("hash_touch")
 	require.NoError(t, err)
 	assert.NotNil(t, key.LastUsedAt)
+}
+
+// seedKeysWithRevoked creates four keys for one owner with explicit creation times
+// and revokes the newest and the second oldest. Expected order: c, a, d, b.
+func seedKeysWithRevoked(t *testing.T, db *GateDB) {
+	t.Helper()
+	for i, name := range []string{"a", "b", "c", "d"} {
+		id, err := db.CreateAPIKey("hash-"+name, name, "user@example.com")
+		require.NoError(t, err)
+		_, err = db.Exec("UPDATE api_keys SET created_at = ? WHERE id = ?",
+			time.Date(2026, 1, 1+i, 0, 0, 0, 0, time.UTC), id)
+		require.NoError(t, err)
+		if name == "b" || name == "d" {
+			require.NoError(t, db.RevokeAPIKey(id))
+		}
+	}
+}
+
+func keyNames(keys []model.APIKey) []string {
+	names := make([]string, 0, len(keys))
+	for _, k := range keys {
+		names = append(names, k.Name)
+	}
+	return names
+}
+
+func TestListAPIKeysByOwner_RevokedKeys_SortedAfterActive(t *testing.T) {
+	db := setupTestDB(t)
+	seedKeysWithRevoked(t, db)
+
+	keys, err := db.ListAPIKeysByOwner("user@example.com")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c", "a", "d", "b"}, keyNames(keys))
+}
+
+func TestListAPIKeys_RevokedKeys_SortedAfterActive(t *testing.T) {
+	db := setupTestDB(t)
+	seedKeysWithRevoked(t, db)
+
+	keys, err := db.ListAPIKeys()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c", "a", "d", "b"}, keyNames(keys))
+}
+
+func countAuditRows(t *testing.T, db *GateDB) int {
+	t.Helper()
+	var n int
+	require.NoError(t, db.Get(&n, "SELECT COUNT(*) FROM audit_log"))
+	return n
+}
+
+func TestUpdateAPIKeyWithAudit_ActiveKey_UpdatesRowAndWritesAudit(t *testing.T) {
+	db := setupTestDB(t)
+	id, err := db.CreateAPIKeyWithScopes("hash-edit", "old", "user@example.com", "proxy:fetch")
+	require.NoError(t, err)
+	before, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+
+	err = db.UpdateAPIKeyWithAudit(context.Background(), APIKeyUpdate{
+		ID: id, OwnerEmail: "user@example.com",
+		OldName: "old", OldScopes: "proxy:fetch",
+		NewName: "new", NewScopes: "proxy:fetch,scan:upload",
+	}, model.AuditEntry{
+		EventType: model.EventAPIKeyScopeChanged, Reason: "why", MetadataJSON: `{"x":1}`,
+		UserEmail: "user@example.com", ClientIP: "192.0.2.1", UserAgent: "ua",
+	})
+	require.NoError(t, err)
+
+	// The original hash still resolves, with the new name and scopes.
+	after, err := db.GetAPIKeyByHash("hash-edit")
+	require.NoError(t, err)
+	assert.Equal(t, "new", after.Name)
+	assert.Equal(t, "proxy:fetch,scan:upload", after.Scopes)
+	assert.Equal(t, before.KeyHash, after.KeyHash)
+	assert.Equal(t, before.CreatedAt, after.CreatedAt)
+	assert.Equal(t, before.OwnerEmail, after.OwnerEmail)
+	assert.True(t, after.Enabled)
+
+	var row model.AuditEntry
+	require.NoError(t, db.Get(&row, `SELECT ts, event_type, reason, metadata_json, user_email, client_ip, user_agent, api_key_id FROM audit_log`))
+	assert.Equal(t, model.EventAPIKeyScopeChanged, row.EventType)
+	assert.False(t, row.Timestamp.IsZero())
+	assert.Equal(t, "why", row.Reason)
+	assert.Equal(t, `{"x":1}`, row.MetadataJSON)
+	assert.Equal(t, "user@example.com", row.UserEmail)
+	assert.Equal(t, "192.0.2.1", row.ClientIP)
+	assert.Equal(t, "ua", row.UserAgent)
+	require.NotNil(t, row.APIKeyID)
+	assert.Equal(t, id, *row.APIKeyID)
+}
+
+func TestUpdateAPIKeyWithAudit_RevokedKey_ReturnsNotEditableAndNoAudit(t *testing.T) {
+	db := setupTestDB(t)
+	id, err := db.CreateAPIKey("hash-rev", "old", "user@example.com")
+	require.NoError(t, err)
+	require.NoError(t, db.RevokeAPIKey(id))
+
+	err = db.UpdateAPIKeyWithAudit(context.Background(), APIKeyUpdate{
+		ID: id, OwnerEmail: "user@example.com",
+		OldName: "old", OldScopes: "proxy:fetch", NewName: "new", NewScopes: "proxy:fetch",
+	}, model.AuditEntry{EventType: model.EventAPIKeyRenamed})
+	require.ErrorIs(t, err, ErrAPIKeyNotEditable)
+
+	key, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+	assert.Equal(t, "old", key.Name)
+	assert.False(t, key.Enabled)
+	assert.Zero(t, countAuditRows(t, db))
+}
+
+func TestUpdateAPIKeyWithAudit_StaleOldValues_ReturnsNotEditable(t *testing.T) {
+	db := setupTestDB(t)
+	id, err := db.CreateAPIKey("hash-stale", "current", "user@example.com")
+	require.NoError(t, err)
+
+	for _, u := range []APIKeyUpdate{
+		{OldName: "stale", OldScopes: "proxy:fetch"},
+		{OldName: "current", OldScopes: "admin:read"},
+	} {
+		u.ID, u.OwnerEmail, u.NewName, u.NewScopes = id, "user@example.com", "new", "scan:upload"
+		err = db.UpdateAPIKeyWithAudit(context.Background(), u, model.AuditEntry{EventType: model.EventAPIKeyScopeChanged})
+		require.ErrorIs(t, err, ErrAPIKeyNotEditable)
+	}
+
+	key, err := db.GetAPIKey(id)
+	require.NoError(t, err)
+	assert.Equal(t, "current", key.Name)
+	assert.Equal(t, "proxy:fetch", key.Scopes)
+	assert.Zero(t, countAuditRows(t, db))
+}
+
+func TestUpdateAPIKeyWithAudit_WrongOwner_ReturnsNotEditable(t *testing.T) {
+	db := setupTestDB(t)
+	id, err := db.CreateAPIKey("hash-owner", "old", "user@example.com")
+	require.NoError(t, err)
+
+	err = db.UpdateAPIKeyWithAudit(context.Background(), APIKeyUpdate{
+		ID: id, OwnerEmail: "other@example.com",
+		OldName: "old", OldScopes: "proxy:fetch", NewName: "new", NewScopes: "proxy:fetch",
+	}, model.AuditEntry{EventType: model.EventAPIKeyRenamed})
+	require.ErrorIs(t, err, ErrAPIKeyNotEditable)
+	assert.Zero(t, countAuditRows(t, db))
 }

@@ -13,8 +13,8 @@ type APIKey struct {
 	CreatedAt  time.Time  `db:"created_at" json:"created_at"`
 	LastUsedAt *time.Time `db:"last_used_at" json:"last_used_at,omitempty"`
 	// Scopes is a comma-separated list of capability tokens (proxy:fetch,
-	// scan:upload, admin:read, admin:write). Migration 032 adds this column;
-	// rows with empty scopes are treated as legacy proxy:fetch only.
+	// scan:upload, admin:read, admin:write, keys:manage). Migration 032 adds this
+	// column; rows with empty scopes are treated as legacy proxy:fetch only.
 	Scopes string `db:"scopes" json:"scopes"`
 }
 
@@ -24,9 +24,9 @@ const (
 	ScopeScanUpload = "scan:upload"
 	ScopeAdminRead  = "admin:read"
 	ScopeAdminWrite = "admin:write"
-	// ScopeKeysManage authorizes API-key management (create/list/revoke). It is
-	// separate from admin:write so a general admin token cannot mint or revoke API
-	// keys (token self-replication / privilege persistence) unless explicitly granted.
+	// ScopeKeysManage authorizes API-key management (create/list/update/revoke).
+	// It is separate from admin:write so a general admin token cannot mint, edit or
+	// revoke API keys (token self-replication / privilege persistence) unless explicitly granted.
 	ScopeKeysManage = "keys:manage"
 )
 
