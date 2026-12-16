@@ -492,12 +492,17 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			// Go convention: 410 Gone for blocked modules.
-			adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+			if adapter.IsScanPending(status) {
+				// Transient scanner outage: 503 + Retry-After, not a block.
+				adapter.WriteQuarantineRefusal(w, a.policyEngine, artifactID, status)
+			} else {
+				// Go convention: 410 Gone for blocked modules.
+				adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
+					Error:    "quarantined",
+					Artifact: artifactID,
+					Reason:   status.QuarantineReason,
+				})
+			}
 			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 				EventType:  model.EventBlocked,
 				ArtifactID: artifactID,
@@ -554,6 +559,10 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			if adapter.IsScanPending(status) {
+				adapter.WriteQuarantineRefusal(w, a.policyEngine, artifactID, status)
+				return
+			}
 			adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
 				Error:    "quarantined",
 				Artifact: artifactID,

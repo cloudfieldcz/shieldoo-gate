@@ -145,7 +145,7 @@ func TestPyPIAdapter_RequiredScannerOutage_OverridePullStoresPendingScan(t *test
 	assert.Equal(t, string(model.StatusPendingScan), status)
 	assert.Equal(t, model.ScanUnavailableReason, reason)
 	assert.True(t, due, "rescan_due_at must be set")
-	assert.Equal(t, http.StatusForbidden, f.get(t, f.projB), "an unscanned artifact is not served to B")
+	assert.Equal(t, http.StatusServiceUnavailable, f.get(t, f.projB), "an unscanned artifact is not served to B; 503 = retry, not a block (#395)")
 }
 
 // TestPyPIAdapter_HardQuarantine_CacheMissWithAllow_Returns403 pins I1.

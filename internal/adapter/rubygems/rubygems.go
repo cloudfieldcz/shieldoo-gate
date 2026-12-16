@@ -561,11 +561,7 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+			adapter.WriteQuarantineRefusal(w, a.policyEngine, artifactID, status)
 			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 				EventType:  model.EventBlocked,
 				ArtifactID: artifactID,
@@ -621,11 +617,7 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+			adapter.WriteQuarantineRefusal(w, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.

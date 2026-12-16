@@ -81,6 +81,39 @@ func QuarantineBlocks(ctx context.Context, db *config.GateDB, eng *policy.Engine
 	return false
 }
 
+// IsScanPending reports whether status only waits for a required scanner
+// that was unavailable: a transient state, not a block. The row still blocks
+// (QuarantineBlocks); it is answered with 503 + Retry-After instead of a
+// block status.
+func IsScanPending(status *model.ArtifactStatus) bool {
+	return status != nil && status.Status == model.StatusPendingScan && status.QuarantineReason == model.ScanUnavailableReason
+}
+
+// WriteQuarantineRefusal answers a request that QuarantineBlocks refused. A
+// row that only waits for a required scanner (PENDING_SCAN with
+// model.ScanUnavailableReason) gets 503 + Retry-After, so clients can tell a
+// transient scanner outage from a block and retry; every other refusal is
+// 403. Both refuse: the status code never turns a block into a serve.
+func WriteQuarantineRefusal(w http.ResponseWriter, eng *policy.Engine, artifactID string, status *model.ArtifactStatus) {
+	if IsScanPending(status) {
+		var retryAfter time.Duration
+		if eng != nil {
+			retryAfter = eng.RetryAfter()
+		}
+		WriteRetryLater(w, artifactID, status.QuarantineReason, retryAfter)
+		return
+	}
+	reason := ""
+	if status != nil {
+		reason = status.QuarantineReason
+	}
+	WriteJSONError(w, http.StatusForbidden, ErrorResponse{
+		Error:    "quarantined",
+		Artifact: artifactID,
+		Reason:   reason,
+	})
+}
+
 // RefuseHardQuarantine writes 403 and returns true when artifactID is under a
 // hard quarantine; it writes 503 and returns true on a status read error.
 // Cache-miss paths call it after the artifact lock and before the upstream

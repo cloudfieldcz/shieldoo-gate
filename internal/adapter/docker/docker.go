@@ -827,11 +827,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+			adapter.WriteQuarantineRefusal(w, a.policyEng, artifactID, status)
 			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 				EventType:  model.EventBlocked,
 				ArtifactID: artifactID,
@@ -897,11 +893,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+			adapter.WriteQuarantineRefusal(w, a.policyEng, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -1606,11 +1598,7 @@ func (a *DockerAdapter) handleManifestHead(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   status.QuarantineReason,
-		})
+		adapter.WriteQuarantineRefusal(w, a.policyEng, artifactID, status)
 		return
 	}
 	// A project DENY override blocks HEAD the same way it blocks GET.
