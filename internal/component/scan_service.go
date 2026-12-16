@@ -249,19 +249,26 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 		}
 		return err
 	}
-	_ = s.store.SetLastScanID(ctx, run.ComponentID, run.ID)
+	lastScanErr := s.store.SetLastScanID(ctx, run.ComponentID, run.ID)
+	if lastScanErr != nil {
+		log.Warn().Err(lastScanErr).Int64("run_id", run.ID).Int64("component_id", run.ComponentID).
+			Msg("scan_service: last_scan_id update failed, package inventory not refreshed")
+	}
 
 	// Refresh the package inventory from the SHA-verified body so the artifact
 	// list never reads SBOM blobs. Informational only: failures are non-fatal.
 	// Only the component's newest run writes it: an older run finishing late is
-	// skipped (SetLastScanID above did not move the pointer to it).
-	if pkgs, invErr := PackageRefsFromSBOM(body); invErr != nil {
-		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory parse")
-	} else if applied, invErr := s.store.ReplaceComponentPackages(ctx, run.ComponentID, run.ID, pkgs); invErr != nil {
-		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory write")
-	} else if !applied {
-		log.Info().Int64("run_id", run.ID).Int64("component_id", run.ComponentID).
-			Msg("scan_service: package inventory skipped, a newer run already published")
+	// skipped (SetLastScanID above did not move the pointer to it). Without a
+	// successful SetLastScanID the write would be refused anyway, so skip it.
+	if lastScanErr == nil {
+		if pkgs, invErr := PackageRefsFromSBOM(body); invErr != nil {
+			log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory parse")
+		} else if applied, invErr := s.store.ReplaceComponentPackages(ctx, run.ComponentID, run.ID, pkgs); invErr != nil {
+			log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory write")
+		} else if !applied {
+			log.Info().Int64("run_id", run.ID).Int64("component_id", run.ComponentID).
+				Msg("scan_service: package inventory skipped, a newer run already published")
+		}
 	}
 
 	// Emit alerts out-of-band.

@@ -819,7 +819,10 @@ Package inventory of each component's latest successful SBOM scan. Converged
 by `ScanService.Run` (after `last_scan_id` moves) from the already
 SHA-256-verified SBOM body, so readers never touch SBOM blobs. Only the run that
 is still `components.last_scan_id` writes it (an older run finishing late is
-skipped), and the diff is applied in short transactions of at most 500 rows. Informational
+skipped), and the diff is applied in short transactions of at most 500 rows.
+The write is not atomic: after a failed chunk, or a superseding run that never
+writes, the inventory stays partly updated until the component's next
+successful scan. Informational
 only — see [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping).
 
 | Column | Type | Description |

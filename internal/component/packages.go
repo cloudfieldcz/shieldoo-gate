@@ -175,9 +175,10 @@ const inventoryStmtRows = 200
 //
 // Lock time: only the difference against the stored inventory is written, in
 // transactions of at most inventoryChunk rows, so concurrent proxy writes get
-// the SQLite writer lock between chunks. Readers may briefly see a partially
-// updated inventory; it is informational only and never feeds policy or
-// serving decisions.
+// the SQLite writer lock between chunks. The write is not atomic: after a
+// failed chunk, or when a superseding run never writes, the inventory stays
+// partially updated until the component's next successful scan. It is
+// informational only and never feeds policy or serving decisions.
 func (s *Store) ReplaceComponentPackages(ctx context.Context, componentID, scanRunID int64, pkgs []PackageRef) (applied bool, err error) {
 	var current *int64
 	if err := s.db.GetContext(ctx, &current,
