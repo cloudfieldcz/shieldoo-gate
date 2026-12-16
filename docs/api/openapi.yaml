@@ -1358,6 +1358,49 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/LicensePolicyView" }
 
+  /api/v1/projects/{id}/notification-recipients:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: integer, format: int64 } }
+    get:
+      summary: List the project's new-CRITICAL notification recipients
+      operationId: getProjectNotificationRecipients
+      tags: [projects, vulnerabilities]
+      description: |
+        Addresses that receive one e-mail per scheduled rescan cycle when the
+        project's components get new CRITICAL findings. Requires `admin:read`.
+        See [New-CRITICAL notifications](../vuln-notifications.md).
+      responses:
+        "200":
+          description: Recipient list
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationRecipientsView" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      summary: Replace the project's notification recipients
+      operationId: putProjectNotificationRecipients
+      tags: [projects, vulnerabilities]
+      description: |
+        Replaces the whole list; an empty list turns notifications off for the
+        project. Entries are trimmed, lower-cased and de-duplicated. Each entry
+        must be a single bare address (no display name, no list, no line
+        breaks, at most 254 characters); at most 20 per project. A change
+        writes a `notification_recipients_changed` audit row with counts only.
+        Requires `admin:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NotificationRecipientsUpdate" }
+      responses:
+        "200":
+          description: Stored list
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationRecipientsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /api/v1/projects/{id}/overrides:
     parameters:
       - { in: path, name: id, required: true, schema: { type: integer, format: int64 } }
@@ -2030,6 +2073,28 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    NotificationRecipientsView:
+      type: object
+      required: [project_id, recipients, delivery_enabled]
+      properties:
+        project_id: { type: integer, format: int64 }
+        recipients:
+          type: array
+          items: { type: string, format: email }
+          example: ["oncall@example.com", "team@example.com"]
+        delivery_enabled:
+          type: boolean
+          description: |
+            Mirrors `vuln_scan.notifications.enabled`. When false the list is
+            stored but no e-mail is sent.
+    NotificationRecipientsUpdate:
+      type: object
+      required: [recipients]
+      properties:
+        recipients:
+          type: array
+          maxItems: 20
+          items: { type: string, format: email, maxLength: 254 }
     APIKey:
       type: object
       properties:
