@@ -58,7 +58,8 @@ _vn_upload() {
             -H "Content-Type: application/vnd.cyclonedx+json" \
             --data-binary "$sbom" || true)
         [ "$code" != "429" ] && break
-        log_info "Vuln notifications: scan-upload rate limit hit (try ${i}), waiting 65s"
+        # stderr: stdout is the function's result ("component_id scan_run_id").
+        log_info "Vuln notifications: scan-upload rate limit hit (try ${i}), waiting 65s" >&2
         sleep 65
     done
     resp=$(cat "$out")
