@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -32,6 +33,9 @@ type APIKeyMiddleware struct {
 	// the global token authenticates a proxy request.
 	auditWriter *AuditWriter
 
+	// disabledAudit debounces PROJECT_DISABLED rows per (project, identity).
+	disabledAudit *disabledAuditDebouncer
+
 	// lastUsed debounces last_used_at DB updates.
 	// Key: api_keys.id, Value: time.Time of last flush.
 	lastUsed      sync.Map
@@ -47,6 +51,7 @@ func NewAPIKeyMiddleware(db *config.GateDB, globalToken string) *APIKeyMiddlewar
 		globalToken:   globalToken,
 		flushInterval: 30 * time.Second,
 		stopFlush:     make(chan struct{}),
+		disabledAudit: newDisabledAuditDebouncer(DisabledProjectAuditInterval),
 	}
 	go m.flushLoop()
 	return m
@@ -139,6 +144,10 @@ func (m *APIKeyMiddleware) Authenticate(next http.Handler) http.Handler {
 				case errors.Is(err, project.ErrInvalidLabel):
 					writeProxyError(w, http.StatusBadRequest, "invalid_project_label",
 						"Basic auth username is not a valid project label")
+				case errors.Is(err, project.ErrProjectDisabled):
+					m.auditDisabledProject(r, user, identity, err)
+					writeProxyError(w, http.StatusForbidden, "project_disabled",
+						"Project is disabled")
 				case errors.Is(err, project.ErrProjectNotFound):
 					writeProxyError(w, http.StatusForbidden, "project_not_found",
 						"Unknown project label (projects.mode=strict)")
@@ -160,6 +169,41 @@ func (m *APIKeyMiddleware) Authenticate(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// auditDisabledProject writes a PROJECT_DISABLED audit row for a proxy
+// request refused because its label names a disabled project (#417), at most
+// once per (project, identity) and DisabledProjectAuditInterval. The request
+// is refused whether or not the row is written.
+func (m *APIKeyMiddleware) auditDisabledProject(r *http.Request, user *UserInfo, identity string, err error) {
+	var de *project.DisabledError
+	if !errors.As(err, &de) || de.Project == nil {
+		return
+	}
+	key := disabledAuditKey{projectID: de.Project.ID, identity: identity}
+	if !m.disabledAudit.allow(key) {
+		return
+	}
+	aw := m.auditWriter
+	if aw == nil {
+		aw = NewAuditWriter(m.db)
+	}
+	projectID := de.Project.ID
+	email := ""
+	if user != nil {
+		email = user.Email
+	}
+	if werr := aw.WriteVulnEvent(r.Context(), model.AuditEntry{
+		EventType: model.EventProjectDisabled,
+		ProjectID: &projectID,
+		Reason:    fmt.Sprintf("proxy request refused: project %q is disabled", de.Project.Label),
+		ClientIP:  r.RemoteAddr,
+		UserAgent: r.UserAgent(),
+		UserEmail: email,
+	}); werr != nil {
+		m.disabledAudit.forget(key)
+		log.Error().Err(werr).Int64("project_id", projectID).Msg("auth: failed to audit disabled project refusal")
+	}
 }
 
 // Stop performs a final flush of last_used_at timestamps and stops the background goroutine.

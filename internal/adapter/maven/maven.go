@@ -571,7 +571,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	// named in the row's upstream URL. Soft legacy verdicts are ignored; each
 	// file has its own verdict now.
 	legacyGAV := model.MavenID{Ecosystem: eco, GroupID: parsed.groupID, ArtifactID: parsed.artifactID, Version: parsed.version}.GAVID()
-	if adapter.RefuseHardQuarantine(w, a.db, legacyGAV) {
+	if adapter.RefuseGAVHardQuarantine(w, r, a.db, legacyGAV, artifactID) {
 		return
 	}
 
@@ -585,14 +585,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			pending := adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEngine, artifactID, status)
-			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
-				EventType:  model.EventBlocked,
-				ArtifactID: artifactID,
-				ClientIP:   r.RemoteAddr,
-				UserAgent:  r.UserAgent(),
-				Reason:     adapter.CachedRefusalReason(pending),
-			})
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
@@ -643,7 +636,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEngine, artifactID, status)
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -664,7 +657,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	}
 
 	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
-	if adapter.RefuseHardQuarantine(w, a.db, artifactID) {
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 

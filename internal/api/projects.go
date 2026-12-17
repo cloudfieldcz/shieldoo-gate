@@ -113,7 +113,8 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p)
 }
 
-// handleDisableProject soft-disables a project (metadata only in v1.2).
+// handleDisableProject disables a project: its proxy requests are refused
+// and its ALLOW overrides stop applying (#417). The row is kept.
 func (s *Server) handleDisableProject(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil {

@@ -147,6 +147,13 @@ _vn_mails() {
             | select(any(.to[]; contains($t)))]' 2>/dev/null || echo '[]'
 }
 
+# _vn_mail_total — number of messages in the catcher, whoever they went to.
+# The per-token counts cannot see a message sent to some other address (a
+# fallback or digest recipient); the total can.
+_vn_mail_total() {
+    curl -sf "${VN_MAILPIT_URL}/api/v1/messages?limit=1" 2>/dev/null | jq -r '.total // empty' 2>/dev/null || true
+}
+
 # _vn_mail_text id — plain-text body of one message.
 _vn_mail_text() {
     curl -sf "${VN_MAILPIT_URL}/api/v1/message/$1" 2>/dev/null | jq -r '.Text // ""' 2>/dev/null || true
@@ -287,8 +294,13 @@ test_vuln_notifications() {
     # the mock is armed may or may not see the CVE, so the waits count only runs
     # created after arming, and the new_critical_count sums cover both.
     # ------------------------------------------------------------------
-    local pre_a pre_c
+    local pre_a pre_c total0
     pre_a=$(_vn_max_run "$ca"); pre_c=$(_vn_max_run "$cc")
+    total0=$(_vn_mail_total)
+    if ! [[ "$total0" =~ ^[0-9]+$ ]]; then
+        log_fail "Vuln notifications: cannot read the mailpit message total (got '${total0}')"
+        return 0
+    fi
     assert_eq "Vuln notifications: mock armed with ${cve1}" "200" \
         "$(_vn_arm "$pkg" "[{\"id\":\"${cve1}\",\"score\":9.8,\"fixed\":\"1.0.1\"}]")"
     local ma mb mc
@@ -307,6 +319,8 @@ test_vuln_notifications() {
     mails=$(_vn_mails "$mtok")
     assert_eq "Vuln notifications: phase 1 sent exactly two messages (A and B)" "2" \
         "$(printf '%s' "$mails" | jq 'length' 2>/dev/null || echo 0)"
+    assert_eq "Vuln notifications: phase 1 added exactly two messages to the catcher (no other recipient)" \
+        "$(( total0 + 2 ))" "$(_vn_mail_total)"
     _vn_check_one_message "Vuln notifications: A" "$mails" "$a1" "${a1},${a2}" \
         "$cve1" "$pkg 1.0.0" "fixed in 1.0.1" "vn-comp-a" "project ${la}" "/projects/${pa}" -- "$lb" "$lc"
     _vn_check_one_message "Vuln notifications: B" "$mails" "$b1" "$b1" \
@@ -369,6 +383,8 @@ test_vuln_notifications() {
         "$(_vn_mails_to "$mails" "$b1" | jq 'length' 2>/dev/null || echo 0)"
     assert_eq "Vuln notifications: total messages after phase 2 is 3" "3" \
         "$(printf '%s' "$mails" | jq 'length' 2>/dev/null || echo 0)"
+    assert_eq "Vuln notifications: the catcher holds exactly three new messages after phase 2" \
+        "$(( total0 + 3 ))" "$(_vn_mail_total)"
     assert_eq "Vuln notifications: two vuln_notification_sent rows for A" "2" "$(_vn_audit_rows "$pa" | jq 'length' 2>/dev/null || echo 0)"
     assert_eq "Vuln notifications: still one vuln_notification_sent row for B" "1" "$(_vn_audit_rows "$pb" | jq 'length' 2>/dev/null || echo 0)"
     assert_eq "Vuln notifications: still no vuln_notification_sent row for C" "0" "$(_vn_audit_rows "$pc" | jq 'length' 2>/dev/null || echo 0)"

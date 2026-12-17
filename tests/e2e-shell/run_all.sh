@@ -222,9 +222,10 @@ e2e_run test_disabled_projects
 # Follow-ups of the per-project-overrides epic (#403): injective artifact IDs
 # (Maven per-file, npm scoped, NuGet casing, Go paths, Docker _push_/_pull_),
 # repo-scoped pushed blobs and the scan-pending 503. It pushes
-# library/hello-world, which shadows that Docker Hub name for the rest of the
-# pass (no later suite pulls it); it revokes every override it creates, so
-# test_override_migration (041) copies nothing.
+# docker/getting-started, which shadows that Docker Hub name for the rest of the
+# pass (no later suite pulls it; library/<x> is never pushable, #421); it
+# revokes every override it creates, so test_override_migration (041) copies
+# nothing.
 e2e_run test_followup_maven_per_file
 e2e_run test_followup_npm_scoped_ids
 e2e_run test_followup_nuget_casing
@@ -232,6 +233,7 @@ e2e_run test_followup_gomod_case_paths
 e2e_run test_followup_docker_push_scope
 e2e_run test_followup_docker_push_ids
 e2e_run test_followup_scan_pending_503
+e2e_run test_followup_expired_override
 
 e2e_run test_sbom
 

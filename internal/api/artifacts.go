@@ -867,7 +867,7 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		overrideVersion = ""
 	}
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return

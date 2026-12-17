@@ -4,15 +4,13 @@
 #   test_disabled_projects   proxy auth passes (2, 3): disabling project A
 #                            (DELETE /projects/{id}) and re-enabling it
 #                            (PATCH enabled=true) never lets A's overrides
-#                            reach project B; overrides created while A is
-#                            disabled stay scoped to A; A's ALLOW survives a
-#                            disable/enable cycle; the API reports `enabled`.
-#
-# Whether a disabled project's own proxy requests are refused is reported as a
-# KNOWN-DEFECT skip line, not a failure: docs/data-model.md says "Disabled
-# projects reject requests", while the API (openapi: "metadata only in v1.2")
-# and project.Service.Resolve do not check `enabled`. The line turns into a
-# PASS once the gate refuses them.
+#                            reach project B; a disabled A's own requests are
+#                            refused with 403 `project_disabled` (#417), for
+#                            a typosquat AND a clean package, so a block by
+#                            policy cannot pass for the refusal; override
+#                            create on disabled A answers 409; A's ALLOW
+#                            survives a disable/enable cycle; the API reports
+#                            `enabled`.
 #
 # Lever: the typosquat pre-scan (npm), which consults the request project's
 # overrides before any upstream call; fresh project labels per run.
@@ -23,6 +21,38 @@
 _dis_set_enabled() {
     admin_curl -s -o /dev/null -w "%{http_code}" -X PATCH "${E2E_ADMIN_URL}/api/v1/projects/$1" \
         -H "Content-Type: application/json" -d "{\"enabled\":$2}" || true
+}
+
+# _dis_refusal label url → "project_disabled" when the gate refuses the
+# request as a disabled project (403 + error=project_disabled), otherwise
+# "<http code>:<error field>" so a gate_block or a 200 never counts.
+_dis_refusal() {
+    local body code err
+    body=$(mktemp)
+    code=$(curl -s -o "$body" -w "%{http_code}" --max-time 120 -u "$1:${SGW_PROXY_TOKEN}" "$2") || true
+    err=$(jq -r '.error // empty' <"$body" 2>/dev/null || true)
+    rm -f "$body"
+    if [ "$code" = "403" ] && [ "$err" = "project_disabled" ]; then
+        echo "project_disabled"
+    else
+        echo "${code}:${err}"
+    fi
+}
+
+# _dis_audit_count event_type project_id → number of audit rows of that type
+# for the project, paging through /api/v1/audit (newest first) so a long
+# run_all cannot push the rows past the first page.
+_dis_audit_count() {
+    local page=1 total=0 body n rows
+    while [ "$page" -le 100 ]; do
+        body=$(api_get "/api/v1/audit?event_type=$1&per_page=200&page=${page}" 2>/dev/null || true)
+        rows=$(jq '.data | length' <<<"$body" 2>/dev/null || echo 0)
+        n=$(jq --argjson p "$2" '[.data[]? | select(.project_id == $p)] | length' <<<"$body" 2>/dev/null || echo 0)
+        total=$((total + ${n:-0}))
+        [ "${rows:-0}" -lt 200 ] && break
+        page=$((page + 1))
+    done
+    echo "$total"
 }
 
 # _dis_enabled pid → "true" / "false" / "" (GET /projects/{id})
@@ -74,53 +104,52 @@ test_disabled_projects() {
     listed=$(api_get "/api/v1/projects" 2>/dev/null | jq -r --argjson p "$pa" '.projects[]? | select(.id == $p) | .enabled' || true)
     assert_eq "Disabled projects: project list shows A disabled" "false" "$listed"
 
-    # A's own request while disabled: the documented contract is a refusal.
-    out=$(e2e_gate_outcome "$la" GET "$url1")
-    case "$out" in
-        gate_block|error_401|error_403)
-            log_pass "Disabled projects: a disabled project's request is refused (${out})" ;;
-        passed_*)
-            log_skip "KNOWN-DEFECT: disabled project A is still served (${out}); docs/data-model.md says disabled projects reject requests, project.Service.Resolve does not check enabled" ;;
-        *)
-            log_fail "Disabled projects: unexpected answer for disabled A: ${out}" ;;
-    esac
+    # A's own requests while disabled are refused as a disabled project
+    # (#417). The typosquat alone is not enough: once A's ALLOW is ignored it
+    # is a gate_block anyway, so a clean package must be refused too.
+    assert_eq "Disabled projects: disabled A is refused on the typosquat 'lodsah'" \
+        "project_disabled" "$(_dis_refusal "$la" "$url1")"
+    assert_eq "Disabled projects: disabled A is refused on the clean package 'is-number'" \
+        "project_disabled" "$(_dis_refusal "$la" "${E2E_NPM_URL}/is-number")"
+    local dis_audit
+    dis_audit=$(_dis_audit_count PROJECT_DISABLED "$pa")
+    if [ "${dis_audit:-0}" -ge 1 ] 2>/dev/null; then
+        log_pass "Disabled projects: the refusals are audited as PROJECT_DISABLED for A (${dis_audit})"
+    else
+        log_fail "Disabled projects: no PROJECT_DISABLED audit row for A (got '${dis_audit}')"
+    fi
+    e2e_assert_passed "Disabled projects: enabled B still gets the clean package 'is-number'" \
+        "$(e2e_gate_outcome "$lb" GET "${E2E_NPM_URL}/is-number")"
 
     # Isolation holds while A is disabled.
     e2e_assert_blocked "Disabled projects: B stays blocked on 'lodsah' (A disabled)" \
         "$(e2e_gate_outcome "$lb" GET "$url1")"
 
-    # Overrides created on a disabled project stay scoped to it.
-    local allow2 code2
+    # No override can be created for a disabled project (#417).
+    local code2 acount
     code2=$(admin_curl -s -o /dev/null -w "%{http_code}" -X POST "${E2E_ADMIN_URL}/api/v1/overrides" \
         -H "Content-Type: application/json" \
         -d "$(jq -n --argjson p "$pa" '{project_id:$p, ecosystem:"npm", name:"axois", version:"", scope:"package", kind:"allow", reason:"e2e disabled project"}')" || true)
-    log_info "Disabled projects: POST /overrides on disabled A returned ${code2}"
-    case "$code2" in
-        201|200)
-            allow2=$(api_get "/api/v1/overrides?project_id=${pa}&active=true&per_page=200" 2>/dev/null \
-                | jq -r '[.data[]? | select(.name == "axois" and .kind == "allow")][0].id // empty' || true)
-            e2e_assert_blocked "Disabled projects: B is not unblocked by disabled A's new ALLOW on 'axois'" \
-                "$(e2e_gate_outcome "$lb" GET "$url2")"
-            local bcount
-            bcount=$(api_get "/api/v1/overrides?project_id=${pb}&per_page=200" 2>/dev/null \
-                | jq '[.data[]? | select(.name == "axois" or .name == "lodsah")] | length' || echo "")
-            assert_eq "Disabled projects: B lists none of A's overrides" "0" "$bcount"
-            ;;
-        4*)
-            log_pass "Disabled projects: override create on a disabled project refused (${code2})" ;;
-        *)
-            log_fail "Disabled projects: override create on a disabled project answered ${code2}" ;;
-    esac
+    assert_eq "Disabled projects: POST /overrides on disabled A returns 409" "409" "$code2"
+    code2=$(admin_curl -s -o /dev/null -w "%{http_code}" -X POST "${E2E_ADMIN_URL}/api/v1/projects/${pa}/overrides" \
+        -H "Content-Type: application/json" \
+        -d '{"ecosystem":"npm","name":"axois","scope":"package","kind":"allow","reason":"e2e disabled project"}' || true)
+    assert_eq "Disabled projects: POST /projects/{id}/overrides on disabled A returns 409" "409" "$code2"
+    acount=$(api_get "/api/v1/overrides?project_id=${pa}&per_page=200" 2>/dev/null \
+        | jq '[.data[]? | select(.name == "axois")] | length' || echo "")
+    assert_eq "Disabled projects: no 'axois' override was written for disabled A" "0" "$acount"
+    local bcount
+    bcount=$(api_get "/api/v1/overrides?project_id=${pb}&per_page=200" 2>/dev/null \
+        | jq '[.data[]? | select(.name == "axois" or .name == "lodsah")] | length' || echo "")
+    assert_eq "Disabled projects: B lists none of A's overrides" "0" "$bcount"
 
     # --- Re-enable A ---------------------------------------------------------
     assert_eq "Disabled projects: PATCH enabled=true returns 200" "200" "$(_dis_set_enabled "$pa" true)"
     assert_eq "Disabled projects: A reports enabled=true again" "true" "$(_dis_enabled "$pa")"
     e2e_assert_passed "Disabled projects: A's ALLOW survives disable + enable" \
         "$(e2e_gate_outcome "$la" GET "$url1")"
-    if [ -n "${allow2:-}" ]; then
-        e2e_assert_passed "Disabled projects: the ALLOW created while disabled applies to A after enable" \
-            "$(e2e_gate_outcome "$la" GET "$url2")"
-    fi
+    e2e_assert_blocked "Disabled projects: A stays blocked on 'axois' after enable (no ALLOW was created)" \
+        "$(e2e_gate_outcome "$la" GET "$url2")"
     e2e_assert_blocked "Disabled projects: B stays blocked on 'lodsah' after A is re-enabled" \
         "$(e2e_gate_outcome "$lb" GET "$url1")"
     e2e_assert_blocked "Disabled projects: B stays blocked on 'axois' after A is re-enabled" \
@@ -129,6 +158,8 @@ test_disabled_projects() {
     # PATCH enabled=false disables like DELETE.
     assert_eq "Disabled projects: PATCH enabled=false returns 200" "200" "$(_dis_set_enabled "$pb" false)"
     assert_eq "Disabled projects: B reports enabled=false after PATCH" "false" "$(_dis_enabled "$pb")"
+    assert_eq "Disabled projects: B disabled via PATCH is refused" \
+        "project_disabled" "$(_dis_refusal "$lb" "${E2E_NPM_URL}/is-number")"
     e2e_assert_passed "Disabled projects: disabling B leaves A's ALLOW in place" \
         "$(e2e_gate_outcome "$la" GET "$url1")"
     _dis_set_enabled "$pb" true >/dev/null
@@ -139,6 +170,5 @@ test_disabled_projects() {
 
     # Cleanup: revoke so test_override_migration (041) copies nothing.
     e2e_revoke_override "$allow1" >/dev/null
-    [ -n "${allow2:-}" ] && e2e_revoke_override "$allow2" >/dev/null
     return 0
 }

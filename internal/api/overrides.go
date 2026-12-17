@@ -209,7 +209,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	userEmail := userEmailFromRequest(r)
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return
@@ -394,7 +394,7 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	now := time.Now().UTC()
 	userEmail := userEmailFromRequest(r)
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return
@@ -444,18 +444,99 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 // errProjectRequired is returned when an override request names no project.
 var errProjectRequired = errors.New("project_id is required: overrides are per project")
 
-// requireProject writes 404 and returns false when the project does not exist.
+// errProjectDisabledMsg is the 409 body for an override write on a disabled
+// project (#417).
+const errProjectDisabledMsg = "project is disabled: overrides cannot be created for it; re-enable the project first"
+
+// requireProject writes 404 and returns false when the project does not
+// exist, and 409 when it is disabled (#417): a disabled project's proxy
+// requests are refused, so an override for it would never apply.
 func (s *Server) requireProject(w http.ResponseWriter, r *http.Request, projectID int64) bool {
-	var n int
-	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM projects WHERE id = ?`, projectID).Scan(&n); err != nil {
-		writeError(w, http.StatusInternalServerError, "project lookup failed")
-		return false
-	}
-	if n == 0 {
+	var enabled bool
+	err := s.db.QueryRowContext(r.Context(), `SELECT enabled FROM projects WHERE id = ?`, projectID).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "project not found")
 		return false
 	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return false
+	}
+	if !enabled {
+		writeError(w, http.StatusConflict, errProjectDisabledMsg)
+		return false
+	}
 	return true
+}
+
+// beginOverrideWriteTx starts a transaction for an override write and takes
+// the database write lock up front. On SQLite (WAL) a deferred transaction
+// that reads before it writes fails with SQLITE_BUSY_SNAPSHOT when another
+// writer commits in between; a write as the first statement makes SQLite
+// wait for the lock (busy_timeout) instead. The statement matches no row, so
+// on PostgreSQL it is a no-op and takes no row lock.
+func beginOverrideWriteTx(ctx context.Context, db *config.GateDB) (*config.GateTx, error) {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE policy_overrides SET revoked = revoked WHERE id = -1`); err != nil {
+		_ = tx.Rollback()
+		return nil, fmt.Errorf("taking override write lock: %w", err)
+	}
+	return tx, nil
+}
+
+// revokeExpiredOverrideSlot revokes the active overrides on o's unique-index
+// key whose expires_at has passed (#422). Such a row no longer applies but
+// still holds idx_policy_overrides_unique_active, so a new override for the
+// same key would hit a duplicate (409) or be silently folded into the
+// expired row. Each revocation writes an OVERRIDE_REVOKED audit row in the
+// caller's transaction. o.Name and o.Version must be canonical.
+func revokeExpiredOverrideSlot(ctx context.Context, tx *config.GateTx, o projectOverrideRow, actor string, now time.Time) error {
+	eco := scanner.Ecosystem(o.Ecosystem)
+	var rows []struct {
+		ID        int64     `db:"id"`
+		ExpiresAt time.Time `db:"expires_at"`
+	}
+	if err := tx.SelectContext(ctx, &rows,
+		`SELECT id, expires_at FROM policy_overrides
+		  WHERE COALESCE(project_id, 0) = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(eco)+` = ?
+		    AND `+policy.OverrideVersionColumn(eco)+` = ? AND scope = ? AND kind = ?
+		    AND revoked = FALSE AND expires_at IS NOT NULL`,
+		o.ProjectID, o.Ecosystem, o.Name, o.Version, o.Scope, o.Kind); err != nil {
+		return fmt.Errorf("listing expired overrides: %w", err)
+	}
+	for _, row := range rows {
+		// Compared in Go against the same `now` the caller stamps on the
+		// new row, independent of how the driver stores timestamps.
+		if row.ExpiresAt.After(now) {
+			continue
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE policy_overrides SET revoked = TRUE, revoked_at = ? WHERE id = ? AND revoked = FALSE`, now, row.ID)
+		if err != nil {
+			return fmt.Errorf("revoking expired override %d: %w", row.ID, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue
+		}
+		var projectID *int64
+		if o.ProjectID > 0 {
+			pid := o.ProjectID
+			projectID = &pid
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, metadata_json, user_email)
+			 VALUES (?, ?, '', ?, ?, ?, ?)`,
+			now, model.EventOverrideRevoked, projectID,
+			fmt.Sprintf("expired override #%d revoked to make room for a new override on the same key", row.ID),
+			fmt.Sprintf(`{"override_id":%d,"expired_at":%q,"cause":"expired"}`, row.ID, row.ExpiresAt.UTC().Format(time.RFC3339)),
+			actor); err != nil {
+			return fmt.Errorf("auditing expired override %d: %w", row.ID, err)
+		}
+	}
+	return nil
 }
 
 // projectOverrideRow holds the columns of one policy_overrides insert.
@@ -471,14 +552,18 @@ type projectOverrideRow struct {
 	CreatedAt time.Time
 }
 
-// upsertProjectOverride inserts a project override, or reuses the active row
-// with the same key (the unique-active index prevents duplicates). Returns the
-// row ID.
+// upsertProjectOverride inserts a project override, or reuses the active,
+// unexpired row with the same key (the unique-active index prevents
+// duplicates; an expired row is revoked first). Returns the row ID.
 func upsertProjectOverride(ctx context.Context, tx *config.GateTx, o projectOverrideRow) (int64, error) {
 	// Store the canonical name so policy lookups (which normalise the request
 	// name the same way) match regardless of the source spelling.
 	o.Name = scanner.CanonicalPackageName(scanner.Ecosystem(o.Ecosystem), o.Name)
 	o.Version = scanner.CanonicalVersion(scanner.Ecosystem(o.Ecosystem), o.Version)
+	// An expired row on the same key must not be reused (#422).
+	if err := revokeExpiredOverrideSlot(ctx, tx, o, o.CreatedBy, o.CreatedAt); err != nil {
+		return 0, err
+	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)

@@ -30,7 +30,10 @@
 #                                    repository (HEAD/GET/manifest reference),
 #                                    upload sessions are bound to their
 #                                    repository, a known internal repository
-#                                    never falls through to upstream.
+#                                    never falls through to upstream; a push
+#                                    to library/<x> (or any name resolving to
+#                                    a Docker Hub official image) is refused
+#                                    403 DENIED (#421).
 #   test_followup_docker_push_ids    #414/#415/#416: team_a/app vs team/a_app
 #                                    get distinct _push_ ids; a quarantine or
 #                                    override on one never touches the other;
@@ -42,6 +45,11 @@
 #                                    "scan pending (cached)" BLOCKED audit row);
 #                                    a quarantine, a project DENY or any other
 #                                    refusal never does. PostgreSQL passes.
+#   test_followup_expired_override   #422: an expired, never revoked override
+#                                    does not block re-creating it (201, the
+#                                    expired row is revoked with an
+#                                    OVERRIDE_REVOKED audit row); an active
+#                                    one still answers 409. Admin API only.
 #
 # Every check uses fresh project labels and run-unique Docker repositories, so
 # earlier suites and earlier runs cannot leak into the assertions. Package
@@ -118,6 +126,24 @@ _fu_head_code() {
 # _fu_fetch label url outfile → HTTP status; the body is written to outfile.
 _fu_fetch() {
     _fu_curl "$1" -o "$3" -w '%{http_code}' "$2" || true
+}
+
+# _fu_first_fetch_ok desc code → 0 when the first fetch of a known-good
+# package returned 200. Only answers that point at the network or upstream
+# skip the case: 000 (no answer / timeout), 502 (the gate's "upstream fetch
+# failed") and 504. Everything else fails: a gate block (403/410) or a gate
+# 5xx on a known-good package is exactly the regression these checks exist
+# to catch, so it must not turn into a green SKIP.
+_fu_first_fetch_ok() {
+    local desc="$1" code="$2"
+    case "$code" in
+        200) return 0 ;;
+        000|502|504)
+            log_skip "${desc} returned HTTP ${code} (upstream unreachable)" ;;
+        *)
+            log_fail "${desc} returned HTTP ${code}, expected 200 (gate block or gate error on a known-good package)" ;;
+    esac
+    return 1
 }
 
 # _fu_probe label method url [curl args...] →
@@ -354,6 +380,32 @@ _fu_push_image() {
     echo "${code:-000} ${md} ${cd} ${ld}"
 }
 
+# _fu_push_ok desc code → 0 when a push step answered 201. config.e2e.yaml
+# enables push in every pass, so any other answer is a regression (FAIL); only
+# an unreachable gate or a gateway error (000/502/504) is a SKIP. Returns 1 for
+# every non-201 so the caller stops the case.
+_fu_push_ok() {
+    local desc="$1" code="$2"
+    case "$code" in
+        201) return 0 ;;
+        000|blob000|502|blob502|504|blob504)
+            log_skip "${desc}: push returned ${code} (gate unreachable)" ;;
+        *)
+            log_fail "${desc}: push returned ${code}, expected 201" ;;
+    esac
+    return 1
+}
+
+# _fu_push_denied repo → "status|registry error code" of a blob-upload POST.
+_fu_push_denied() {
+    local body code rc
+    body=$(mktemp)
+    code=$(_fu_curl "" -o "$body" -w '%{http_code}' -X POST "${E2E_DOCKER_URL}/v2/$1/blobs/uploads/") || true
+    rc=$(jq -r '.errors[0].code // empty' <"$body" 2>/dev/null) || true
+    rm -f "$body"
+    printf '%s|%s' "${code:-000}" "$rc"
+}
+
 # _fu_manifest label method repo ref → "code|docker-content-digest|registry error code"
 _fu_manifest() {
     local label="$1" method="$2" url="${E2E_DOCKER_URL}/v2/$3/manifests/$4" hdr body code dg rc
@@ -396,14 +448,12 @@ test_followup_maven_per_file() {
     local work code
     work=$(mktemp -d)
     code=$(_fu_fetch "$A" "$jar_url" "${work}/jar1")
-    if [ "$code" != "200" ]; then
-        log_skip "Maven per-file: ${jar} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "Maven per-file: ${jar}" "$code"; then
         rm -rf "$work"
         return 0
     fi
     code=$(_fu_fetch "$A" "$src_url" "${work}/src1")
-    if [ "$code" != "200" ]; then
-        log_skip "Maven per-file: ${src} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "Maven per-file: ${src}" "$code"; then
         rm -rf "$work"
         return 0
     fi
@@ -561,8 +611,7 @@ test_followup_npm_scoped_ids() {
     local work code
     work=$(mktemp -d)
     code=$(_fu_fetch "$A" "$scoped_url" "${work}/t1")
-    if [ "$code" != "200" ]; then
-        log_skip "npm scoped ids: @types/ms@${ver} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "npm scoped ids: @types/ms@${ver}" "$code"; then
         rm -rf "$work"
         return 0
     fi
@@ -711,8 +760,7 @@ test_followup_nuget_casing() {
 
     work=$(mktemp -d)
     code=$(_fu_fetch "$A" "$u_mixed" "${work}/n1")
-    if [ "$code" != "200" ]; then
-        log_skip "NuGet casing: ${id_mixed} ${ver} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "NuGet casing: ${id_mixed} ${ver}" "$code"; then
         rm -rf "$work"
         _fu_nuget_registration_casing "$A" "$B" "$pa" "$pb"
         return 0
@@ -857,8 +905,7 @@ test_followup_gomod_case_paths() {
         zip="${E2E_GOMOD_URL}/${esc}/@v/${ver}.zip"
         gid="go:${mod}:${ver}"
         code=$(_fu_fetch "$A" "$zip" "${work}/${key}1")
-        if [ "$code" != "200" ]; then
-            log_skip "Go case paths: ${mod}@${ver} .zip returned HTTP ${code} (upstream or scanner unavailable)"
+        if ! _fu_first_fetch_ok "Go case paths: ${mod}@${ver} .zip" "$code"; then
             continue
         fi
         assert_eq "Go case paths: ${mod}@${ver} .info relayed for the escaped path" "200" \
@@ -928,8 +975,7 @@ test_followup_docker_push_scope() {
     IFS='|' read -r cfg layer man cd ld md <<<"$img" || true
 
     code=$(_fu_push_blob "$repo_a" "$cd" "$cfg")
-    if [ "$code" != "201" ]; then
-        log_skip "Docker push scope: config upload returned HTTP ${code} (push API unavailable)"
+    if ! _fu_push_ok "Docker push scope: config upload to A" "$code"; then
         return 0
     fi
     assert_eq "Docker push scope: layer upload to A accepted" "201" "$(_fu_push_blob "$repo_a" "$ld" "$layer")"
@@ -981,8 +1027,7 @@ test_followup_docker_push_scope() {
 
     code=$(_fu_curl "" -o /dev/null -w '%{http_code}' -X PUT -H "Content-Type: application/vnd.oci.image.manifest.v1+json" \
         --data-binary "$man" "${E2E_DOCKER_URL}/v2/${repo_a}/manifests/v1") || true
-    if [ "$code" != "201" ]; then
-        log_skip "Docker push scope: manifest PUT to A returned HTTP ${code} (pushed image blocked by policy); remaining steps skipped"
+    if ! _fu_push_ok "Docker push scope: manifest PUT to A" "$code"; then
         return 0
     fi
     local m
@@ -1001,25 +1046,60 @@ test_followup_docker_push_scope() {
     assert_eq "Docker push scope: unknown tag on a known internal repo returns 404 MANIFEST_UNKNOWN" "404|MANIFEST_UNKNOWN" \
         "$(cut -d'|' -f1 <<<"$m")|$(cut -d'|' -f3 <<<"$m")"
 
-    # A pushed name that also exists on Docker Hub: docker.io/library/hello-world
-    # has a 'latest' tag upstream, so a 200 here would be a fall-through.
-    local hw="library/hello-world" hwtag="fu-${run}" pr
-    pr=$(_fu_push_image "$hw" "$hwtag" "${run}-hello")
-    if [ "${pr%% *}" != "201" ]; then
-        log_skip "Docker push scope: push to ${hw} returned ${pr%% *}; fall-through case skipped"
+    # #421: a name a client resolves to a Docker Hub official image is never a
+    # push target, so a push can never shadow the official image.
+    local hw="library/hello-world" n
+    for n in "$hw" "Library/hello-world" "hello-world" "docker.io/${hw}" "index.docker.io/${hw}"; do
+        assert_eq "Docker push scope: blob upload to ${n} is refused 403 DENIED" "403|DENIED" "$(_fu_push_denied "$n")"
+    done
+    local mb2
+    mb2=$(mktemp)
+    code=$(_fu_curl "" -o "$mb2" -w '%{http_code}' -X PUT -H "Content-Type: application/vnd.oci.image.manifest.v1+json" \
+        --data-binary "$man" "${E2E_DOCKER_URL}/v2/${hw}/manifests/fu-${run}") || true
+    assert_eq "Docker push scope: manifest PUT to ${hw} is refused 403 DENIED" "403|DENIED" \
+        "${code}|$(jq -r '.errors[0].code // empty' <"$mb2" 2>/dev/null || true)"
+    rm -f "$mb2"
+    # Never answered by the internal store (not even a row left by an older
+    # gate): HEAD ${hw}:latest is Docker Hub's image.
+    code=$(_fu_manifest "" HEAD "$hw" latest | cut -d'|' -f1)
+    case "$code" in
+        000|429|502|504) log_skip "Docker push scope: HEAD ${hw}:latest returned ${code} (Docker Hub unreachable or rate-limited)" ;;
+        *) assert_eq "Docker push scope: HEAD ${hw}:latest is Docker Hub's image (200)" "200" "$code" ;;
+    esac
+
+    # Fall-through: a pushed internal repository whose name also exists on
+    # Docker Hub (docker/getting-started has a v2/OCI 'latest' upstream) answers
+    # every reference itself, so a 200 for 'latest' would be a fall-through.
+    # Precondition: before the push, HEAD latest MUST be 200 from Docker Hub,
+    # otherwise the 404 assertions below would pass vacuously. Pushing here
+    # shadows docker/getting-started for the rest of the pass (documented
+    # org-namespace overlap); no other suite pulls it.
+    local fw="docker/getting-started" fwtag="fu-${run}" pr up
+    up=$(_fu_manifest "" HEAD "$fw" latest | cut -d'|' -f1)
+    case "$up" in
+        200) : ;;
+        000|429|502|504)
+            log_skip "Docker push scope: HEAD ${fw}:latest before the push returned ${up} (Docker Hub unreachable or rate-limited); fall-through case skipped"
+            return 0 ;;
+        *)
+            log_fail "Docker push scope: HEAD ${fw}:latest before the push returned ${up}, expected 200 from Docker Hub (precondition of the fall-through check)"
+            return 0 ;;
+    esac
+    pr=$(_fu_push_image "$fw" "$fwtag" "${run}-getting-started")
+    if ! _fu_push_ok "Docker push scope: push to ${fw}" "${pr%% *}"; then
         return 0
     fi
-    m=$(_fu_manifest "" GET "$hw" "$hwtag")
-    assert_eq "Docker push scope: the pushed ${hw}:${hwtag} is served" "200" "${m%%|*}"
-    m=$(_fu_manifest "" GET "$hw" latest)
-    assert_eq "Docker push scope: ${hw}:latest is 404 MANIFEST_UNKNOWN, not Docker Hub's image" "404|MANIFEST_UNKNOWN" \
+    m=$(_fu_manifest "" GET "$fw" "$fwtag")
+    assert_eq "Docker push scope: the pushed ${fw}:${fwtag} is served" "200" "${m%%|*}"
+    m=$(_fu_manifest "" GET "$fw" latest)
+    assert_eq "Docker push scope: ${fw}:latest is 404 MANIFEST_UNKNOWN, not Docker Hub's image" "404|MANIFEST_UNKNOWN" \
         "$(cut -d'|' -f1 <<<"$m")|$(cut -d'|' -f3 <<<"$m")"
-    assert_eq "Docker push scope: HEAD ${hw}:latest is 404, not Docker Hub's image" "404" \
-        "$(_fu_manifest "" HEAD "$hw" latest | cut -d'|' -f1)"
-    m=$(_fu_manifest "" GET "$hw" "sha256:$(printf '%064d' 0 | tr 0 a)")
-    assert_eq "Docker push scope: an unknown digest on ${hw} is 404" "404" "${m%%|*}"
-    assert_eq "Docker push scope: an unknown blob on ${hw} is 404" "404" \
-        "$(_fu_code "" "${E2E_DOCKER_URL}/v2/${hw}/blobs/sha256:$(printf '%064d' 0 | tr 0 b)")"
+    assert_eq "Docker push scope: HEAD ${fw}:latest is 404, not Docker Hub's image" "404" \
+        "$(_fu_manifest "" HEAD "$fw" latest | cut -d'|' -f1)"
+    m=$(_fu_manifest "" GET "$fw" "sha256:$(printf '%064d' 0 | tr 0 a)")
+    assert_eq "Docker push scope: an unknown digest on ${fw} is 404" "404" "${m%%|*}"
+    assert_eq "Docker push scope: an unknown blob on ${fw} is 404" "404" \
+        "$(_fu_code "" "${E2E_DOCKER_URL}/v2/${fw}/blobs/sha256:$(printf '%064d' 0 | tr 0 b)")"
     return 0
 }
 
@@ -1063,8 +1143,7 @@ test_followup_docker_push_ids() {
     p2=$(_fu_push_image "$r2" v1 "${run}-r2")
     read -r c1 md1 x ld1 <<<"$p1" || true
     read -r c2 md2 x ld2 <<<"$p2" || true
-    if [ "$c1" != "201" ] || [ "$c2" != "201" ]; then
-        log_skip "Docker IDs: push returned ${c1}/${c2} (push API unavailable or pushed image blocked by policy)"
+    if ! _fu_push_ok "Docker IDs: push to ${r1}" "$c1" || ! _fu_push_ok "Docker IDs: push to ${r2}" "$c2"; then
         return 0
     fi
     assert_eq "Docker IDs: ${r1} stored as ${id1}" "$id1" "$(_fu_field "$id1" '.id // empty')"
@@ -1292,8 +1371,8 @@ test_followup_scan_pending_503() {
     gzip="${E2E_GOMOD_URL}/github.com/pkg/errors/@v/v0.9.1.zip"
     gid="go:github.com/pkg/errors:v0.9.1"
     code=$(_fu_code "$A" "$gzip")
-    if [ "$code" != "200" ]; then
-        log_skip "Scan pending 503: github.com/pkg/errors@v0.9.1 returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "Scan pending 503: github.com/pkg/errors@v0.9.1" "$code"; then
+        :
     else
         p=$(_fu_pending_probe "$B" GET "$gzip" "$gid")
         _fu_assert_pending "Scan pending 503: cached Go module on a scan-pending row" "$p"
@@ -1323,5 +1402,54 @@ test_followup_scan_pending_503() {
     else
         log_fail "Scan pending 503: a Maven miss answered ${p%%|*} with Retry-After '$(cut -d'|' -f2 <<<"$p")'"
     fi
+    return 0
+}
+
+test_followup_expired_override() {
+    log_section "Follow-up #422: an expired override does not block re-creating it"
+    local label pid run body code first second revoked audit
+    run=$(_fu_run_id)
+    label="fu-exp-${run}"
+    pid=$(e2e_project_id "$label")
+    if [ -z "$pid" ]; then
+        log_fail "Expired override: cannot create project ${label}"
+        return 0
+    fi
+    _fu_exp_post() { # $1 = expires_at (may be empty) → "<code> <id>"
+        local out c
+        out=$(mktemp)
+        c=$(admin_curl -s -o "$out" -w "%{http_code}" -X POST "${E2E_ADMIN_URL}/api/v1/projects/${pid}/overrides" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg x "$1" '{ecosystem:"npm", name:"fu-expired-pkg", scope:"package", kind:"deny", reason:"e2e #422"} + (if $x == "" then {} else {expires_at:$x} end)')" || true)
+        echo "${c} $(jq -r '.id // empty' <"$out" 2>/dev/null || true)"
+        rm -f "$out"
+    }
+    read -r code first <<<"$(_fu_exp_post "2020-01-01T00:00:00Z")" || true
+    assert_eq "Expired override: an already expired override is created" "201" "$code"
+    read -r code second <<<"$(_fu_exp_post "")" || true
+    assert_eq "Expired override: re-creating it on the same key returns 201, not 409" "201" "$code"
+    if [ -n "${first:-}" ] && [ -n "${second:-}" ]; then
+        body=$(api_get "/api/v1/projects/${pid}/overrides" 2>/dev/null || true)
+        revoked=$(jq -r --argjson id "$first" '.items[]? | select(.id == $id) | .revoked' <<<"$body" 2>/dev/null || true)
+        assert_eq "Expired override: the expired row is revoked" "true" "$revoked"
+        # Page through OVERRIDE_REVOKED rows (newest first) until the row is
+        # found: a long run_all writes many of them.
+        local page=1 rows n
+        audit=0
+        while [ "$page" -le 100 ]; do
+            body=$(api_get "/api/v1/audit?event_type=OVERRIDE_REVOKED&per_page=200&page=${page}" 2>/dev/null || true)
+            rows=$(jq '.data | length' <<<"$body" 2>/dev/null || echo 0)
+            n=$(jq --arg m "\"override_id\":${first}," --argjson p "$pid" \
+                '[.data[]? | select(.project_id == $p and ((.metadata_json // "") | contains($m)))] | length' <<<"$body" 2>/dev/null || echo 0)
+            audit=$((audit + ${n:-0}))
+            [ "$audit" -gt 0 ] && break
+            [ "${rows:-0}" -lt 200 ] && break
+            page=$((page + 1))
+        done
+        assert_eq "Expired override: one OVERRIDE_REVOKED audit row for the expired row" "1" "$audit"
+    fi
+    read -r code _ <<<"$(_fu_exp_post "")" || true
+    assert_eq "Expired override: an active duplicate still returns 409" "409" "$code"
+    [ -n "${second:-}" ] && e2e_revoke_override "$second" >/dev/null
     return 0
 }

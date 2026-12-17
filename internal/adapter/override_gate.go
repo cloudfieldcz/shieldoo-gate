@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -93,6 +94,9 @@ func IsScanPending(status *model.ArtifactStatus) bool {
 const (
 	CachedRefusalQuarantined = "quarantined (cached)"
 	CachedRefusalScanPending = "scan pending (cached)"
+	// UncachedRefusalHardQuarantine is the BLOCKED audit reason of a
+	// cache-miss refusal by RefuseHardQuarantine.
+	UncachedRefusalHardQuarantine = "hard quarantine (cache miss)"
 )
 
 // CachedRefusalReason returns the BLOCKED audit reason for a cache-hit
@@ -162,14 +166,45 @@ func WriteQuarantineRefusal(ctx context.Context, w http.ResponseWriter, eng *pol
 	return false
 }
 
-// RefuseHardQuarantine writes 403 and returns true when artifactID is under a
+// RefuseCachedHit answers a cache hit that QuarantineBlocks refused (403, or
+// 503 + Retry-After for a scan-pending refusal, see WriteQuarantineRefusal)
+// and writes the BLOCKED audit row with CachedRefusalReason.
+func RefuseCachedHit(w http.ResponseWriter, r *http.Request, db *config.GateDB, eng *policy.Engine, artifactID string, status *model.ArtifactStatus) {
+	pending := WriteQuarantineRefusal(r.Context(), w, eng, artifactID, status)
+	_ = WriteAuditLogCtx(r.Context(), db, model.AuditEntry{
+		EventType:  model.EventBlocked,
+		ArtifactID: artifactID,
+		ClientIP:   r.RemoteAddr,
+		UserAgent:  r.UserAgent(),
+		Reason:     CachedRefusalReason(pending),
+	})
+}
+
+// RefuseHardQuarantine writes 403 plus a BLOCKED audit row
+// (UncachedRefusalHardQuarantine) and returns true when artifactID is under a
 // hard quarantine; it writes 503 and returns true on a status read error.
 // Cache-miss paths call it after the artifact lock and before the upstream
 // download, so a project override never serves a hard-quarantined artifact.
-func RefuseHardQuarantine(w http.ResponseWriter, db *config.GateDB, artifactID string) bool {
-	status, err := GetArtifactStatus(db, artifactID)
+func RefuseHardQuarantine(w http.ResponseWriter, r *http.Request, db *config.GateDB, artifactID string) bool {
+	return refuseHardQuarantine(w, r, db, artifactID, artifactID, UncachedRefusalHardQuarantine)
+}
+
+// GAVRefusalHardQuarantine is the BLOCKED audit reason of a Maven file
+// refused because its GAV row carries a hard quarantine.
+const GAVRefusalHardQuarantine = "hard quarantine (GAV)"
+
+// RefuseGAVHardQuarantine is RefuseHardQuarantine for a Maven file whose GAV
+// row (gavID) carries the quarantine: the BLOCKED audit row names the
+// requested file (fileID) with reason GAVRefusalHardQuarantine, so filtering
+// the audit log by the file id finds it. It runs on cache hits and misses.
+func RefuseGAVHardQuarantine(w http.ResponseWriter, r *http.Request, db *config.GateDB, gavID, fileID string) bool {
+	return refuseHardQuarantine(w, r, db, gavID, fileID, GAVRefusalHardQuarantine)
+}
+
+func refuseHardQuarantine(w http.ResponseWriter, r *http.Request, db *config.GateDB, statusID, auditID, auditReason string) bool {
+	status, err := GetArtifactStatus(db, statusID)
 	if err != nil {
-		log.Error().Err(err).Str("artifact", artifactID).Msg("failed to check artifact status, refusing to serve")
+		log.Error().Err(err).Str("artifact", statusID).Msg("failed to check artifact status, refusing to serve")
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return true
 	}
@@ -178,9 +213,22 @@ func RefuseHardQuarantine(w http.ResponseWriter, db *config.GateDB, artifactID s
 	}
 	WriteJSONError(w, http.StatusForbidden, ErrorResponse{
 		Error:    "quarantined",
-		Artifact: artifactID,
+		Artifact: statusID,
 		Reason:   status.QuarantineReason,
 	})
+	entry := model.AuditEntry{
+		EventType:  model.EventBlocked,
+		ArtifactID: auditID,
+		ClientIP:   r.RemoteAddr,
+		UserAgent:  r.UserAgent(),
+		Reason:     auditReason,
+	}
+	if auditID != statusID {
+		if b, err := json.Marshal(map[string]string{"quarantined_artifact_id": statusID}); err == nil {
+			entry.MetadataJSON = string(b)
+		}
+	}
+	_ = WriteAuditLogCtx(r.Context(), db, entry)
 	return true
 }
 

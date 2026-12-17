@@ -3,6 +3,8 @@ package adapter
 import (
 	"sync"
 	"time"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
 // ServedUnderOverrideAuditInterval is the shortest gap between two
@@ -19,6 +21,14 @@ const ServedUnderOverrideAuditInterval = time.Hour
 // still refused — only the duplicate audit row is skipped.
 const LicenseBlockedAuditInterval = time.Minute
 
+// BlockedAlertInterval is the shortest gap between two alert dispatches for
+// BLOCKED audit rows with the same (artifact, project, reason). Every refused
+// request still writes its audit row; only the Slack/webhook/email alert is
+// skipped, so CI retries against a quarantined package (npm ci, pip install)
+// do not page once per request. In-process, like the audit debouncers: each
+// gate replica alerts at most once per key and interval.
+const BlockedAlertInterval = 15 * time.Minute
+
 // auditDebounceMaxEntries is the hard cap on the keys one debouncer keeps.
 // When the map is full and nothing has expired, the oldest key is evicted, so
 // a flood of distinct keys cannot grow memory without bound. An evicted key
@@ -26,11 +36,13 @@ const LicenseBlockedAuditInterval = time.Minute
 const auditDebounceMaxEntries = 10000
 
 // auditKey identifies one debounced audit event. overrideID is 0 for events
-// that are not tied to an override (LICENSE_BLOCKED).
+// that are not tied to an override (LICENSE_BLOCKED); reason is set only for
+// the BLOCKED alert debounce.
 type auditKey struct {
 	artifactID string
 	projectID  int64
 	overrideID int64
+	reason     string
 }
 
 // auditDebouncer lets one event per key through per interval. It is
@@ -103,9 +115,30 @@ func (d *auditDebouncer) reset() {
 }
 
 var (
-	servedOverrideAudit = newAuditDebouncer(ServedUnderOverrideAuditInterval)
-	licenseBlockedAudit = newAuditDebouncer(LicenseBlockedAuditInterval)
+	servedOverrideAudit  = newAuditDebouncer(ServedUnderOverrideAuditInterval)
+	licenseBlockedAudit  = newAuditDebouncer(LicenseBlockedAuditInterval)
+	blockedAlertDebounce = newAuditDebouncer(BlockedAlertInterval)
 )
+
+// allowAlert reports whether the alert for entry should be dispatched:
+// BLOCKED alerts are debounced per (artifact, project, reason) and
+// BlockedAlertInterval; every other event always alerts.
+func allowAlert(entry model.AuditEntry) bool {
+	if entry.EventType != model.EventBlocked {
+		return true
+	}
+	k := auditKey{artifactID: entry.ArtifactID, reason: entry.Reason}
+	if entry.ProjectID != nil {
+		k.projectID = *entry.ProjectID
+	}
+	return blockedAlertDebounce.allow(k)
+}
+
+// ResetBlockedAlertDebounce clears the BLOCKED alert debounce state. Tests
+// call it so state from an earlier test does not suppress an alert.
+func ResetBlockedAlertDebounce() {
+	blockedAlertDebounce.reset()
+}
 
 // ResetServedUnderOverrideDebounce clears the cache-hit audit debounce state.
 // Tests call it so state from an earlier test does not suppress a row.

@@ -15,7 +15,7 @@ Shieldoo Gate is a transparent caching proxy that scans every artifact before se
 - [Scanners](scanners.md) — scan engine, built-in and external scanners, aggregation, threat feed and its [health / failure escalation](scanners.md#feed-health-and-failure-escalation), [scratch cleanup / temp janitor](scanners.md#scratch-cleanup-temp-janitor)
 - [SBOM Export](sbom.md) — per-project CycloneDX 1.5 SBOM download (`GET /api/v1/projects/{id}/sbom`)
   - [Version-Diff Scanner](scanners/version-diff.md) — AI-driven cross-version semantic analysis (replaces v1.x heuristic, see [ADR-005](adr/ADR-005-ai-driven-version-diff.md))
-- [Vulnerability Scan](vulnerability-scan.md) — push-from-CI CycloneDX SBOM scanning (OSV + Trivy), [background schedulers](vulnerability-scan.md#background-schedulers) (rescan, stale-run reaper, retention), per-component CVE ignore lifecycle, [scan delta and alerting](vulnerability-scan.md#scan-delta-and-alerting), [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping), optional AI surfaces (see [ADR-007](adr/ADR-007-vulnerability-scan.md))
+- [Vulnerability Scan](vulnerability-scan.md) — push-from-CI CycloneDX SBOM scanning (OSV + Trivy), [background schedulers](vulnerability-scan.md#background-schedulers) (rescan, stale-run reaper, retention), per-component CVE ignore lifecycle, [finding severity](vulnerability-scan.md#finding-severity) (CVSS v3/v4 vector scoring), [scan delta and alerting](vulnerability-scan.md#scan-delta-and-alerting), [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping), optional AI surfaces (see [ADR-007](adr/ADR-007-vulnerability-scan.md))
   - [New-CRITICAL notifications](vuln-notifications.md) — per-project e-mail recipients for new CRITICAL findings from the scheduled rescan, idempotent per scan run
 - [Protocol Adapters](adapters.md) — PyPI, npm, NuGet, Docker, Maven, RubyGems, Go Modules proxy implementations and routing
 - [Policy Engine](policy.md) — evaluation order, overrides, allowlists, aggregation rules, policy tiers (v1.2), AI triage
@@ -124,6 +124,7 @@ Every proxy request authenticates with **HTTP Basic Auth**: `PROJECT:TOKEN`. The
 - **Don't care about projects?** Use `default` as the username. Migration 018 seeds this project on first boot.
 - **Want segmentation?** Pick any label matching `[a-z0-9][a-z0-9_-]{0,63}` (e.g. `backend-team`, `data-pipeline`, `ci-jenkins`). In **lazy** mode (default) the project auto-creates on first use.
 - **Need strong separation?** Run in **strict** mode and have an admin pre-create projects at `POST /api/v1/projects`. Per-project license policy overrides — see [Policy Engine](policy.md) — work in both modes.
+- **Disabled projects are refused.** After an admin disables a project (`DELETE /api/v1/projects/{id}` or `PATCH {"enabled": false}`), every proxy request with that label gets **403 `project_disabled`** (audited as `PROJECT_DISABLED`); the gate never falls back to `default` or another project. Re-enable with `PATCH {"enabled": true}`. With proxy auth off (`proxy_auth.enabled=false`) there is no project context, so disabling `default` has no effect.
 
 ```bash
 # pip / uv
