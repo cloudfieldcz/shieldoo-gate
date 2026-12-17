@@ -5,6 +5,32 @@
 test_version_diff() {
     log_section "Version Diff Analysis Tests"
 
+    # Without the AI bridge, version-diff (required in config.e2e.yaml) answers
+    # UNKNOWN for every artifact that has a cached earlier version, and the gate
+    # must fail closed (503). The Makefile enables AI only in pass 4; earlier
+    # suites (test_pypi) cache six 1.17.0, so six 1.16.0 has a baseline here.
+    if [ "${AI_SCANNER_ENABLED:-false}" != "true" ]; then
+        local cached_six wheel_path status
+        cached_six=$(api_jq "/api/v1/artifacts?ecosystem=pypi&per_page=200" \
+            '[.data[] | select(.name == "six" and .version != "1.16.0")] | length' 2>/dev/null || echo 0)
+        if [ "${cached_six:-0}" -lt 1 ]; then
+            log_skip "VersionDiff: AI disabled and no cached six baseline; LLM diff path runs in pass 4"
+            return
+        fi
+        wheel_path=$(curl -sf "${E2E_CURL_AUTH[@]}" "${E2E_PYPI_URL}/simple/six/" \
+            | grep -o 'href="[^"]*six-1\.16\.0-py2\.py3-none-any\.whl' | head -n1 | sed 's/^href="//')
+        if [ -z "$wheel_path" ]; then
+            log_fail "VersionDiff: six 1.16.0 wheel link not found on the gate simple page"
+            return
+        fi
+        case "$wheel_path" in http*) ;; *) wheel_path="${E2E_PYPI_URL}${wheel_path}" ;; esac
+        status=$(curl -s -o /dev/null -w "%{http_code}" "${E2E_CURL_AUTH[@]}" "$wheel_path")
+        assert_eq "VersionDiff: AI disabled, required version-diff with a baseline fails closed (HTTP 503)" \
+            "503" "$status"
+        log_skip "VersionDiff: LLM diff path needs the AI scanner (AI_SCANNER_ENABLED=true, pass 4)"
+        return
+    fi
+
     # ------------------------------------------------------------------
     # 1. Install a package to establish a baseline version in cache
     #    Use "six" — small, stable, always available on PyPI.
