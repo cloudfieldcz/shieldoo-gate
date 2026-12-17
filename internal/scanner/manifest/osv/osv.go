@@ -5,14 +5,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/manifest"
+	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 )
@@ -121,21 +126,35 @@ type batchPackage struct {
 type batchResp struct {
 	Results []batchResult `json:"results"`
 }
+
+// batchResult decodes only the vuln IDs: querybatch returns id + modified, and
+// severity comes from the /v1/vulns/{id} hydration. Fields not declared here are
+// ignored, so an upstream that adds objects (e.g. database_specific) cannot break
+// decoding of the whole chunk.
 type batchResult struct {
 	Vulns []struct {
-		ID       string                   `json:"id"`
-		Severity []map[string]interface{} `json:"severity,omitempty"`
-		Summary  string                   `json:"summary,omitempty"`
-		Database string                   `json:"database_specific,omitempty"`
+		ID string `json:"id"`
 	} `json:"vulns,omitempty"`
 }
 
+// osvSeverity is one entry of the OSV severity[] array. Score is a CVSS vector
+// string for CVSS_V2/V3/V4, a label for "Ubuntu", and in some feeds a plain
+// number (as a string or a JSON number). It stays raw so that an out-of-range
+// JSON number (1e999) cannot fail decoding of the whole record.
+type osvSeverity struct {
+	Type  string          `json:"type"`
+	Score json.RawMessage `json:"score"`
+}
+
 // vulnDetail is the response shape for /v1/vulns/{id}; we hydrate severity here.
+// DatabaseSpecific stays raw: its shape differs per source database, and a
+// strict type would make one odd record fail the whole hydration.
 type vulnDetail struct {
-	ID       string                   `json:"id"`
-	Summary  string                   `json:"summary"`
-	Severity []map[string]interface{} `json:"severity"`
-	Affected []struct {
+	ID               string          `json:"id"`
+	Summary          string          `json:"summary"`
+	Severity         []osvSeverity   `json:"severity"`
+	DatabaseSpecific json.RawMessage `json:"database_specific,omitempty"`
+	Affected         []struct {
 		Package struct {
 			Name      string `json:"name"`
 			Ecosystem string `json:"ecosystem"`
@@ -372,34 +391,79 @@ func firstFixedVersion(d vulnDetail, pkgName, ecosystem string) string {
 	return ""
 }
 
-// severityFromOSV picks the highest-scoring CVSS entry from the severity[] block.
+// severityFromOSV derives a finding's severity and CVSS score from an OSV record.
+// Sources, highest wins:
+//   - severity[] CVSS_V3 / CVSS_V4 vectors, scored per the FIRST specification
+//     (manifest.ScoreFromCVSSVector);
+//   - severity[] plain numeric scores ("8.1" or 8.1);
+//   - severity[] "Ubuntu" priority labels;
+//   - database_specific.severity labels (GHSA LOW/MODERATE/HIGH/CRITICAL).
+//
+// The returned score is the highest computed or numeric CVSS score (0 when only
+// labels are available); the severity is the higher of that score's band and
+// the labels. CVSS v2 vectors and malformed vectors contribute nothing.
 func severityFromOSV(d vulnDetail) (scanner.Severity, float64) {
 	maxScore := 0.0
+	labelSev := scanner.SeverityInfo
 	for _, s := range d.Severity {
-		// Score may be a numeric string like "8.1" OR a CVSS vector string.
-		raw, ok := s["score"]
-		if !ok {
+		raw := strings.TrimSpace(string(s.Score))
+		if raw == "" || raw == "null" {
 			continue
 		}
-		switch v := raw.(type) {
-		case string:
-			// Try to parse numeric prefix.
-			if score, ok := tryParseFloat(v); ok && score > maxScore {
-				maxScore = score
+		if raw[0] != '"' {
+			// JSON number.
+			if score, ok := validScore(raw); ok {
+				maxScore = math.Max(maxScore, score)
+			} else {
+				log.Debug().Str("vuln_id", d.ID).Str("score", raw).Msg("osv: ignoring out-of-range numeric severity score")
 			}
-		case float64:
-			if v > maxScore {
-				maxScore = v
+			continue
+		}
+		var v string
+		if json.Unmarshal(s.Score, &v) != nil {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch {
+		case strings.HasPrefix(v, "CVSS:"):
+			if score, err := manifest.ScoreFromCVSSVector(v); err == nil {
+				maxScore = math.Max(maxScore, score)
+			} else {
+				log.Debug().Err(err).Str("vuln_id", d.ID).Str("type", s.Type).Msg("osv: ignoring unscorable CVSS vector")
+			}
+		case strings.EqualFold(s.Type, "Ubuntu"):
+			labelSev = manifest.MaxSeverity(labelSev, manifest.SeverityFromString(v))
+		default:
+			if _, err := strconv.ParseFloat(v, 64); err != nil && !errors.Is(err, strconv.ErrRange) {
+				// Not a number at all, e.g. a CVSS v2 vector: nothing to score.
+				log.Debug().Str("vuln_id", d.ID).Str("type", s.Type).Msg("osv: ignoring unsupported severity entry")
+				continue
+			}
+			if score, ok := validScore(v); ok {
+				maxScore = math.Max(maxScore, score)
+			} else {
+				log.Debug().Str("vuln_id", d.ID).Str("score", v).Msg("osv: ignoring out-of-range numeric severity score")
 			}
 		}
 	}
-	return manifest.SeverityFromCVSS(maxScore), maxScore
+	if len(d.DatabaseSpecific) > 0 {
+		var ds struct {
+			Severity json.RawMessage `json:"severity"`
+		}
+		var label string
+		if json.Unmarshal(d.DatabaseSpecific, &ds) == nil && json.Unmarshal(ds.Severity, &label) == nil {
+			labelSev = manifest.MaxSeverity(labelSev, manifest.SeverityFromString(label))
+		}
+	}
+	return manifest.MaxSeverity(manifest.SeverityFromCVSS(maxScore), labelSev), maxScore
 }
 
-func tryParseFloat(s string) (float64, bool) {
-	var f float64
-	_, err := fmt.Sscanf(s, "%f", &f)
-	if err != nil {
+// validScore parses a numeric CVSS score and accepts it only when it is finite
+// and within 0..10, so NaN, ±Inf and overflow ("1e999") can never poison the
+// maximum or reach JSON encoding of findings.
+func validScore(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 10 {
 		return 0, false
 	}
 	return f, true

@@ -21,10 +21,10 @@ Control API (test-runner only, on the same port):
   GET    /_mock/packages                      current registry
   GET    /_mock/health
 
-Severity: the gate reads severity[].score with Sscanf("%f"), so a numeric
-string is what makes a finding CRITICAL today (score >= 9.0). A CVSS vector
-entry (the shape real OSV returns) is included as well, so a future vector
-parser still sees a 9.8 vector, and database_specific.severity says CRITICAL.
+Severity: like real OSV data, a vuln carries only a CVSS v3.1 vector in
+severity[] (no numeric score) and no database_specific.severity, so a CRITICAL
+finding proves the gate scores CVSS vectors itself. The armed "score" picks one
+of the vectors in SCORE_VECTORS (an unknown score is rejected with 400).
 """
 
 import hashlib
@@ -46,7 +46,15 @@ CACHE_TTL = float(os.environ.get("OSV_MOCK_CACHE_TTL", "600"))
 UPSTREAM_TIMEOUT = float(os.environ.get("OSV_MOCK_UPSTREAM_TIMEOUT", "20"))
 MAX_BODY = 8 * 1024 * 1024
 
-CRITICAL_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"  # base 9.8
+# Base score -> a CVSS v3.1 vector with exactly that base score.
+SCORE_VECTORS = {
+    10.0: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+    9.8: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+    9.1: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+    7.5: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+    5.3: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+    3.7: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+}
 
 _lock = threading.Lock()
 # (ecosystem, name) -> [{"id","score","fixed","summary"}]
@@ -83,8 +91,7 @@ def _local_result(eco, name):
         vulns = list(_registry.get((eco, name), []))
     if not vulns:
         return {}
-    # Real querybatch returns id + modified only; database_specific must NOT be
-    # sent here (the gate decodes it into a string field).
+    # Real querybatch returns id + modified only.
     return {"vulns": [{"id": v["id"], "modified": "2026-01-01T00:00:00Z"} for v in vulns]}
 
 
@@ -94,7 +101,6 @@ def _vuln_detail(vid):
     if hit is None:
         return None
     eco, name, v = hit
-    score = float(v.get("score", 9.8))
     events = [{"introduced": "0"}]
     if v.get("fixed"):
         events.append({"fixed": v["fixed"]})
@@ -102,15 +108,11 @@ def _vuln_detail(vid):
         "id": vid,
         "summary": v.get("summary") or ("E2E synthetic vulnerability in %s" % name),
         "modified": "2026-01-01T00:00:00Z",
-        "severity": [
-            {"type": "CVSS_V3", "score": CRITICAL_VECTOR},
-            {"type": "CVSS_V3", "score": "%.1f" % score},
-        ],
+        "severity": [{"type": "CVSS_V3", "score": SCORE_VECTORS[v["score"]]}],
         "affected": [{
             "package": {"name": name, "ecosystem": eco},
             "ranges": [{"type": "ECOSYSTEM", "events": events}],
         }],
-        "database_specific": {"severity": "CRITICAL" if score >= 9.0 else "HIGH"},
     }
 
 
@@ -237,7 +239,10 @@ class Handler(BaseHTTPRequestHandler):
             for v in vulns:
                 if not isinstance(v, dict) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", str(v.get("id", ""))):
                     raise ValueError("each vuln needs an id matching [A-Za-z0-9._:-]{1,128}")
-                clean.append({"id": v["id"], "score": float(v.get("score", 9.8)),
+                score = round(float(v.get("score", 9.8)), 1)
+                if score not in SCORE_VECTORS:
+                    raise ValueError("score must be one of %s" % sorted(SCORE_VECTORS))
+                clean.append({"id": v["id"], "score": score,
                               "fixed": str(v.get("fixed", "")), "summary": str(v.get("summary", ""))})
         except (ValueError, TypeError, AttributeError) as e:
             return self._send(400, {"error": str(e)})

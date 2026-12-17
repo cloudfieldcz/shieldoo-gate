@@ -404,9 +404,10 @@ test-runner. Every other pass skips the suite.
 
 The mock answers only `sgw-e2e-*` packages itself and relays everything else to
 `api.osv.dev` byte for byte, so the other `vuln_scan_*` suites see the same OSV
-data as in passes 1 and 2. Its severity entry carries a numeric score (`"9.8"`):
-the gate's OSV client parses `severity[].score` as a number and does not read
-CVSS vectors.
+data as in passes 1 and 2. Like real OSV records, an armed vuln carries only a
+CVSS v3.1 vector in `severity[]` (the armed `score`, e.g. `9.8`, selects a vector
+with exactly that base score) and no `database_specific.severity`, so a CRITICAL
+finding proves the gate scores CVSS vectors itself (#419).
 
 Side effects of the 20s sweep, for the rest of pass 3: every enabled component
 with a scan is rescanned every 20s, which adds a `scan_runs` row, an SBOM blob and
