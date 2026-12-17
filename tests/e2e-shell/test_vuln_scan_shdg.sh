@@ -108,7 +108,12 @@ _shdg_assert_fail_on_critical() {
     local label="$1" rc="$2" out="$3"
     case "$rc" in
         1)
-            log_pass "${label}: rc=1 as expected (criticals reported)"
+            # shdg also exits 1 when the upload fails, so rc=1 alone proves nothing.
+            if printf '%s' "$out" | jq -e '.new_critical_count > 0' >/dev/null 2>&1; then
+                log_pass "${label}: rc=1 as expected (new criticals reported)"
+            else
+                log_fail "${label}: rc=1 but no run with new CRITICALs in output: ${out}"
+            fi
             return
             ;;
         0) ;;
@@ -118,15 +123,14 @@ _shdg_assert_fail_on_critical() {
             ;;
     esac
     local run_id run crit new_crit
-    run_id=$(printf '%s' "$out" | jq -r '.id // empty' 2>/dev/null | tail -1)
+    run_id=$(printf '%s' "$out" | jq -r '.id // empty' 2>/dev/null | tail -1) || true
     if [ -z "$run_id" ]; then
         log_fail "${label}: rc=0 and no scan run id in shdg output: ${out}"
         return
     fi
-    run=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${run_id}" \
-        -H "Authorization: Bearer ${SGW_PROXY_TOKEN}")
-    crit=$(printf '%s' "$run" | jq -r '.critical_count // empty' 2>/dev/null)
-    new_crit=$(printf '%s' "$run" | jq -r '.new_critical_count // empty' 2>/dev/null)
+    run=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${run_id}") || true
+    crit=$(printf '%s' "$run" | jq -r '.critical_count // empty' 2>/dev/null) || true
+    new_crit=$(printf '%s' "$run" | jq -r '.new_critical_count // empty' 2>/dev/null) || true
     if [ -z "$crit" ]; then
         log_fail "${label}: rc=0 and scan run ${run_id} could not be read"
     elif [ "$crit" -gt 0 ]; then
