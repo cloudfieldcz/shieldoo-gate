@@ -238,6 +238,7 @@ Work through this list for the release that ships per-project overrides (epic #3
 
 **Before the upgrade**
 
+- [ ] **Stop every old replica first (no rolling upgrade).** Stop the old gate, or scale every old-version replica to zero, before the first new replica starts. Helm: keep `updateStrategy.type: Recreate` (the chart default). Docker Compose: `docker compose up -d` recreates the single gate container, which is enough. Data migrations 048, 049, 050 and 051 move artifacts to new IDs and delete the old ones, so an old replica that keeps serving returns 403 for clean cached packages and images and can miss quarantines stored under the new IDs. The advisory lock serialises only the new replicas. Take a database backup, because a rollback needs it. See [No rolling upgrade](#no-rolling-upgrade-stop-every-old-replica-first).
 - [ ] **PostgreSQL:** connect directly or through a session-mode pooler, also with one replica. PgBouncer in transaction mode can leave the migration lock held. See [PostgreSQL connection](#postgresql-direct-or-session-mode-connection-only).
 - [ ] **SQLite:** run `PRAGMA foreign_key_check;` on a copy of the database and delete orphan `scan_findings` rows. See [SQLite foreign keys](#sqlite-foreign-keys-enforced-on-every-connection).
 - [ ] **Overrides:** run the pre-upgrade query and revoke ALLOW overrides you do not want copied into every project. See [Upgrading to ADR-023](policy.md#upgrading-to-adr-023).
@@ -280,6 +281,30 @@ Work through this list for the release that ships per-project overrides (epic #3
 - A manual component rescan answers `409` while a scan is in flight, after a newer SBOM, or for a disabled project. See [Rescan sweep](vulnerability-scan.md#rescan-sweep-vs-a-concurrent-sbom-upload).
 
 ## Upgrade notes
+
+### No rolling upgrade: stop every old replica first
+
+This release cannot run next to an older one on the same database. Stop or scale to zero every old-version replica before the first new replica starts; the new replica then runs the migrations alone.
+
+Why: the Go data migrations rewrite artifact IDs, and a release older than this one looks artifacts up under the old IDs.
+
+| Migration | What it does to the old ID | What an old replica does |
+|---|---|---|
+| `048_npm_scoped_artifact_ids` | Moves scoped npm artifacts (`npm:foo_bar:…` → `npm:_3_foo_bar:…`); deletes the legacy row unless it was quarantined | Cached file: cache-integrity check finds no SHA-256 → **403** for a clean package. Uncached: re-downloads and scans under the legacy ID |
+| `049_nuget_canonical_artifact_ids` | Merges every spelling into the lowercase canonical ID; deletes the legacy rows | Mixed-case request: **403** on a cache hit; on a miss it re-downloads and scans as new, **without** a quarantine that sits on the canonical ID |
+| `050_docker_internal_artifact_ids` | Moves pushed images to `docker:_push_…`; deletes the legacy row (kept only for collisions) | Manifest in the cache: **403** for a normal image |
+| `051_docker_upstream_artifact_ids` | Moves pull-through images to `docker:_pull_…`; deletes the legacy row (kept only for collisions) | Same as 050, for every cached pull-through image |
+| `045_override_unique_index_canonical_name` | Canonicalises override names, rebuilds the unique index case-insensitively for NuGet | Low impact: an old replica can miss a renamed override and cannot insert a NuGet override that differs only in case |
+| `047_maven_artifact_file_ids` | Copies only, deletes nothing | Not affected |
+| `046_cve_ignore_expiry_utc` | Rewrites timestamps to UTC, same instant | Not affected |
+
+The PostgreSQL migration lock serialises the start of the **new** replicas only. It does not stop old replicas, which keep serving with the old ID scheme. Other changes in this release need the same cut-over anyway: per-project overrides (migration 041) and the session-mode connection rule.
+
+- **Docker Compose (single node):** `docker compose pull && docker compose up -d` stops the old gate container before the new one starts. Nothing else to do.
+- **Helm / Kubernetes:** the chart's `updateStrategy` defaults to `Recreate`. If you set `RollingUpdate`, set `Recreate` back for this upgrade, or `kubectl scale deployment/<name> --replicas=0` first. With several replicas, scale to zero, upgrade, then scale up.
+- **Other orchestrators:** stop every old-version instance, including ones in other zones or clusters on the same database.
+
+**Rollback** needs the database backup taken before the upgrade. From this release on the gate refuses to start when the database holds a data migration it does not know (`database was migrated by a newer release`, see [Data model](data-model.md#data_migrations)). A rollback without restoring the backup, or an old replica that restarts later, then fails at startup instead of serving. Releases older than this one lack the check, so for them only stopping them first helps.
 
 ### PostgreSQL: direct or session-mode connection only
 
@@ -916,7 +941,9 @@ curl http://localhost:8080/api/v1/health
 
 For production with multiple replicas, you must use PostgreSQL and a shared cache backend (S3, Azure Blob, or GCS). SQLite and local cache do not support multi-replica deployments -- the chart will fail validation if you try.
 
-Replicas may start (or roll) at the same time: on PostgreSQL the schema and data migrations run under a session advisory lock (`pg_try_advisory_lock`, held on a dedicated connection), so one replica applies pending migrations while the others wait and then start against the migrated schema. See [Data Model → Migrations](data-model.md#data_migrations).
+**Upgrades: use `Recreate`.** The chart sets `updateStrategy.type: Recreate`, so Kubernetes stops every old pod before the first new pod starts. Releases with ID-rewriting data migrations, such as the per-project overrides release, must not run old and new pods side by side. See [No rolling upgrade](#no-rolling-upgrade-stop-every-old-replica-first). Switch to `RollingUpdate` only for an upgrade whose notes say it is safe. Expect a short outage on every upgrade.
+
+Replicas may start at the same time: on PostgreSQL the schema and data migrations run under a session advisory lock (`pg_try_advisory_lock`, held on a dedicated connection), so one replica applies pending migrations while the others wait and then start against the migrated schema. See [Data Model → Migrations](data-model.md#data_migrations).
 
 - A waiting replica logs `waiting for migration lock held by another replica` (with the holder's backend pid) every 30 s. It gives up after **15 minutes** — also when the lock connection itself goes half-open — and fails startup with `timed out … waiting for the database migration lock (held by backend pid N …)`; the orchestrator restarts it. If that happens, look up the pid in `pg_stat_activity` — the holder is either still migrating or hung.
 - The lock connection is dialled with a 30 s timeout, so an unreachable database fails startup instead of hanging.
