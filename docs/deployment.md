@@ -356,10 +356,11 @@ Expect after the upgrade:
   gate stopped or idle: every key under `go/` or `go__*/` (after the
   configured `prefix`) with more than four levels
   (`{eco}/{module levels…}/{version}/{sha256}`); a current Go key has exactly
-  four (`{eco}/{escaped module}/{version}/{sha256}`). Until they are deleted,
-  a crafted request whose ID splits into the same levels (a version
-  containing `:`) can find an orphan, but no `artifacts` row matches it, so
-  the integrity check refuses to serve it.
+  four (`{eco}/{escaped module}/{version}/{sha256}`). An orphan cannot be
+  reached: the Go adapter rejects versions containing `/` or `:` with 404
+  (see [Go Modules Adapter](adapters.md#go-modules-adapter)), and even an ID
+  that split into the same levels would have no matching `artifacts` row, so
+  the integrity check would refuse to serve it.
 - Other ecosystems keep their keys.
 
 ### Local cache: encoded directory names (#413)

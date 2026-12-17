@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
@@ -144,6 +146,13 @@ func (a *GoModAdapter) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parsed, err := parseGoModRequest(rawPath)
+	if errors.Is(err, errInvalidVersion) {
+		// GOPROXY protocol: a version the proxy cannot serve is a 404 (the go
+		// command then reports "not found" or tries the next GOPROXY entry);
+		// proxy.golang.org answers malformed versions the same way.
+		http.Error(w, "not found: "+err.Error(), http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{
 			Error:  "invalid request",
@@ -338,6 +347,9 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 
 	if strings.HasSuffix(remainder, ".info") {
 		version := strings.TrimSuffix(remainder, ".info")
+		if err := checkQueryVersion(version); err != nil {
+			return nil, err
+		}
 		return &parsedRequest{
 			modulePath: modulePath,
 			version:    version,
@@ -347,6 +359,9 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 
 	if strings.HasSuffix(remainder, ".mod") {
 		version := strings.TrimSuffix(remainder, ".mod")
+		if err := checkModuleVersion(modulePath, version); err != nil {
+			return nil, err
+		}
 		return &parsedRequest{
 			modulePath: modulePath,
 			version:    version,
@@ -356,6 +371,9 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 
 	if strings.HasSuffix(remainder, ".zip") {
 		version := strings.TrimSuffix(remainder, ".zip")
+		if err := checkModuleVersion(modulePath, version); err != nil {
+			return nil, err
+		}
 		return &parsedRequest{
 			modulePath: modulePath,
 			version:    version,
@@ -364,6 +382,57 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 	}
 
 	return nil, fmt.Errorf("unrecognised action in path: %s", remainder)
+}
+
+// errInvalidVersion marks a request whose version can never exist upstream.
+// ServeHTTP answers it with 404, as the GOPROXY protocol expects for a version
+// the proxy cannot serve.
+var errInvalidVersion = errors.New("invalid version")
+
+// checkQueryVersion validates the version of an .info request. .info also
+// answers version queries (`go get mod@master` asks for master.info), so any
+// well-formed escaped version is allowed: module.UnescapeVersion rejects
+// '/', ':', unescaped uppercase, invalid '!' escapes and other characters
+// that are not valid in a file name.
+func checkQueryVersion(escaped string) error {
+	if _, err := module.UnescapeVersion(escaped); err != nil {
+		return fmt.Errorf("%w: %v", errInvalidVersion, err)
+	}
+	return nil
+}
+
+// checkModuleVersion validates the version of a .mod or .zip request, which
+// the go command only ever sends in canonical form: a canonical semantic
+// version (pseudo-versions included), optionally with the "+incompatible"
+// build suffix, whose major version matches the module path
+// (module.CheckPathMajor: /vN and gopkg.in .vN suffixes; +incompatible only
+// for major >= 2 without a suffix, as the go command enforces). The check runs on the unescaped version;
+// the escaped wire form is kept as the parsed version, so artifact IDs do not
+// change. Without it a version with '/' or ':' flowed into the artifact ID
+// (#423).
+func checkModuleVersion(modulePath, escaped string) error {
+	v, err := module.UnescapeVersion(escaped)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errInvalidVersion, err)
+	}
+	build := semver.Build(v)
+	if !semver.IsValid(v) || (build != "" && build != "+incompatible") || semver.Canonical(v)+build != v {
+		return fmt.Errorf("%w: %q is not a canonical module version", errInvalidVersion, v)
+	}
+	_, pathMajor, ok := module.SplitPathVersion(modulePath)
+	if !ok {
+		return fmt.Errorf("%w: invalid module path %q", errInvalidVersion, modulePath)
+	}
+	if err := module.CheckPathMajor(v, pathMajor); err != nil {
+		return fmt.Errorf("%w: %s@%s: %v", errInvalidVersion, modulePath, v, err)
+	}
+	if build == "+incompatible" && (pathMajor != "" || semver.Major(v) == "v0" || semver.Major(v) == "v1") {
+		// CheckPathMajor accepts v2.0.0+incompatible for a /v2 path and
+		// v1.x+incompatible; the go command does not: +incompatible marks a
+		// v2+ module without a major version suffix.
+		return fmt.Errorf("%w: %s@%s: +incompatible not allowed with a major version suffix", errInvalidVersion, modulePath, v)
+	}
+	return nil
 }
 
 // unescapeModulePath decodes a GOPROXY-encoded module path.
