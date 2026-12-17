@@ -654,6 +654,12 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           description: The project is disabled (#417); no override is created
+        "413":
+          description: Request body larger than 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/overrides/{id}:
     parameters:
@@ -721,6 +727,12 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "409":
           description: "`legacy_docker_artifact`: the artifact is a legacy Docker row kept as history, or the project is disabled (#417); no override is created"
+        "413":
+          description: Request body larger than 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/stats/summary:
     get:
@@ -2318,6 +2330,7 @@ components:
     per_page:
       name: per_page
       in: query
+      description: Page size, 1-200. A value outside that range, or one that does not parse, falls back to 50.
       schema:
         type: integer
         default: 50
