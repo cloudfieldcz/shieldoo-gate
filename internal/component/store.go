@@ -191,15 +191,75 @@ const scanRunColumns = `id, component_id, trigger, status, sbom_blob_path, sbom_
 // upload handler. Modern SQLite (3.35+, the version the embedded driver pins
 // to) supports RETURNING natively.
 func (s *Store) CreateScanRun(ctx context.Context, componentID int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	return s.createScanRun(ctx, componentID, nil, trigger, blobPath, sha256, format, sizeBytes)
+}
+
+// CreateReplayScanRun inserts a pending scan_run that replays the SBOM of
+// sourceRunID, but only while sourceRunID is still the component's newest
+// scan: last_scan_id = sourceRunID and no run of the component is pending,
+// running, or done with a higher id (a done run whose SetLastScanID has not
+// landed yet). Otherwise it returns ErrReplaySuperseded and inserts nothing.
+// The check and the insert run under the component row lock that every
+// CreateScanRun also takes, so an upload is either visible to the check or
+// gets a higher id than the replay (#423).
+func (s *Store) CreateReplayScanRun(ctx context.Context, componentID, sourceRunID int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	return s.createScanRun(ctx, componentID, &sourceRunID, trigger, blobPath, sha256, format, sizeBytes)
+}
+
+// createScanRun inserts a pending scan_run in a transaction that first takes
+// the component row lock with a no-op UPDATE (the same idiom as
+// applyInventoryChunk). On PostgreSQL the lock serialises run creation per
+// component, so run ids are handed out in lock order and a replay's check sees
+// every run created before it; on SQLite the write transaction serialises all
+// writers anyway. replayOf, when set, makes the insert conditional (see
+// CreateReplayScanRun).
+func (s *Store) createScanRun(ctx context.Context, componentID int64, replayOf *int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("scan_run: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	lock := `UPDATE components SET last_scan_id = last_scan_id WHERE id = ?`
+	args := []any{componentID}
+	if replayOf != nil {
+		lock += ` AND last_scan_id = ?`
+		args = append(args, *replayOf)
+	}
+	res, err := tx.ExecContext(ctx, lock, args...)
+	if err != nil {
+		return nil, fmt.Errorf("scan_run: component lock: %w", err)
+	}
+	if replayOf != nil {
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, fmt.Errorf("scan_run: component lock: %w", err)
+		} else if n == 0 {
+			return nil, ErrReplaySuperseded
+		}
+		var newer int64
+		if err := tx.GetContext(ctx, &newer,
+			`SELECT COUNT(*) FROM scan_runs
+			  WHERE component_id = ?
+			    AND (status IN ('pending', 'running') OR (status = 'done' AND id > ?))`,
+			componentID, *replayOf); err != nil {
+			return nil, fmt.Errorf("scan_run: replay check: %w", err)
+		}
+		if newer > 0 {
+			return nil, ErrReplaySuperseded
+		}
+	}
+
 	var id int64
-	err := s.db.QueryRowxContext(ctx,
+	if err := tx.QueryRowxContext(ctx,
 		`INSERT INTO scan_runs
 		   (component_id, trigger, status, sbom_blob_path, sbom_size_bytes, sbom_format, sbom_sha256, started_at)
 		 VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)
 		 RETURNING id`,
-		componentID, trigger, blobPath, sizeBytes, format, sha256, time.Now().UTC()).Scan(&id)
-	if err != nil {
+		componentID, trigger, blobPath, sizeBytes, format, sha256, time.Now().UTC()).Scan(&id); err != nil {
 		return nil, fmt.Errorf("scan_run: insert: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("scan_run: commit: %w", err)
 	}
 	return s.GetScanRun(ctx, id)
 }

@@ -3,7 +3,6 @@ package scheduler_test
 import (
 	"bytes"
 	"context"
-	"io"
 	"sync"
 	"testing"
 	"time"
@@ -162,11 +161,7 @@ type orderingScanService struct {
 	events *[]string
 }
 
-func (o *orderingScanService) GetSBOM(context.Context, int64) ([]byte, error) {
-	return []byte(`{}`), nil
-}
-
-func (o *orderingScanService) Submit(context.Context, int64, io.Reader, int64, string, string, string) (*component.ScanRun, error) {
+func (o *orderingScanService) Replay(context.Context, int64, int64, string, string) (*component.ScanRun, error) {
 	return &component.ScanRun{ID: 99}, nil
 }
 
