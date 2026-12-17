@@ -428,7 +428,7 @@ type ScannerRetryConfig struct {
 type AIConfig struct {
 	Enabled         bool   `mapstructure:"enabled"`
 	Provider        string `mapstructure:"provider"`         // "azure_openai" (default) or "openai"
-	Model           string `mapstructure:"model"`            // e.g. "gpt-5.4-mini"
+	Model           string `mapstructure:"model"`            // e.g. "gpt-6-luna"
 	APIKeyEnv       string `mapstructure:"api_key_env"`      // env var name for API key
 	Timeout         string `mapstructure:"timeout"`          // per-API call timeout, default "15s"
 	MaxInputTokens  int    `mapstructure:"max_input_tokens"` // max tokens sent to LLM, default 32000
@@ -465,7 +465,7 @@ type TyposquatConfig struct {
 
 // VersionDiffConfig holds configuration for the AI-driven version diff scanner.
 // The scanner sends new + previous artifact paths to scanner-bridge over gRPC,
-// where a Python module extracts diffs and calls the LLM (gpt-5.4-mini default).
+// where a Python module extracts diffs and calls the LLM (gpt-6-luna default).
 //
 // Mode "shadow" runs the scanner but ScanResult.Verdict is forced to CLEAN so
 // the policy engine ignores it. Mode "active" passes the LLM verdict through.

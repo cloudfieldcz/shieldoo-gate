@@ -141,14 +141,16 @@ scanners:
   ai:
     enabled: false                   # Opt-in; requires AI_SCANNER_API_KEY env var
     provider: "azure_openai"         # "azure_openai" (default) or "openai"
-    model: "gpt-5.4-mini"           # LLM model for analysis
+    model: "gpt-6-luna"              # LLM model for analysis
     api_key_env: "AI_SCANNER_API_KEY" # Env var name holding the API key
     timeout: "45s"                   # gRPC call deadline to scanner-bridge (code default 45s). NOT the LLM
                                      # API-call timeout — the bridge's internal LLM timeout is a fixed 40s.
     max_input_tokens: 32000          # Max tokens sent to LLM
     bridge_socket: "/tmp/shieldoo-bridge.sock"  # Shared with GuardDog bridge
     azure_endpoint: ""               # Azure OpenAI endpoint URL
-    azure_deployment: "gpt-54-mini"  # Azure deployment name
+    azure_deployment: "gpt-6-luna"   # Azure deployment name
+                                     # The bridge reads its own AI_SCANNER_* env vars (deployment,
+                                     # AI_SCANNER_REASONING_EFFORT, ...), see docs/scanners.md#ai-scanner-llm-based-grpc-bridge
 
   sandbox:
     enabled: false                   # Disabled by default; requires Linux + gVisor (runsc)
@@ -173,7 +175,7 @@ scanners:
 
   # AI-driven version diff scanner (v2.0+). Compares each new version against
   # the most recent CLEAN/SUSPICIOUS cached version via the scanner-bridge and
-  # an LLM call (gpt-5.4-mini default). Replaces the v1.x heuristic — see
+  # an LLM call (gpt-6-luna default). Replaces the v1.x heuristic — see
   # docs/scanners/version-diff.md and ADR-005.
   version_diff:
     enabled: false                      # opt-in; requires scanner-bridge with AI enabled

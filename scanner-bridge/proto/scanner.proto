@@ -27,7 +27,7 @@ message AIScanResponse {
     float  confidence         = 2;  // 0.0–1.0
     repeated string findings  = 3;  // e.g. ["base64+exec in .pth", "network call to non-registry host"]
     string explanation        = 5;  // human-readable summary
-    string model_used         = 6;  // e.g. "gpt-5.4-mini"
+    string model_used         = 6;  // e.g. "gpt-6-luna"
     int32  tokens_used        = 7;  // for monitoring
 }
 

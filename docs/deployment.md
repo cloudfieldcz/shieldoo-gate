@@ -249,6 +249,7 @@ Work through this list for the release that ships per-project overrides (epic #3
 - [ ] **Disabled projects:** check every project with `enabled: false`, including `default`. Their proxy requests now get 403. See [Disabled projects](policy.md#override-tiers).
 - [ ] **Go clients:** do not use `GOPROXY=<gate>|direct`. See [Go modules](#go-modules-refusals-and-invalid-versions).
 - [ ] **Docker push:** move internal images out of `library/` and Docker Hub organisation names. See [Push support](adapters.md#push-support-internal-images).
+- [ ] **AI model (`gpt-6-luna`):** the bridge default deployment is now `gpt-6-luna`. In the bridge env (`.env`) set `AI_SCANNER_AZURE_DEPLOYMENT=gpt-6-luna` and `AI_SCANNER_REASONING_EFFORT=low`, and in `config.yaml` set `scanners.ai.model` / `scanners.ai.azure_deployment` to `gpt-6-luna`. The deployment must exist on your Azure OpenAI resource. **Order matters:** first deploy the new image (`SGW_VERSION`) with the old deployment name, and only then switch `AI_SCANNER_AZURE_DEPLOYMENT` to `gpt-6-luna`. Older bridges send `temperature=0`, which `gpt-6-luna` rejects with HTTP 400, so every AI call fails and a required AI scanner with `on_scan_error: quarantine` blocks every new artifact. The previous deployment still works with the new image if you keep its name in both places. See [Model parameters](scanners.md#model-parameters).
 
 **After the upgrade**
 

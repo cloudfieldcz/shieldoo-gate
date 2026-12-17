@@ -71,7 +71,7 @@ func TestMigration024_UniqueIndexEnforced(t *testing.T) {
 			`INSERT INTO version_diff_results
 			 (artifact_id, previous_artifact, diff_at, verdict, findings_json,
 			  ai_verdict, ai_confidence, ai_model_used, ai_prompt_version, ai_tokens_used)
-			 VALUES (?, ?, datetime('now'), 'CLEAN', '[]', 'CLEAN', 0.9, 'gpt-5.4-mini', 'abc123', 1500)`,
+			 VALUES (?, ?, datetime('now'), 'CLEAN', '[]', 'CLEAN', 0.9, 'gpt-6-luna', 'abc123', 1500)`,
 			"art-new", "art-old",
 		)
 		return err
@@ -108,7 +108,7 @@ func TestMigration024_LegacyNullRowCoexistsWithAIRow(t *testing.T) {
 		`INSERT INTO version_diff_results
 		 (artifact_id, previous_artifact, diff_at, verdict, findings_json,
 		  ai_verdict, ai_confidence, ai_model_used, ai_prompt_version, ai_tokens_used)
-		 VALUES (?, ?, datetime('now'), 'CLEAN', '[]', 'CLEAN', 0.9, 'gpt-5.4-mini', 'abc123', 1500)`,
+		 VALUES (?, ?, datetime('now'), 'CLEAN', '[]', 'CLEAN', 0.9, 'gpt-6-luna', 'abc123', 1500)`,
 		"art-new", "art-old",
 	)
 	require.NoError(t, err, "v2.0 row with non-NULL AI columns must coexist with legacy NULL row")
@@ -118,7 +118,7 @@ func TestMigration024_LegacyNullRowCoexistsWithAIRow(t *testing.T) {
 		`INSERT INTO version_diff_results
 		 (artifact_id, previous_artifact, diff_at, verdict, findings_json,
 		  ai_verdict, ai_confidence, ai_model_used, ai_prompt_version, ai_tokens_used)
-		 VALUES (?, ?, datetime('now'), 'CLEAN', '[]', 'CLEAN', 0.9, 'gpt-5.4-mini', 'def456', 1500)`,
+		 VALUES (?, ?, datetime('now'), 'CLEAN', '[]', 'CLEAN', 0.9, 'gpt-6-luna', 'def456', 1500)`,
 		"art-new", "art-old",
 	)
 	require.NoError(t, err, "different prompt_version must coexist")

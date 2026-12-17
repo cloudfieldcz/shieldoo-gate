@@ -61,7 +61,9 @@ services:
       AI_SCANNER_API_KEY: "${AI_SCANNER_API_KEY:-}"
       AI_SCANNER_PROVIDER: "${AI_SCANNER_PROVIDER:-azure_openai}"
       AI_SCANNER_AZURE_ENDPOINT: "${AI_SCANNER_AZURE_ENDPOINT:-}"
-      AI_SCANNER_AZURE_DEPLOYMENT: "${AI_SCANNER_AZURE_DEPLOYMENT:-gpt-54-mini}"
+      AI_SCANNER_AZURE_DEPLOYMENT: "${AI_SCANNER_AZURE_DEPLOYMENT:-gpt-6-luna}"
+      # Reasoning effort for reasoning models (none|low|medium|high|xhigh; empty = model default).
+      AI_SCANNER_REASONING_EFFORT: "${AI_SCANNER_REASONING_EFFORT:-low}"
     restart: unless-stopped
 
 volumes:

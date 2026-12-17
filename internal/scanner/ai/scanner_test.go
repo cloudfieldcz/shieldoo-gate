@@ -84,7 +84,7 @@ func TestAIScanner_CleanArtifact_ReturnsClean(t *testing.T) {
 				Verdict:     "CLEAN",
 				Confidence:  0.5,
 				Explanation: "No install-time scripts found.",
-				ModelUsed:   "gpt-5.4-mini",
+				ModelUsed:   "gpt-6-luna",
 				TokensUsed:  0,
 			}
 		},
@@ -117,7 +117,7 @@ func TestAIScanner_OriginalFilename_PassedInRequest(t *testing.T) {
 			return &pb.AIScanResponse{
 				Verdict:    "CLEAN",
 				Confidence: 0.9,
-				ModelUsed:  "gpt-5.4-mini",
+				ModelUsed:  "gpt-6-luna",
 				TokensUsed: 100,
 			}
 		},
@@ -150,7 +150,7 @@ func TestAIScanner_MaliciousArtifact_ReturnsMalicious(t *testing.T) {
 				Confidence:  0.99,
 				Findings:    []string{".pth file with executable code", "double base64 decode + exec"},
 				Explanation: "Malicious .pth file auto-executes credential stealing payload.",
-				ModelUsed:   "gpt-5.4-mini",
+				ModelUsed:   "gpt-6-luna",
 				TokensUsed:  450,
 			}
 		},
@@ -186,7 +186,7 @@ func TestAIScanner_SuspiciousArtifact_ReturnsSuspicious(t *testing.T) {
 				Confidence:  0.7,
 				Findings:    []string{"preinstall script runs external file"},
 				Explanation: "Preinstall hook invokes external JS — unusual but possibly legitimate.",
-				ModelUsed:   "gpt-5.4-mini",
+				ModelUsed:   "gpt-6-luna",
 				TokensUsed:  320,
 			}
 		},

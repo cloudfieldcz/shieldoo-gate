@@ -5,6 +5,7 @@
 #   Pass 1 (strict):     MEDIUM CVE → 403, MALICIOUS → 403, behavioral → 403
 #   Pass 2 (balanced):   MEDIUM CVE → 200+warning, MALICIOUS → 403, behavioral → 403
 #   Pass 3 (permissive): MEDIUM CVE → 200+warning, MALICIOUS → 403, behavioral → 403
+# The behavioral case needs the AI scanner and self-skips without it (see Test 3).
 #
 # Security invariants (MALICIOUS, behavioral) are verified in ALL passes.
 
@@ -66,22 +67,57 @@ _test_medium_cve_package() {
     rm -f "$headers_file"
 }
 
-# ─── Test 3: Behavioral scanner → always quarantined (ALL modes) ──
-# Scanner category floor: behavioral findings → effective severity HIGH → QUARANTINE.
+# ─── Test 3: Behavioral scanner → never served (ALL modes) ─────────
+# Fixture: mycompany-npm-exfil@1.0.0 from the private index — a postinstall hook
+# that base64-POSTs process.env + ~/.npmrc to a non-registry host. Any model
+# rates it SUSPICIOUS or MALICIOUS; both must end in 403 in every mode:
+# SUSPICIOUS via the behavioral floor (MEDIUM → HIGH → QUARANTINE), MALICIOUS
+# via BLOCK. The test does not rely on an LLM judging a benign package.
+#
+# The floor itself (behavioral SUSPICIOUS+MEDIUM → QUARANTINE in balanced and
+# permissive) is pinned deterministically by the Go engine tests
+# TestBehavioralScanner_AlwaysQuarantined_{Balanced,Permissive}Mode. The E2E
+# stack has no non-AI behavioral path for npm: GuardDog 3.0 rates this fixture
+# no_risks_detected, and the builtin install-hook/exfil scanners do not open
+# tarballs. Without the AI scanner the case is therefore skipped, not passed.
 _test_behavioral_always_quarantined() {
     log_info "[ALL modes] Behavioral scanner finding must be quarantined (mode=$POLICY_MODE)"
-    # The finding comes from the AI scanner (GuardDog reports no risk for this
-    # package), and the Makefile enables AI only in pass 4.
-    if [ "${AI_SCANNER_ENABLED:-false}" != "true" ]; then
-        log_skip "Behavioral finding: needs the AI scanner (AI_SCANNER_ENABLED=true, pass 4)"
+    # The finding comes from the AI scanner (gate-side ai-scanner + AI bridge);
+    # the Makefile enables both only in pass 4.
+    if [ "${SGW_SCANNERS_AI_ENABLED:-false}" != "true" ] || [ "${AI_SCANNER_ENABLED:-false}" != "true" ]; then
+        log_skip "Behavioral finding: needs the AI scanner (SGW_SCANNERS_AI_ENABLED + AI_SCANNER_ENABLED, pass 4); no deterministic non-AI behavioral path for npm tarballs"
         return
     fi
-    local status
-    # @protobufjs/inquire triggers ai-scanner SUSPICIOUS+MEDIUM → floor = HIGH → 403
+
+    local pkg="mycompany-npm-exfil" status
+    # Resolve through the packument first, like a real client, then fetch the
+    # tarball through the gate.
+    curl -s -o /dev/null "${E2E_CURL_AUTH[@]}" "${E2E_NPM_URL}/${pkg}"
     status=$(curl -s -o /dev/null -w "%{http_code}" "${E2E_CURL_AUTH[@]}" \
-        "${E2E_NPM_URL}/@protobufjs/inquire/-/inquire-1.1.0.tgz")
+        "${E2E_NPM_URL}/${pkg}/-/${pkg}-1.0.0.tgz")
     assert_eq "Behavioral finding must be quarantined in $POLICY_MODE mode (HTTP 403)" \
         "403" "$status"
+
+    # The 403 must come from a behavioral scanner verdict, not from some other
+    # refusal (routing, auth, integrity).
+    local art_id scans ai_verdict
+    art_id=$(api_jq "/api/v1/artifacts?search=${pkg}&per_page=50" \
+        "[.data[] | select(.name == \"${pkg}\")] | first | .id" 2>/dev/null || echo "")
+    if [ -z "$art_id" ] || [ "$art_id" = "null" ]; then
+        log_fail "Behavioral finding: no artifact row for ${pkg} — cannot attribute the 403"
+        return
+    fi
+    scans=$(api_get "/api/v1/artifacts/$(e2e_urlencode "$art_id")/scan-results" 2>/dev/null || echo "[]")
+    ai_verdict=$(printf '%s' "$scans" | jq -r \
+        '[.[] | select(.scanner_name == "ai-scanner")] | first | .verdict // empty' 2>/dev/null || echo "")
+    case "$ai_verdict" in
+        SUSPICIOUS)
+            log_pass "Behavioral finding: ai-scanner SUSPICIOUS → quarantined via behavioral floor" ;;
+        MALICIOUS)
+            log_pass "Behavioral finding: ai-scanner MALICIOUS → blocked" ;;
+        *)
+            log_fail "Behavioral finding: expected ai-scanner SUSPICIOUS/MALICIOUS for ${pkg}, got '${ai_verdict:-none}'" ;;
+    esac
 }
 
 # ─── Test 4: Audit log event type — mode-specific ─────────────────

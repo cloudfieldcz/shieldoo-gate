@@ -6,7 +6,7 @@
 The `version-diff` scanner detects malicious supply-chain attacks by comparing
 each new package version against its most recent CLEAN/SUSPICIOUS cached
 predecessor. Both versions are sent to the Python `scanner-bridge` over gRPC,
-where extraction and an LLM call (gpt-5.4-mini default) classify the changes
+where extraction and an LLM call (gpt-6-luna default) classify the changes
 as `CLEAN`, `SUSPICIOUS`, or `MALICIOUS`. The Go side maps the verdict to a
 `scanner.Verdict`, persists the result, and applies a deliberate
 `MALICIOUS → SUSPICIOUS` downgrade (see "Verdict mapping" below).

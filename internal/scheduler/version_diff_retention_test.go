@@ -35,7 +35,7 @@ func TestVersionDiffRetention_DeletesOldClean_KeepsSuspiciousAndRecent(t *testin
 			`INSERT INTO version_diff_results
 			 (artifact_id, previous_artifact, diff_at, verdict, findings_json,
 			  ai_verdict, ai_confidence, ai_model_used, ai_prompt_version, ai_tokens_used)
-			 VALUES (?, ?, datetime('now', ?), ?, '[]', ?, 0.5, 'gpt-5.4-mini', ?, 100)`,
+			 VALUES (?, ?, datetime('now', ?), ?, '[]', ?, 0.5, 'gpt-6-luna', ?, 100)`,
 			"art-new", "art-old", "-"+strconv.Itoa(daysAgo)+" days", verdict, verdict,
 			"p"+strconv.Itoa(daysAgo),
 		)

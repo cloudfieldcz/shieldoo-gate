@@ -151,7 +151,7 @@ func TestScan_MavenIdempotencyHitOrOversized_NoPreviousDownload(t *testing.T) {
 		`INSERT INTO version_diff_results
 		 (artifact_id, previous_artifact, diff_at, verdict, findings_json,
 		  ai_verdict, ai_confidence, ai_model_used, ai_prompt_version, ai_tokens_used)
-		 VALUES (?, ?, ?, 'CLEAN', '[]', 'CLEAN', 0.6, 'gpt-5.4-mini', '', 100)`,
+		 VALUES (?, ?, ?, 'CLEAN', '[]', 'CLEAN', 0.6, 'gpt-6-luna', '', 100)`,
 		"maven:g:a:1.1:a-1.1.jar", "maven:g:a:1.0:a-1.0.jar", time.Now().UTC())
 	require.NoError(t, err)
 

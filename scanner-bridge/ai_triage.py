@@ -11,12 +11,16 @@ import json
 import logging
 import re
 
+from llm_params import completion_params
+
 logger = logging.getLogger(__name__)
 
 # Maximum characters per finding description to prevent prompt bloat.
 MAX_DESCRIPTION_CHARS = 200
 # Maximum characters for the AI explanation in the response.
 MAX_EXPLANATION_CHARS = 500
+# Reasoning + output tokens; triage reasoning observed at ~100-250 tokens.
+MAX_COMPLETION_TOKENS = 2048
 
 
 def _sanitize_text(text: str, max_chars: int) -> str:
@@ -84,11 +88,10 @@ async def triage(request, client, model: str) -> dict:
         response = await client.chat.completions.create(
             model=model,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_completion_tokens=2048,
+            **completion_params(MAX_COMPLETION_TOKENS),
         )
 
-        raw = response.choices[0].message.content.strip()
+        raw = (response.choices[0].message.content or "").strip()
         tokens_used = response.usage.total_tokens if response.usage else 0
         logger.info("AI triage raw response for %s/%s@%s: %s",
                      request.ecosystem, request.name, request.version, raw[:500])

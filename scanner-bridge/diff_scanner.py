@@ -6,7 +6,7 @@ Pipeline:
   3. Strict empty-diff shortcut: if raw_counts == (0,0,0), return CLEAN.
   4. Redact known secret patterns from inspected content.
   5. Build the prompt under MAX_INPUT_CHARS, reserving 32 KB for install hooks.
-  6. Single-shot LLM call (temperature=0, JSON response_format).
+  6. Single-shot LLM call (JSON response_format, optional reasoning_effort).
 """
 
 from __future__ import annotations
@@ -21,11 +21,12 @@ import re
 from extractors_diff import EXTRACTORS, DiffPayload, empty_payload
 
 import ai_scanner  # shared OpenAI client + model
+from llm_params import completion_params, describe_empty_response
 
 logger = logging.getLogger(__name__)
 
 PROMPTS_DIR = pathlib.Path(__file__).parent / "prompts"
-MAX_INPUT_CHARS = 128_000               # ~32k tokens for gpt-5.4-mini
+MAX_INPUT_CHARS = 128_000               # ~32k tokens
 INSTALL_HOOK_RESERVATION = 32 * 1024    # bytes reserved for install hooks
 LLM_TIMEOUT_SECONDS = 40.0              # bridge handler timeout is 50 s; this is the openai call cap
 PROMPT_VERSION_PREFIX_LEN = 12          # SHA256[:12] of system prompt — Go uses for cache key
@@ -272,12 +273,13 @@ async def _call_llm(prompt: str, prompt_version: str) -> dict:
         ai_scanner._model, len(prompt), prompt_hash, prompt_version,
     )
 
+    if ai_scanner._client is None:
+        return _unknown(ai_scanner.NOT_CONFIGURED)
+
     try:
         resp = await ai_scanner._client.chat.completions.create(
             model=ai_scanner._model,
-            max_completion_tokens=1024,
-            temperature=0,
-            response_format={"type": "json_object"},
+            **completion_params(ai_scanner.MAX_COMPLETION_TOKENS, json_mode=True),
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
@@ -285,8 +287,10 @@ async def _call_llm(prompt: str, prompt_version: str) -> dict:
             timeout=LLM_TIMEOUT_SECONDS,
         )
         raw = resp.choices[0].message.content
-        if raw is None:
-            return _unknown("LLM returned empty content (finish_reason=length or content_filter)")
+        if not raw:
+            why = describe_empty_response(resp)
+            logger.warning("diff_scanner: LLM returned empty content model=%s %s", ai_scanner._model, why)
+            return _unknown(f"LLM returned empty content ({why})")
         parsed = json.loads(raw)
     except json.JSONDecodeError as e:
         logger.error("diff_scanner: LLM returned invalid JSON: %s", e)

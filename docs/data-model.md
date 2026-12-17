@@ -629,7 +629,7 @@ Stores the results of cross-version comparison analysis performed by the version
 | `ai_verdict` | TEXT | AI scanner verdict (nullable; NULL for legacy heuristic rows) |
 | `ai_confidence` | REAL | AI confidence score 0.0–1.0 (nullable) |
 | `ai_explanation` | TEXT | Human-readable AI explanation of the verdict (nullable) |
-| `ai_model_used` | TEXT | AI model identifier (e.g. `gpt-5.4-mini`) (nullable) |
+| `ai_model_used` | TEXT | AI model identifier (e.g. `gpt-6-luna`) (nullable) |
 | `ai_prompt_version` | TEXT | SHA[:12] of the AI bridge system prompt at scan time (nullable) |
 | `ai_tokens_used` | INTEGER | Total tokens consumed by the AI call (nullable) |
 | `scanner_version` | TEXT | Version of the version-diff scanner that produced the row (nullable; legacy heuristic rows are NULL, v2.0+ rows write `'2.0.0'`) — added by migration 025 |

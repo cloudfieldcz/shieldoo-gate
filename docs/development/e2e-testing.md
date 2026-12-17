@@ -604,6 +604,10 @@ each embeds a **foreign** download host so the 502 is for the *right* reason:
 - `mycompany.nuget.evil` — registration `packageContent` → foreign host → **502**.
 - `mycompany-evil` — gem JSON `gem_uri` → foreign host → **502**.
 
+One fixture is the opposite case, a package the gate *can* fetch but must not serve:
+
+- `mycompany-npm-exfil` — a `postinstall` hook that base64-POSTs `process.env` and `~/.npmrc` to `exfil.attacker.invalid`. `test_policy_tiers` asserts **403** in every mode and that the `ai-scanner` verdict is `SUSPICIOUS` or `MALICIOUS`. It replaces the earlier `@protobufjs/inquire` check, which only passed while the LLM rated that benign package `SUSPICIOUS` (it stopped once `temperature=0` was dropped for reasoning models). The case self-skips without the AI scanner: GuardDog 3.0 rates the fixture `no_risks_detected`, and the builtin `install-hook-analyzer` / `exfil-detector` do not open npm tarballs, so there is no non-AI behavioral path. The behavioral floor itself is pinned by the Go engine tests `TestBehavioralScanner_AlwaysQuarantined_{Balanced,Permissive}Mode`.
+
 The corresponding implementation guarantees (per-ecosystem metadata is a
 scan-bypass surface): fail closed on a foreign download host, fail closed on
 non-parseable/unexpected content, and use a **real parser** (HTML tokenizer for
@@ -760,6 +764,12 @@ yet fixed — see [ADR-017 §Consequences](../adr/ADR-017-multi-upstream-indexes
 
 These are not exercised by the suite; adding a breaker-open scenario fixture would
 require simulating an upstream outage and is left for the follow-up work.
+
+3. **No deterministic non-AI behavioral detection for npm tarballs.** GuardDog 3.0
+   rates the `mycompany-npm-exfil` fixture (an obvious credential-exfil
+   `postinstall`) `no_risks_detected`, and the builtin `install-hook-analyzer` /
+   `exfil-detector` read `package.json` / source files from `LocalPath`, which for
+   npm is the `.tgz` itself. Without the AI scanner such a package is served.
 
 ---
 

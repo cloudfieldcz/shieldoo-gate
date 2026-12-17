@@ -113,6 +113,7 @@ COPY extractors/ extractors/
 COPY extractors_diff/ extractors_diff/
 COPY prompts/ prompts/
 COPY ai_scanner.py .
+COPY llm_params.py .
 COPY ai_triage.py .
 COPY diff_scanner.py .
 COPY scratch_janitor.py .
