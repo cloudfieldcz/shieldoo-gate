@@ -88,7 +88,7 @@ func (c StaleRunReaperConfig) withDefaults() StaleRunReaperConfig {
 // This reaper is the backstop: it marks such rows 'failed' so the next rescan cycle
 // picks the component back up. It deliberately does NOT touch components.last_scan_id.
 // That pointer is only ever advanced on the success path (component.ScanService.Run
-// calls SetLastScanID after UpdateScanRunStatus(StatusDone)), so a wedged pending or
+// advances it in the same transaction that marks the run done, Store.PublishScanRun), so a wedged pending or
 // running row can never be the last_scan_id; repointing it here would rewrite scan
 // history to hide the gap instead of surfacing it.
 //

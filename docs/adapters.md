@@ -849,6 +849,13 @@ gem "rails"
 
 3. **Major version suffix:** Module paths like `github.com/user/repo/v2` are correctly handled -- the `/v2` is part of the module path, not the version.
 
+   **Version validation (#423):** the version is checked before any upstream request or cache lookup, and an invalid one gets **404** with a `not found: invalid version: …` text body. The [GOPROXY protocol](https://go.dev/ref/mod#goproxy-protocol) treats 404/410 as "this version does not exist", and `proxy.golang.org` answers malformed versions the same way.
+   - `.mod` and `.zip`: the go command only sends canonical versions here. The unescaped version (`module.UnescapeVersion`, so `!`-escaped uppercase such as `v1.0.0-!r!c1` works) must be a canonical semantic version. Pseudo-versions count. The only allowed build suffix is `+incompatible`. The major version must match the module path (`module.CheckPathMajor`: `/vN`, gopkg.in `.vN`). `+incompatible` is accepted only for major ≥ 2 on a path without a major suffix (`github.com/!azure/azure-sdk-for-go/@v/v68.0.0+incompatible.zip`). The escaped wire form stays the version in the artifact ID, so IDs don't change.
+   - `.info`: this endpoint also answers version queries (`go get mod@master` requests `master.info`), so the version may be any file-name-safe string (`module.UnescapeVersion`: letters, digits and `!#$%&()+,-.=@[]^_{}~` plus space, uppercase `!`-escaped). It does not have to be semver. `/`, `:`, other characters, unescaped uppercase and invalid `!` escapes are rejected.
+   - `list` and `@latest` carry no version. Their module path is checked by `module.UnescapePath` (`module.CheckPath`), as before.
+
+   Before this check, `/a/@v/b/v1.zip` produced the artifact ID `go:a:b/v1`, whose object-store key collided with module `a/b` at `v1`.
+
 4. **Zip downloads** (`.zip`) trigger the scan-on-download flow. The adapter downloads the module source zip from upstream, scans it, and either serves or blocks it. Blocked modules return HTTP 410 Gone (Go convention).
 
 5. **Metadata and list requests** (`.info`, `.mod`, `list`, `@latest`) are proxied to the upstream without scanning (they carry no download URLs).

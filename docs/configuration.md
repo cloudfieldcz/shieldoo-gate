@@ -715,7 +715,15 @@ first one, could serve the old content against the new recorded SHA-256 (#416). 
 `maven/{group}/{artifact}/{version}/{sha256}` (for example
 `maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses
 `maven__{index}/…`. An ID with an empty segment or a `.` / `..` path element is
-rejected. The Azure Blob, GCS and local backends derive keys from the ID the
+rejected.
+
+Inside a segment, `%` is written as `%25` and `/` as `%2f`
+(`cache.ObjectKeySegments`), so every `/` in a key separates two ID segments and
+the key is injective. A Go ID `go:github.com/google/uuid:v1.6.0` lands at
+`go/github.com%2fgoogle%2fuuid/v1.6.0/{sha256}`. Without the escape a module
+path spread over several key levels, and `go:a/b:v1`, `go:a:b/v1` and
+`go:a:b:v1` shared one key (#423). Segments without `/` and `%` (every other
+ecosystem) are unchanged. The Azure Blob, GCS and local backends derive keys from the ID the
 same way (the local backend uses its own directory layout, see
 [Local Cache Storage Layout](#local-cache-storage-layout)).
 

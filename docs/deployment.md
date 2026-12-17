@@ -339,6 +339,30 @@ Cleanup is optional; with the gate stopped or idle, delete objects whose key
 - `docker/{name}/sha256:{digest}/…` (old digest-reference layout; the new key
   is `docker/{name}/sha256/{digest}/…`).
 
+### Object-store cache: escaped Go module paths (#423)
+
+The S3, Azure Blob and GCS backends now escape `/` (and `%`) inside an artifact
+ID segment (see [Object Key Layout](configuration.md#object-key-layout)). Only
+Go module paths contain `/`, so only Go objects move:
+`go/github.com/google/uuid/v1.6.0/{sha256}` becomes
+`go/github.com%2fgoogle%2fuuid/v1.6.0/{sha256}` (the same for `go__{index}/…`).
+Expect after the upgrade:
+
+- Every cached Go module is a cache miss once: the next request re-downloads,
+  re-scans and stores it under the new key. Verdicts, quarantine status and
+  overrides live in the database and are not affected. A rescan skips the
+  module until then, because it is not in the cache.
+- The old Go objects are orphaned and only cost storage. Delete them with the
+  gate stopped or idle: every key under `go/` or `go__*/` (after the
+  configured `prefix`) with more than four levels
+  (`{eco}/{module levels…}/{version}/{sha256}`); a current Go key has exactly
+  four (`{eco}/{escaped module}/{version}/{sha256}`). An orphan cannot be
+  reached: the Go adapter rejects versions containing `/` or `:` with 404
+  (see [Go Modules Adapter](adapters.md#go-modules-adapter)), and even an ID
+  that split into the same levels would have no matching `artifacts` row, so
+  the integrity check would refuse to serve it.
+- Other ecosystems keep their keys.
+
 ### Local cache: encoded directory names (#413)
 
 The `local` cache backend now encodes every artifact ID segment into one

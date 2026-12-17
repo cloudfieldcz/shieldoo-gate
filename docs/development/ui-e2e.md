@@ -87,7 +87,11 @@ migration 041 markers. [`flows/project-overrides.spec.ts`](../../ui/e2e/flows/pr
 (Project Detail Overrides tab: ecosystem groups collapse/expand, revoke dialog sends the POST and
 the list refreshes, read-only CVE ignores with a component link, Components column on both the tab
 and the Overrides page) mocks `/projects/{id}/exceptions` and the revoke endpoint for the same
-reason: component SBOM inventories and CVE ignores need a scan-upload token. Mocked tokens must be obviously fake, because
+reason: component SBOM inventories and CVE ignores need a scan-upload token.
+[`flows/component-rescan.spec.ts`](../../ui/e2e/flows/component-rescan.spec.ts) (Component Detail
+"Rescan now": the 409 and other server errors are shown, the button is disabled while the newest
+run is pending or running) mocks the component endpoints, because a 409 needs a scan in flight at
+the right moment. Mocked tokens must be obviously fake, because
 CI uploads the traces of failed runs. Use this pattern only when the real
 endpoint is unreachable here, and cover the server side with Go tests: a mock does not
 notice when the API contract changes.

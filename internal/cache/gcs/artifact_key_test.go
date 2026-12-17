@@ -105,3 +105,42 @@ func TestObjectKeyPrefixFromID_TraversalSegment_ReturnsError(t *testing.T) {
 	_, err := store.objectKeyPrefixFromID("maven:g:a:1.0:..")
 	assert.Error(t, err)
 }
+
+// A Go module path keeps '/' inside one ID segment. Joining segments with '/'
+// unescaped made go:a/b:v1, go:a:b/v1 and go:a:b:v1 share one object key, so
+// Get of one ID returned another ID's object and Put of one deleted the
+// other's (#423). Keys must be injective: distinct IDs never share a key and
+// no ID's object is a direct child of another ID's prefix.
+func TestArtifactObjectKey_SlashInSegment_KeysAreInjective(t *testing.T) {
+	store := &GCSCacheStore{prefix: "cache"}
+	ids := []string{
+		"go:a/b:v1", "go:a:b/v1", "go:a:b:v1",
+		"go:a/b/v1:x", "go:a:b/v1/x", "go:a%2fb:v1",
+		"go:github.com/foo/bar/v2:v2.0.0", "go:github.com/foo/bar:v2/v2.0.0",
+	}
+	keys := map[string]string{}
+	for _, id := range ids {
+		key, err := store.artifactObjectKey(scanner.Artifact{ID: id}, "sha")
+		require.NoError(t, err, id)
+		if other, dup := keys[key]; dup {
+			t.Fatalf("IDs %q and %q share object key %q", other, id, key)
+		}
+		keys[key] = id
+	}
+	for _, a := range ids {
+		prefix, err := store.objectKeyPrefixFromID(a)
+		require.NoError(t, err, a)
+		for key, b := range keys {
+			if b != a {
+				assert.False(t, cache.IsDirectChild(prefix, key), "object of %q is visible to Get/Delete of %q", b, a)
+			}
+		}
+	}
+}
+
+func TestArtifactObjectKey_GoModule_EscapesSlashInSegment(t *testing.T) {
+	store := &GCSCacheStore{prefix: "cache"}
+	key, err := store.artifactObjectKey(scanner.Artifact{ID: "go:github.com/google/uuid:v1.6.0"}, "sha")
+	require.NoError(t, err)
+	assert.Equal(t, "cache/go/github.com%2fgoogle%2fuuid/v1.6.0/sha", key)
+}

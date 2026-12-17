@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,13 @@ type ManifestRescanScheduler struct {
 	doneC       chan struct{}
 	running     atomic.Bool
 	afterCycle  func(context.Context)
+
+	// superseded counts, per component, the consecutive sweeps whose replay
+	// was superseded by a newer scan. One is a benign overlap with an upload;
+	// a component superseded sweep after sweep is never rescanned, so from the
+	// second one on the skip logs at WARN (#423).
+	supersededMu sync.Mutex
+	superseded   map[int64]int
 }
 
 // NewManifestRescanScheduler constructs the scheduler.
@@ -55,6 +63,7 @@ func NewManifestRescanScheduler(cfg ManifestRescanConfig, db *config.GateDB, sto
 		scanService: scanService,
 		stop:        make(chan struct{}),
 		doneC:       make(chan struct{}),
+		superseded:  map[int64]int{},
 	}
 }
 
@@ -249,45 +258,48 @@ func (s *ManifestRescanScheduler) logInFlightSkips(ctx context.Context) {
 }
 
 func (s *ManifestRescanScheduler) rescanOne(ctx context.Context, componentID, lastRunID int64) {
-	// Re-use the previous SBOM blob: fetch it via ScanService.GetSBOM, re-submit as
-	// a fresh upload with trigger=rescan. The upload path enforces structural validation
-	// + writes a new pending row + invokes Run.
-	body, err := s.scanService.GetSBOM(ctx, lastRunID)
-	if err != nil {
-		log.Warn().Err(err).Int64("run_id", lastRunID).Msg("manifest_rescan: get sbom")
-		return
-	}
+	// Replay the previous SBOM as a fresh run with trigger=rescan. lastRunID was read
+	// when the sweep started, possibly long ago (the semaphore queues components), so
+	// an SBOM upload may have landed since. Replay creates the run only while
+	// lastRunID is still the component's newest scan, checked atomically with the
+	// insert; otherwise the old SBOM would get a higher run id than the upload and
+	// be published over it (#423). The upload was just scanned, so skipping loses
+	// nothing; the next sweep replays it.
 	rctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
 
-	run, err := s.scanService.Submit(rctx, componentID, bytesReader(body), int64(len(body)),
-		"application/vnd.cyclonedx+json", component.TriggerRescan, "scheduler")
-	if err != nil {
-		log.Warn().Err(err).Int64("component_id", componentID).Msg("manifest_rescan: submit")
+	run, err := s.scanService.Replay(rctx, componentID, lastRunID, component.TriggerRescan, "scheduler")
+	if errors.Is(err, component.ErrReplaySuperseded) {
+		n := s.noteSuperseded(componentID, true)
+		ev := log.Info()
+		if n > 1 {
+			ev = log.Warn()
+		}
+		ev.Int64("component_id", componentID).Int64("run_id", lastRunID).
+			Int("consecutive_sweeps", n).Bool("stuck", n > 1).
+			Msg("manifest_rescan: component skipped, a newer scan superseded the sweep's snapshot")
 		return
 	}
+	if err != nil {
+		log.Warn().Err(err).Int64("component_id", componentID).Int64("run_id", lastRunID).Msg("manifest_rescan: replay")
+		return
+	}
+	s.noteSuperseded(componentID, false)
 	if err := s.scanService.Run(rctx, run.ID); err != nil {
 		log.Warn().Err(err).Int64("run_id", run.ID).Msg("manifest_rescan: run")
 	}
 }
 
-// bytesReader is a tiny adapter so we can pass a []byte to Submit without importing bytes.Reader twice.
-type bytesReaderImpl struct {
-	data []byte
-	pos  int
-}
-
-func (r *bytesReaderImpl) Read(p []byte) (int, error) {
-	if r.pos >= len(r.data) {
-		return 0, eof
+// noteSuperseded records whether componentID's replay was superseded in this
+// sweep and returns the number of consecutive superseded sweeps (0 after a
+// replay that went through).
+func (s *ManifestRescanScheduler) noteSuperseded(componentID int64, superseded bool) int {
+	s.supersededMu.Lock()
+	defer s.supersededMu.Unlock()
+	if !superseded {
+		delete(s.superseded, componentID)
+		return 0
 	}
-	n := copy(p, r.data[r.pos:])
-	r.pos += n
-	return n, nil
+	s.superseded[componentID]++
+	return s.superseded[componentID]
 }
-
-func bytesReader(b []byte) *bytesReaderImpl { return &bytesReaderImpl{data: b} }
-
-// eof is the stdlib io.EOF sentinel value, vendored so this package does not need
-// to import "io" twice.
-var eof = ioErrEOF()

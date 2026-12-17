@@ -43,16 +43,97 @@ func IsDirectChild(prefix, key string) bool {
 	return ok && rest != "" && !strings.Contains(rest, "/")
 }
 
-// ArtifactIDFromKey recovers the artifact ID from a key relative to the
-// backend prefix (<segments...>/<sha256>). It returns false for keys with
-// fewer than three ID segments. IDs whose segments contain '/' (Go module
-// paths) cannot be recovered exactly from an object-store key; List is a
-// diagnostic helper only. The local backend escapes '/' inside a segment and
-// decodes its directory names itself (internal/cache/local/encoding.go).
+// ObjectKeySegments returns the key segments the object-store backends (S3,
+// Azure Blob, GCS) join with '/' to build an artifact's key: the segments of
+// ArtifactKeySegments with every '/' and '%' inside a segment escaped
+// (EscapeObjectKeySegment). Without the escape a Go module path such as
+// "a/b" spread over several key levels, so go:a/b:v1, go:a:b/v1 and go:a:b:v1
+// shared one key and Get/Put/Delete of one ID touched another ID's object
+// (#423). With it the key is injective: every '/' in the key separates two ID
+// segments.
+func ObjectKeySegments(artifactID string) ([]string, error) {
+	segs, err := ArtifactKeySegments(artifactID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(segs))
+	for i, seg := range segs {
+		out[i] = EscapeObjectKeySegment(seg)
+	}
+	return out, nil
+}
+
+// EscapeObjectKeySegment escapes '%' as "%25" and '/' as "%2f" (lowercase hex,
+// the same "%xx" form the local backend uses). '%' is always escaped, so the
+// mapping is injective and UnescapeObjectKeySegment reverses it exactly.
+// Segments without '/' and '%' (every ecosystem except Go module paths) keep
+// their pre-#423 key.
+func EscapeObjectKeySegment(seg string) string {
+	if !strings.ContainsAny(seg, "%/") {
+		return seg
+	}
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		switch c := seg[i]; c {
+		case '%':
+			b.WriteString("%25")
+		case '/':
+			b.WriteString("%2f")
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// UnescapeObjectKeySegment reverses EscapeObjectKeySegment. It accepts only
+// canonical escapes ("%25", "%2f") and no raw '/', so a key level that
+// EscapeObjectKeySegment could not have produced is reported as not decodable.
+func UnescapeObjectKeySegment(seg string) (string, bool) {
+	if strings.Contains(seg, "/") {
+		return "", false
+	}
+	if !strings.Contains(seg, "%") {
+		return seg, true
+	}
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		if seg[i] != '%' {
+			b.WriteByte(seg[i])
+			continue
+		}
+		switch {
+		case strings.HasPrefix(seg[i:], "%25"):
+			b.WriteByte('%')
+		case strings.HasPrefix(seg[i:], "%2f"):
+			b.WriteByte('/')
+		default:
+			return "", false
+		}
+		i += 2
+	}
+	return b.String(), true
+}
+
+// ArtifactIDFromKey recovers the artifact ID from an object-store key
+// relative to the backend prefix (<escaped segments...>/<sha256>, see
+// ObjectKeySegments). It returns false for keys with fewer than three ID
+// segments and for key levels that are not canonical escapes. A Go key of the
+// pre-#423 layout spreads the module path over several levels and decodes to
+// a wrong ID; List is a diagnostic helper only. The local backend decodes its
+// own directory names (internal/cache/local/encoding.go).
 func ArtifactIDFromKey(rel string) (string, bool) {
 	parts := strings.Split(rel, "/")
 	if len(parts) < 4 {
 		return "", false
 	}
-	return strings.Join(parts[:len(parts)-1], ":"), true
+	segs := make([]string, len(parts)-1)
+	for i, p := range parts[:len(parts)-1] {
+		seg, ok := UnescapeObjectKeySegment(p)
+		if !ok {
+			return "", false
+		}
+		segs[i] = seg
+	}
+	return strings.Join(segs, ":"), true
 }

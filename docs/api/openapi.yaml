@@ -2005,8 +2005,19 @@ paths:
                 type: object
                 properties:
                   scan_run_id: { type: integer, format: int64 }
-        "404": { description: Component not found or has no SBOMs to rescan }
+        "400": { description: "The component has no prior scan to rescan; upload an SBOM first" }
+        "404": { description: Component not found }
+        "409":
+          description: |
+            The component's last scan is no longer its newest: a scan is pending or
+            running, or an SBOM upload was scanned after the last scan was read.
+            Replaying the older SBOM would publish it over the newer scan, so no run
+            is created (#423). Retry once the in-flight scan has finished.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
         "429": { description: Rate-limited }
+        "500": { description: "Replay failed (for example an SBOM integrity violation on read)" }
 
   /api/v1/vulnerabilities/components/{id}/ignores:
     get:

@@ -191,15 +191,76 @@ const scanRunColumns = `id, component_id, trigger, status, sbom_blob_path, sbom_
 // upload handler. Modern SQLite (3.35+, the version the embedded driver pins
 // to) supports RETURNING natively.
 func (s *Store) CreateScanRun(ctx context.Context, componentID int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	return s.createScanRun(ctx, componentID, nil, trigger, blobPath, sha256, format, sizeBytes)
+}
+
+// CreateReplayScanRun inserts a pending scan_run that replays the SBOM of
+// sourceRunID, but only while sourceRunID is still the component's newest
+// scan: last_scan_id = sourceRunID and no run of the component is pending,
+// running, or done with a higher id (a done run above the pointer; since
+// PublishScanRun that only exists from before #423, and Replay heals it with
+// HealLastScanID first). Otherwise it returns ErrReplaySuperseded and inserts nothing.
+// The check and the insert run under the component row lock that every
+// CreateScanRun also takes, so an upload is either visible to the check or
+// gets a higher id than the replay (#423).
+func (s *Store) CreateReplayScanRun(ctx context.Context, componentID, sourceRunID int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	return s.createScanRun(ctx, componentID, &sourceRunID, trigger, blobPath, sha256, format, sizeBytes)
+}
+
+// createScanRun inserts a pending scan_run in a transaction that first takes
+// the component row lock with a no-op UPDATE (the same idiom as
+// applyInventoryChunk). On PostgreSQL the lock serialises run creation per
+// component, so run ids are handed out in lock order and a replay's check sees
+// every run created before it; on SQLite the write transaction serialises all
+// writers anyway. replayOf, when set, makes the insert conditional (see
+// CreateReplayScanRun).
+func (s *Store) createScanRun(ctx context.Context, componentID int64, replayOf *int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("scan_run: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	lock := `UPDATE components SET last_scan_id = last_scan_id WHERE id = ?`
+	args := []any{componentID}
+	if replayOf != nil {
+		lock += ` AND last_scan_id = ?`
+		args = append(args, *replayOf)
+	}
+	res, err := tx.ExecContext(ctx, lock, args...)
+	if err != nil {
+		return nil, fmt.Errorf("scan_run: component lock: %w", err)
+	}
+	if replayOf != nil {
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, fmt.Errorf("scan_run: component lock: %w", err)
+		} else if n == 0 {
+			return nil, ErrReplaySuperseded
+		}
+		var newer int64
+		if err := tx.GetContext(ctx, &newer,
+			`SELECT COUNT(*) FROM scan_runs
+			  WHERE component_id = ?
+			    AND (status IN ('pending', 'running') OR (status = 'done' AND id > ?))`,
+			componentID, *replayOf); err != nil {
+			return nil, fmt.Errorf("scan_run: replay check: %w", err)
+		}
+		if newer > 0 {
+			return nil, ErrReplaySuperseded
+		}
+	}
+
 	var id int64
-	err := s.db.QueryRowxContext(ctx,
+	if err := tx.QueryRowxContext(ctx,
 		`INSERT INTO scan_runs
 		   (component_id, trigger, status, sbom_blob_path, sbom_size_bytes, sbom_format, sbom_sha256, started_at)
 		 VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)
 		 RETURNING id`,
-		componentID, trigger, blobPath, sizeBytes, format, sha256, time.Now().UTC()).Scan(&id)
-	if err != nil {
+		componentID, trigger, blobPath, sizeBytes, format, sha256, time.Now().UTC()).Scan(&id); err != nil {
 		return nil, fmt.Errorf("scan_run: insert: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("scan_run: commit: %w", err)
 	}
 	return s.GetScanRun(ctx, id)
 }
@@ -265,13 +326,93 @@ func (s *Store) UpdateScanRunStatus(ctx context.Context, runID int64, status str
 	scannerStatus map[string]string, errorMessage string,
 	critical, high, medium, low, newCritical, newHigh, componentCount int64,
 ) error {
+	return updateScanRunStatus(ctx, s.db, runID, status, scannerStatus, errorMessage,
+		critical, high, medium, low, newCritical, newHigh, componentCount)
+}
+
+// PublishScanRun closes runID as done with its counters and advances the
+// component's last_scan_id to it (forward only, as SetLastScanID) in one
+// transaction under the component row lock. The two writes used to be
+// separate: a failed pointer update, or a crash between them, left a done run
+// above last_scan_id, which every later replay saw as a newer scan, so the
+// component was never rescanned again (#423). Returns ErrScanRunTerminal,
+// writing nothing, when the run already left pending/running.
+func (s *Store) PublishScanRun(ctx context.Context, componentID, runID int64,
+	scannerStatus map[string]string,
+	critical, high, medium, low, newCritical, newHigh, componentCount int64,
+) error {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("scan_runs: begin publish of run %d: %w", runID, err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE components SET last_scan_id = last_scan_id WHERE id = ?`, componentID); err != nil {
+		return fmt.Errorf("scan_runs: component lock for run %d: %w", runID, err)
+	}
+	if err := updateScanRunStatus(ctx, tx, runID, StatusDone, scannerStatus, "",
+		critical, high, medium, low, newCritical, newHigh, componentCount); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE components SET last_scan_id = ?
+		  WHERE id = ? AND (last_scan_id IS NULL OR last_scan_id < ?)`,
+		runID, componentID, runID); err != nil {
+		return fmt.Errorf("scan_runs: last_scan_id for run %d: %w", runID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("scan_runs: commit publish of run %d: %w", runID, err)
+	}
+	return nil
+}
+
+// HealLastScanID advances last_scan_id to the component's newest done run
+// when it lags behind it, and returns the resulting pointer and whether it
+// moved. Since PublishScanRun writes both in one transaction, a done run above
+// the pointer only exists from before #423 (a failed or interrupted pointer
+// update); without the heal every replay saw that run as a newer scan and
+// returned ErrReplaySuperseded forever. One atomic UPDATE, so it is safe
+// against concurrent publishes.
+func (s *Store) HealLastScanID(ctx context.Context, componentID int64) (pointer *int64, healed bool, err error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE components
+		    SET last_scan_id = (SELECT MAX(sr.id) FROM scan_runs sr
+		                         WHERE sr.component_id = components.id AND sr.status = 'done')
+		  WHERE id = ?
+		    AND EXISTS (SELECT 1 FROM scan_runs sr
+		                 WHERE sr.component_id = components.id AND sr.status = 'done'
+		                   AND (components.last_scan_id IS NULL OR sr.id > components.last_scan_id))`,
+		componentID)
+	if err != nil {
+		return nil, false, fmt.Errorf("components: heal last_scan_id of %d: %w", componentID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, fmt.Errorf("components: heal last_scan_id of %d: %w", componentID, err)
+	}
+	if err := s.db.GetContext(ctx, &pointer, `SELECT last_scan_id FROM components WHERE id = ?`, componentID); err != nil {
+		return nil, false, fmt.Errorf("components: read last_scan_id of %d: %w", componentID, err)
+	}
+	return pointer, n > 0, nil
+}
+
+// scanRunExecer is the ExecContext of *config.GateDB and *config.GateTx.
+type scanRunExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func updateScanRunStatus(ctx context.Context, db scanRunExecer, runID int64, status string,
+	scannerStatus map[string]string, errorMessage string,
+	critical, high, medium, low, newCritical, newHigh, componentCount int64,
+) error {
 	statusJSON, _ := json.Marshal(scannerStatus)
 	now := time.Now().UTC()
 	var finishedAt sql.NullTime
 	if status == StatusDone || status == StatusFailed {
 		finishedAt = sql.NullTime{Time: now, Valid: true}
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := db.ExecContext(ctx,
 		`UPDATE scan_runs
 		   SET status = ?, scanner_status = ?, finished_at = ?,
 		       error_message = ?,

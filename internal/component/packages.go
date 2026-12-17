@@ -168,8 +168,8 @@ const defaultInventoryChunk = 500
 const inventoryStmtRows = 200
 
 // ReplaceComponentPackages publishes pkgs as the package inventory of
-// componentID, as produced by scan run scanRunID. The caller must have called
-// SetLastScanID(componentID, scanRunID) first.
+// componentID, as produced by scan run scanRunID. The caller must have advanced
+// last_scan_id first (PublishScanRun or SetLastScanID).
 //
 // Ordering: the inventory is only written while scanRunID is still the
 // component's last_scan_id. An older run that finishes after a newer one has
@@ -258,7 +258,7 @@ func (s *Store) ReplaceComponentPackages(ctx context.Context, componentID, scanR
 // applyInventoryChunk applies one bounded batch of inventory deletes and
 // inserts in its own transaction. It first takes the component row lock with a
 // no-op UPDATE guarded on last_scan_id = scanRunID: a newer run's
-// SetLastScanID serialises against it, and once that has committed the guard
+// PublishScanRun serialises against it, and once that has committed the guard
 // matches nothing and the chunk is skipped (ok=false).
 func (s *Store) applyInventoryChunk(ctx context.Context, componentID, scanRunID int64, dels, ins []PackageRef) (ok bool, err error) {
 	tx, err := s.db.BeginTxx(ctx, nil)

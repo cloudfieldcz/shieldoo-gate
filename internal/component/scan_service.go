@@ -121,7 +121,55 @@ func (s *scanServiceImpl) Submit(ctx context.Context, componentID int64, sbom io
 	if err != nil {
 		return nil, err
 	}
-	blobPath := fmt.Sprintf("sboms/components/%d/runs/%d.json", componentID, run.ID)
+	return s.storeRunSBOM(ctx, run, body, trigger, byEmail)
+}
+
+// Replay re-submits the SBOM of sourceRunID as a new pending run of
+// componentID; see ScanService.Replay. The body is read through GetSBOM, so
+// its SHA-256 is re-verified against scan_runs.sbom_sha256 (an integrity
+// violation is marked and audited there) before anything is created.
+//
+// A done run above last_scan_id (left by a failed pointer update before
+// PublishScanRun made the two writes atomic) is healed first: the pointer
+// moves to the newest done run and that run is replayed instead of
+// sourceRunID. Without the heal every replay of such a component returned
+// ErrReplaySuperseded, forever (#423).
+func (s *scanServiceImpl) Replay(ctx context.Context, componentID, sourceRunID int64, trigger, byEmail string) (*ScanRun, error) {
+	pointer, healed, err := s.store.HealLastScanID(ctx, componentID)
+	if err != nil {
+		return nil, err
+	}
+	if healed && pointer != nil && *pointer != sourceRunID {
+		log.Warn().Int64("component_id", componentID).Int64("stale_last_scan_id", sourceRunID).
+			Int64("last_scan_id", *pointer).
+			Msg("scan_service: last_scan_id lagged behind a done run, advanced it and replaying the newest run")
+		sourceRunID = *pointer
+	}
+	source, err := s.store.GetScanRun(ctx, sourceRunID)
+	if err != nil {
+		return nil, err
+	}
+	if source.ComponentID != componentID {
+		return nil, fmt.Errorf("scan_service: run %d does not belong to component %d", sourceRunID, componentID)
+	}
+	body, err := s.GetSBOM(ctx, sourceRunID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ValidateSBOMStructure(body, s.cfg.SBOMLimits); err != nil {
+		return nil, err
+	}
+	run, err := s.store.CreateReplayScanRun(ctx, componentID, sourceRunID, trigger, "", source.SBOMSHA256, "cyclonedx-json", int64(len(body)))
+	if err != nil {
+		return nil, err
+	}
+	return s.storeRunSBOM(ctx, run, body, trigger, byEmail)
+}
+
+// storeRunSBOM writes the SBOM blob of a freshly created pending run, records
+// its path, and audit-logs the upload.
+func (s *scanServiceImpl) storeRunSBOM(ctx context.Context, run *ScanRun, body []byte, trigger, byEmail string) (*ScanRun, error) {
+	blobPath := fmt.Sprintf("sboms/components/%d/runs/%d.json", run.ComponentID, run.ID)
 	if err := s.blob.PutBlob(ctx, blobPath, body); err != nil {
 		return nil, fmt.Errorf("scan_service: blob put: %w", err)
 	}
@@ -135,10 +183,10 @@ func (s *scanServiceImpl) Submit(ctx context.Context, componentID int64, sbom io
 	if s.audit != nil {
 		_ = s.audit.WriteVulnEvent(ctx, model.AuditEntry{
 			EventType:   model.EventSBOMUploaded,
-			ComponentID: ptrInt64(componentID),
+			ComponentID: ptrInt64(run.ComponentID),
 			ScanRunID:   ptrInt64(run.ID),
 			UserEmail:   byEmail,
-			Reason:      fmt.Sprintf("trigger=%s sha=%s size=%d", trigger, sha[:12], len(body)),
+			Reason:      fmt.Sprintf("trigger=%s sha=%s size=%d", trigger, run.SBOMSHA256[:12], len(body)),
 		})
 	}
 	return run, nil
@@ -229,8 +277,10 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 		}
 	}
 
-	if err := s.store.UpdateScanRunStatus(ctx, run.ID, StatusDone,
-		result.ScannerStatus, "",
+	// Done status and last_scan_id in one transaction (#423): a done run never
+	// sits above the pointer, which would block every later replay.
+	if err := s.store.PublishScanRun(ctx, run.ComponentID, run.ID,
+		result.ScannerStatus,
 		crit, high, med, low,
 		newCritical, newHigh, result.ComponentCount); err != nil {
 		if errors.Is(err, ErrScanRunTerminal) {
@@ -249,26 +299,17 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 		}
 		return err
 	}
-	lastScanErr := s.store.SetLastScanID(ctx, run.ComponentID, run.ID)
-	if lastScanErr != nil {
-		log.Warn().Err(lastScanErr).Int64("run_id", run.ID).Int64("component_id", run.ComponentID).
-			Msg("scan_service: last_scan_id update failed, package inventory not refreshed")
-	}
-
 	// Refresh the package inventory from the SHA-verified body so the artifact
 	// list never reads SBOM blobs. Informational only: failures are non-fatal.
 	// Only the component's newest run writes it: an older run finishing late is
-	// skipped (SetLastScanID above did not move the pointer to it). Without a
-	// successful SetLastScanID the write would be refused anyway, so skip it.
-	if lastScanErr == nil {
-		if pkgs, invErr := PackageRefsFromSBOM(body); invErr != nil {
-			log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory parse")
-		} else if applied, invErr := s.store.ReplaceComponentPackages(ctx, run.ComponentID, run.ID, pkgs); invErr != nil {
-			log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory write")
-		} else if !applied {
-			log.Info().Int64("run_id", run.ID).Int64("component_id", run.ComponentID).
-				Msg("scan_service: package inventory skipped, a newer run already published")
-		}
+	// skipped (PublishScanRun above did not move the pointer to it).
+	if pkgs, invErr := PackageRefsFromSBOM(body); invErr != nil {
+		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory parse")
+	} else if applied, invErr := s.store.ReplaceComponentPackages(ctx, run.ComponentID, run.ID, pkgs); invErr != nil {
+		log.Warn().Err(invErr).Int64("run_id", run.ID).Msg("scan_service: package inventory write")
+	} else if !applied {
+		log.Info().Int64("run_id", run.ID).Int64("component_id", run.ComponentID).
+			Msg("scan_service: package inventory skipped, a newer run already published")
 	}
 
 	// Emit alerts out-of-band.
