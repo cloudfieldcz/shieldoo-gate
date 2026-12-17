@@ -264,7 +264,7 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 	// RETURNING id, not LastInsertId: lib/pq does not support LastInsertId
 	// (the id would silently be 0 on PostgreSQL). SQLite 3.35+ supports
 	// RETURNING natively.
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return

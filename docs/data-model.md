@@ -359,7 +359,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `LICENSE_WARNED` | Artifact served with a license-policy warning |
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
 | `PROJECT_NOT_FOUND` | Strict-mode request referenced an unknown project label |
-| `PROJECT_DISABLED` | Proxy request refused (403) because its Basic-auth user names a disabled project; `project_id` is the disabled project, `user_email` the API key owner (or the user name for the global token) (#417) |
+| `PROJECT_DISABLED` | Proxy request refused (403) because its Basic-auth user names a disabled project; `project_id` is the disabled project, `user_email` the API key owner (or the user name for the global token) (#417). Written at most once per minute per (project, credential) on each replica (`auth.DisabledProjectAuditInterval`); every request is still refused |
 | `SBOM_GENERATED` | Per-project CycloneDX 1.5 SBOM exported via `GET /api/v1/projects/{id}/sbom` (`metadata_json`: `project_label`, `size_bytes`, `format`) |
 | `INTEGRITY_VIOLATION` | Cached or upstream artifact bytes no longer match the recorded SHA-256 |
 | `ARTIFACT_DELETED` | Artifact removed from cache and store via the admin API |
@@ -678,7 +678,7 @@ Logical project / namespace used to scope artifact usage, license policy, and po
 | `description` | TEXT | Optional description |
 | `created_at` | TIMESTAMPTZ NOT NULL | Creation timestamp |
 | `created_via` | TEXT NOT NULL DEFAULT 'lazy' | One of `lazy` (auto-created on request), `api` (explicit admin call), `seed` (the bootstrap row) |
-| `enabled` | BOOLEAN NOT NULL DEFAULT TRUE | `FALSE` = disabled (#417): proxy requests naming the label get 403 `project_disabled` and a `PROJECT_DISABLED` audit row (no fallback to `default` or another project, no lazy re-creation; disabling `default` refuses empty-username requests), its ALLOW overrides do not apply, and override creation and SBOM upload answer 409. Other replicas see the change within `projects.cache_ttl` |
+| `enabled` | BOOLEAN NOT NULL DEFAULT TRUE | `FALSE` = disabled (#417): proxy requests naming the label get 403 `project_disabled` and a `PROJECT_DISABLED` audit row (no fallback to `default` or another project, no lazy re-creation; disabling `default` refuses empty-username requests), its ALLOW overrides do not apply, and override creation, CVE-ignore creation on its components and SBOM upload answer 409. Other replicas see the change within `projects.cache_ttl`. With `proxy_auth` off requests carry no project at all, so disabling `default` has no effect there |
 
 **Go struct:** `model.Project` (`internal/model/project.go`)
 

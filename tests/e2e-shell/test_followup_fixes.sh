@@ -1358,8 +1358,20 @@ test_followup_expired_override() {
         body=$(api_get "/api/v1/projects/${pid}/overrides" 2>/dev/null || true)
         revoked=$(jq -r --argjson id "$first" '.items[]? | select(.id == $id) | .revoked' <<<"$body" 2>/dev/null || true)
         assert_eq "Expired override: the expired row is revoked" "true" "$revoked"
-        audit=$(api_get "/api/v1/audit?event_type=OVERRIDE_REVOKED&per_page=200" 2>/dev/null \
-            | jq --arg m "\"override_id\":${first}," '[.data[]? | select((.metadata_json // "") | contains($m))] | length' || echo "")
+        # Page through OVERRIDE_REVOKED rows (newest first) until the row is
+        # found: a long run_all writes many of them.
+        local page=1 rows n
+        audit=0
+        while [ "$page" -le 100 ]; do
+            body=$(api_get "/api/v1/audit?event_type=OVERRIDE_REVOKED&per_page=200&page=${page}" 2>/dev/null || true)
+            rows=$(jq '.data | length' <<<"$body" 2>/dev/null || echo 0)
+            n=$(jq --arg m "\"override_id\":${first}," --argjson p "$pid" \
+                '[.data[]? | select(.project_id == $p and ((.metadata_json // "") | contains($m)))] | length' <<<"$body" 2>/dev/null || echo 0)
+            audit=$((audit + ${n:-0}))
+            [ "$audit" -gt 0 ] && break
+            [ "${rows:-0}" -lt 200 ] && break
+            page=$((page + 1))
+        done
         assert_eq "Expired override: one OVERRIDE_REVOKED audit row for the expired row" "1" "$audit"
     fi
     read -r code _ <<<"$(_fu_exp_post "")" || true

@@ -213,10 +213,15 @@ func TestMiddleware_DisabledProject_Returns403AndAudits(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	req := httptest.NewRequest("GET", "/simple/requests/", nil)
-	req.Header.Set("Authorization", basicAuthHeader("team-off", plaintext))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	// Three refusals in a row: every one is refused, one audit row (debounce).
+	var rec *httptest.ResponseRecorder
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest("GET", "/simple/requests/", nil)
+		req.Header.Set("Authorization", basicAuthHeader("team-off", plaintext))
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	}
 
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), "project_disabled")

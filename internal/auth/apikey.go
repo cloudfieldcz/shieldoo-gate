@@ -33,6 +33,9 @@ type APIKeyMiddleware struct {
 	// the global token authenticates a proxy request.
 	auditWriter *AuditWriter
 
+	// disabledAudit debounces PROJECT_DISABLED rows per (project, identity).
+	disabledAudit *disabledAuditDebouncer
+
 	// lastUsed debounces last_used_at DB updates.
 	// Key: api_keys.id, Value: time.Time of last flush.
 	lastUsed      sync.Map
@@ -48,6 +51,7 @@ func NewAPIKeyMiddleware(db *config.GateDB, globalToken string) *APIKeyMiddlewar
 		globalToken:   globalToken,
 		flushInterval: 30 * time.Second,
 		stopFlush:     make(chan struct{}),
+		disabledAudit: newDisabledAuditDebouncer(DisabledProjectAuditInterval),
 	}
 	go m.flushLoop()
 	return m
@@ -141,7 +145,7 @@ func (m *APIKeyMiddleware) Authenticate(next http.Handler) http.Handler {
 					writeProxyError(w, http.StatusBadRequest, "invalid_project_label",
 						"Basic auth username is not a valid project label")
 				case errors.Is(err, project.ErrProjectDisabled):
-					m.auditDisabledProject(r, user, err)
+					m.auditDisabledProject(r, user, identity, err)
 					writeProxyError(w, http.StatusForbidden, "project_disabled",
 						"Project is disabled")
 				case errors.Is(err, project.ErrProjectNotFound):
@@ -168,11 +172,16 @@ func (m *APIKeyMiddleware) Authenticate(next http.Handler) http.Handler {
 }
 
 // auditDisabledProject writes a PROJECT_DISABLED audit row for a proxy
-// request refused because its label names a disabled project (#417). The
-// request is refused whether or not the row could be written.
-func (m *APIKeyMiddleware) auditDisabledProject(r *http.Request, user *UserInfo, err error) {
+// request refused because its label names a disabled project (#417), at most
+// once per (project, identity) and DisabledProjectAuditInterval. The request
+// is refused whether or not the row is written.
+func (m *APIKeyMiddleware) auditDisabledProject(r *http.Request, user *UserInfo, identity string, err error) {
 	var de *project.DisabledError
 	if !errors.As(err, &de) || de.Project == nil {
+		return
+	}
+	key := disabledAuditKey{projectID: de.Project.ID, identity: identity}
+	if !m.disabledAudit.allow(key) {
 		return
 	}
 	aw := m.auditWriter
@@ -192,6 +201,7 @@ func (m *APIKeyMiddleware) auditDisabledProject(r *http.Request, user *UserInfo,
 		UserAgent: r.UserAgent(),
 		UserEmail: email,
 	}); werr != nil {
+		m.disabledAudit.forget(key)
 		log.Error().Err(werr).Int64("project_id", projectID).Msg("auth: failed to audit disabled project refusal")
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 )
 
 // handleScanUpload accepts a CycloneDX SBOM and creates a new scan run.
@@ -33,7 +34,10 @@ func (s *Server) handleScanUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "project service not initialized")
 		return
 	}
-	proj, err := s.projectSvc.GetByLabel(label)
+	// Same normalisation as the proxy path (lowercase, trimmed), so `Team-A`
+	// and `team-a` name one project. An invalid label simply finds nothing.
+	normLabel, _ := project.NormalizeLabel(label, nil)
+	proj, err := s.projectSvc.GetByLabel(normLabel)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "project not found")
 		return

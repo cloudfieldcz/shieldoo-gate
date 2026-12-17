@@ -27,9 +27,11 @@ func TestHandleScanUpload_DisabledProject_Returns409(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, svc.Disable(p.ID))
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/off/components/app/scans", strings.NewReader("{}"))
+	// Mixed case: the label is normalised like on the proxy path, so the
+	// lookup finds the disabled project (not a 404).
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/Off/components/app/scans", strings.NewReader("{}"))
 	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("label", "off")
+	rctx.URLParams.Add("label", "Off")
 	rctx.URLParams.Add("name", "app")
 	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
 	rec := httptest.NewRecorder()

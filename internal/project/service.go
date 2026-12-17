@@ -183,7 +183,9 @@ func (s *serviceImpl) Resolve(ctx context.Context, rawLabel string, identity str
 	}
 	s.cache.Add(label, p)
 	log.Info().Str("label", label).Str("via", "lazy").Msg("project: lazy-created")
-	return p, nil
+	// A concurrent writer may have created (and disabled) the row between
+	// our SELECT and INSERT; ON CONFLICT DO NOTHING then re-selects it.
+	return checkEnabled(p)
 }
 
 // checkEnabled refuses a disabled project (#417): no fallback to the default

@@ -209,7 +209,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	userEmail := userEmailFromRequest(r)
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return
@@ -394,7 +394,7 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	now := time.Now().UTC()
 	userEmail := userEmailFromRequest(r)
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return
@@ -467,6 +467,24 @@ func (s *Server) requireProject(w http.ResponseWriter, r *http.Request, projectI
 		return false
 	}
 	return true
+}
+
+// beginOverrideWriteTx starts a transaction for an override write and takes
+// the database write lock up front. On SQLite (WAL) a deferred transaction
+// that reads before it writes fails with SQLITE_BUSY_SNAPSHOT when another
+// writer commits in between; a write as the first statement makes SQLite
+// wait for the lock (busy_timeout) instead. The statement matches no row, so
+// on PostgreSQL it is a no-op and takes no row lock.
+func beginOverrideWriteTx(ctx context.Context, db *config.GateDB) (*config.GateTx, error) {
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE policy_overrides SET revoked = revoked WHERE id = -1`); err != nil {
+		_ = tx.Rollback()
+		return nil, fmt.Errorf("taking override write lock: %w", err)
+	}
+	return tx, nil
 }
 
 // revokeExpiredOverrideSlot revokes the active overrides on o's unique-index

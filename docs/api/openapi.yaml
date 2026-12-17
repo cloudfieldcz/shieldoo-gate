@@ -1363,7 +1363,10 @@ paths:
           served under the default or any other project, and the label is not lazily re-created;
         - the project's ALLOW overrides do not apply (its DENY overrides keep blocking);
         - creating overrides for it (`POST /api/v1/overrides`, `/projects/{id}/overrides`,
-          `/artifacts/{id}/override`, `/artifacts/{id}/release`) and SBOM uploads answer 409.
+          `/artifacts/{id}/override`, `/artifacts/{id}/release`), CVE ignores on its components
+          and SBOM uploads answer 409.
+        - `PROJECT_DISABLED` is written at most once per minute per (project, credential) per replica.
+        With `proxy_auth` off there is no project context at all, so disabling `default` has no effect there.
         Other replicas notice the change within `projects.cache_ttl` (default 5m).
         `PATCH {"enabled": true}` re-enables it with its overrides intact.
       responses:
@@ -1827,7 +1830,7 @@ paths:
           in: path
           required: true
           schema: { type: string }
-          description: Project label (per ADR-001)
+          description: Project label (per ADR-001); trimmed and lowercased before lookup, like the proxy Basic-auth user
         - name: name
           in: path
           required: true
@@ -2055,7 +2058,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Ignore" }
         "400": { description: Invalid request body }
-        "409": { description: Per-component ignore cap (100) reached }
+        "409": { description: "An identical active ignore already exists, or the component's project is disabled (#417)" }
+        "429": { description: Per-component ignore cap reached }
 
   /api/v1/vulnerabilities/components/{id}/ignores/{ignoreId}:
     delete:

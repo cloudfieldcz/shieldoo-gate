@@ -39,6 +39,22 @@ _dis_refusal() {
     fi
 }
 
+# _dis_audit_count event_type project_id → number of audit rows of that type
+# for the project, paging through /api/v1/audit (newest first) so a long
+# run_all cannot push the rows past the first page.
+_dis_audit_count() {
+    local page=1 total=0 body n rows
+    while [ "$page" -le 100 ]; do
+        body=$(api_get "/api/v1/audit?event_type=$1&per_page=200&page=${page}" 2>/dev/null || true)
+        rows=$(jq '.data | length' <<<"$body" 2>/dev/null || echo 0)
+        n=$(jq --argjson p "$2" '[.data[]? | select(.project_id == $p)] | length' <<<"$body" 2>/dev/null || echo 0)
+        total=$((total + ${n:-0}))
+        [ "${rows:-0}" -lt 200 ] && break
+        page=$((page + 1))
+    done
+    echo "$total"
+}
+
 # _dis_enabled pid → "true" / "false" / "" (GET /projects/{id})
 _dis_enabled() {
     api_jq "/api/v1/projects/$1" '.enabled' 2>/dev/null || true
@@ -96,8 +112,7 @@ test_disabled_projects() {
     assert_eq "Disabled projects: disabled A is refused on the clean package 'is-number'" \
         "project_disabled" "$(_dis_refusal "$la" "${E2E_NPM_URL}/is-number")"
     local dis_audit
-    dis_audit=$(api_get "/api/v1/audit?event_type=PROJECT_DISABLED&per_page=200" 2>/dev/null \
-        | jq --argjson p "$pa" '[.data[]? | select(.project_id == $p)] | length' || echo "")
+    dis_audit=$(_dis_audit_count PROJECT_DISABLED "$pa")
     if [ "${dis_audit:-0}" -ge 1 ] 2>/dev/null; then
         log_pass "Disabled projects: the refusals are audited as PROJECT_DISABLED for A (${dis_audit})"
     else
