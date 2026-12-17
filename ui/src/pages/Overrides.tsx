@@ -3,7 +3,8 @@ import { useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { overridesApi, projectsApi } from '../api/client'
 import ArtifactDetailPanel from '../components/ArtifactDetailPanel'
-import OverridesTable, { type OverrideKey } from '../components/overrides/OverridesTable'
+import OverridesTable, { type OverrideKey, type OverrideRowData } from '../components/overrides/OverridesTable'
+import RevokeDialog from '../components/overrides/RevokeDialog'
 import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react'
 import { ECOSYSTEMS } from '../constants/ecosystems'
 
@@ -55,9 +56,12 @@ export default function Overrides() {
     setSearchParams(next, { replace: true })
   }
 
+  // Revoke asks for confirmation first; a failure stays visible in the dialog.
+  const [revoking, setRevoking] = useState<OverrideRowData | null>(null)
   const revokeMutation = useMutation({
     mutationFn: (id: number) => overridesApi.revoke(id),
     onSuccess: () => {
+      setRevoking(null)
       void qc.invalidateQueries({ queryKey: ['overrides'] })
     },
   })
@@ -151,7 +155,10 @@ export default function Overrides() {
               loading={listQuery.isLoading}
               selected={selectedOverride}
               onSelect={setSelectedOverride}
-              onRevoke={(o) => revokeMutation.mutate(o.id)}
+              onRevoke={(o) => {
+                revokeMutation.reset()
+                setRevoking(o)
+              }}
               revoking={revokeMutation.isPending}
             />
           )}
@@ -179,6 +186,17 @@ export default function Overrides() {
             </div>
           )}
         </div>
+
+        {revoking && (
+          <RevokeDialog
+            row={revoking}
+            askReason={false}
+            pending={revokeMutation.isPending}
+            failed={revokeMutation.isError}
+            onCancel={() => setRevoking(null)}
+            onConfirm={() => revokeMutation.mutate(revoking.id)}
+          />
+        )}
 
         {/* Detail panel */}
         {selectedOverride && (

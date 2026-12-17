@@ -82,8 +82,14 @@ test('a successful rescan shows no error', async ({ page }) => {
   const server = await mockGate(page)
 
   await page.goto('/vulnerabilities/components/42')
+  // Wait for the 202 to reach the page before asserting no alert: a
+  // toHaveCount(0) checked before the response would pass trivially.
+  const replied = page.waitForResponse(
+    (r) => r.url().endsWith('/api/v1/vulnerabilities/components/42/rescan') && r.status() === 202,
+  )
   await page.getByRole('button', { name: 'Rescan now' }).click()
+  await replied
 
-  await expect.poll(() => server.rescans).toBe(1)
+  expect(server.rescans).toBe(1)
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
