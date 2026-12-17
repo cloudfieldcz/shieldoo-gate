@@ -171,7 +171,7 @@ Each task should map to **one module**. Do not modify multiple unrelated modules
 
 ## Security Invariants — NEVER Violate
 
-1. **Never serve a hard-quarantined artifact; serve a soft-quarantined artifact only to a project with an active ALLOW override.** `artifact_status` is shared and is written only from the base (override-free, project-free) verdict. Every serve path, on a cache hit or miss, HEAD or GET, MUST pass `adapter.QuarantineBlocks`. Hard quarantines (integrity, tag mutability, sandbox, manual, threat feed, unknown or empty reason) block every project, cannot be released, and MUST NOT be overwritten by a later scan.
+1. **Never serve a hard-quarantined artifact; serve a soft-quarantined artifact only to a project with an active ALLOW override.** `artifact_status` is shared and is written only from the base (override-free, project-free) verdict. Every serve path, on a cache hit or miss, HEAD or GET, MUST pass `adapter.QuarantineBlocks`. Hard quarantines (integrity, tag mutability, sandbox, manual, threat feed, unknown or empty reason) block every project, cannot be released, and MUST NOT be overwritten by a later scan. A soft **license** quarantine is also served to a project whose own license policy allows the license, but only when license metadata was evaluated; missing metadata blocks.
 2. **Never trust artifact content before scan completes** — scan before cache write
 3. **Never log secrets** — scrub Authorization headers, API keys from all log output
 4. **Never unpin scanner dependencies** — `requirements.txt` must always use `==` with hashes

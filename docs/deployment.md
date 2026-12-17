@@ -232,7 +232,60 @@ neither queues behind the gate nor oversubscribes CPU; and `max_open_conns ≈
 connections. To reproduce/verify breaker behaviour under load locally, see
 `docker/docker-compose.local-repro.yml` and `scripts/local-repro-versiondiff-cascade.sh`.
 
+## Upgrading to this release
+
+Work through this list for the release that ships per-project overrides (epic #382). Each line links to the detail.
+
+**Before the upgrade**
+
+- [ ] **PostgreSQL:** connect directly or through a session-mode pooler, also with one replica. PgBouncer in transaction mode can leave the migration lock held. See [PostgreSQL connection](#postgresql-direct-or-session-mode-connection-only).
+- [ ] **SQLite:** run `PRAGMA foreign_key_check;` on a copy of the database and delete orphan `scan_findings` rows. See [SQLite foreign keys](#sqlite-foreign-keys-enforced-on-every-connection).
+- [ ] **Overrides:** run the pre-upgrade query and revoke ALLOW overrides you do not want copied into every project. See [Upgrading to ADR-023](policy.md#upgrading-to-adr-023).
+- [ ] **Dormant PyPI and NuGet ALLOWs:** the same query lists legacy overrides with non-canonical names. Migration 025 makes them match again. See [Upgrading to ADR-023](policy.md#upgrading-to-adr-023).
+- [ ] **NuGet:** run the duplicate query. Case variants of one package merge into one row with the most restrictive status. See [NuGet canonical IDs](#nuget-canonical-artifact-ids).
+- [ ] **Strict license policies:** check projects with an `allowed` list or `unknown_action: block`. They now block artifacts without license data. See [Artifacts without license data](policy.md#artifacts-without-license-data).
+- [ ] **CVE ignores:** list expired ignores that must still hold. The first sweep revokes all expired ignores. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
+- [ ] **Disabled projects:** check every project with `enabled: false`, including `default`. Their proxy requests now get 403. See [Disabled projects](policy.md#override-tiers).
+- [ ] **Go clients:** do not use `GOPROXY=<gate>|direct`. See [Go modules](#go-modules-refusals-and-invalid-versions).
+- [ ] **Docker push:** move internal images out of `library/` and Docker Hub organisation names. See [Push support](adapters.md#push-support-internal-images).
+
+**After the upgrade**
+
+- [ ] **Overrides:** review the rows that migration 041 added to each project (`GET /api/v1/projects/{id}/overrides?auto_added=true`). Global rows no longer apply. See [Overrides become per project](policy.md#upgrade-notes-overrides-become-per-project-migration-041).
+- [ ] **npm scoped packages:** review the `OVERRIDE_RENAMED` audit rows of migration 048. See [npm scoped IDs](data-model.md#npm-scoped-artifact-ids-migration-048).
+- [ ] **Maven:** expect one fetch and scan per file. Review legacy `INTEGRITY VIOLATION` quarantines. See [Maven per-file IDs](#maven-one-artifact-per-repository-file).
+- [ ] **Docker pull-through:** expect one re-fetch per image. Review collisions, unmapped DENYs and copied hard quarantines. See [Docker artifact IDs](#docker-pull-through-artifact-ids-415).
+- [ ] **Docker overrides:** use the `docker:_pull_…` / `docker:_push_…` names in scripts and allowlists. See [Docker artifact IDs](#docker-pull-through-artifact-ids-415).
+- [ ] **Local cache:** expect re-fetches for IDs with uppercase letters. Clean up old directories with `LC_ALL=C`. See [Local cache](#local-cache-encoded-directory-names-413).
+- [ ] **Object-store cache:** expect one re-fetch per Go module. Delete orphaned keys if storage matters. See [Go keys](#object-store-cache-escaped-go-module-paths-423) and [orphaned keys](#object-store-cache-orphaned-keys-after-the-key-derivation-fix).
+- [ ] **Vulnerability counts:** expect CRITICAL/HIGH counts to rise after the first rescan. OSV severity now comes from CVSS vectors. See [Finding severity](vulnerability-scan.md#finding-severity).
+
+**Behaviour changes to tell your users**
+
+- Hard quarantines block every project, also on the first fetch. A project ALLOW override lifts only a soft quarantine. See [Shared status and the quarantine gate](policy.md#shared-status-and-the-quarantine-gate).
+- Releases need a `project_id`. A release no longer applies to other projects. See [Upgrading to ADR-023](policy.md#upgrading-to-adr-023).
+- A soft license quarantine without license metadata blocks every project without an ALLOW override. See [Shared status and the quarantine gate](policy.md#shared-status-and-the-quarantine-gate).
+- A cached artifact that waits for a required scanner answers `503` + `Retry-After` under `on_scan_error: quarantine`. Every other refusal answers `403`. See [Shared status and the quarantine gate](policy.md#shared-status-and-the-quarantine-gate).
+- Blocked Go modules answer `403`, not `410`. Invalid Go versions answer `404`. See [Go modules](#go-modules-refusals-and-invalid-versions).
+- NuGet artifact IDs are lowercase. Non-normalised NuGet versions (`1.0`, `1.0.0.0`) answer `404`. See [NuGet canonical IDs](#nuget-canonical-artifact-ids).
+- A Docker push to `library/<x>` answers `403 DENIED`. With push disabled, every push answers `403 DENIED`. See [Push support](adapters.md#push-support-internal-images).
+- A push to `org/x` shadows the Docker Hub image `org/x` (known limitation). See [Push support](adapters.md#push-support-internal-images).
+- A disabled project gets `403 project_disabled`. The gate writes at most one `PROJECT_DISABLED` audit row per minute per project and credential. See [Disabled projects](policy.md#override-tiers).
+- New-CRITICAL e-mails are sent only for scheduled rescans, not for CI uploads or manual rescans. See [What triggers a message](vuln-notifications.md#what-triggers-a-message).
+- `BLOCKED` alerts are debounced to one alert per artifact, project and reason every 15 minutes. Every refusal still writes its audit row. See [Configuration](configuration.md#full-configuration-reference).
+- A manual component rescan answers `409` while a scan is in flight, after a newer SBOM, or for a disabled project. See [Rescan sweep](vulnerability-scan.md#rescan-sweep-vs-a-concurrent-sbom-upload).
+
 ## Upgrade notes
+
+### PostgreSQL: direct or session-mode connection only
+
+Every PostgreSQL start takes a session advisory lock (`pg_try_advisory_lock`) on a dedicated connection before it runs the migrations (`internal/config/db.go`). This applies to a single replica too.
+
+- Connect directly to PostgreSQL, or through a pooler in **session** mode.
+- Do not use PgBouncer in **transaction** or **statement** mode. There, the unlock can run on a different server connection than the lock. The lock then stays held on the first server connection, and the next start can wait 15 minutes and fail.
+- Keep `idle_session_timeout` and `idle_in_transaction_session_timeout` unset, or longer than the slowest migration.
+
+Details for multi-replica deployments: [HA Setup with PostgreSQL + S3](#ha-setup-with-postgresql--s3).
 
 ### SQLite: foreign keys enforced on every connection
 
@@ -317,6 +370,19 @@ Expect after the upgrade:
   (`SELECT reason, project_id FROM audit_log WHERE user_email = 'migration:051' AND metadata_json LIKE '%deny_unmapped%'`).
   Re-create the DENY with the image's `_pull_` name (the override API now
   rejects legacy Docker names) and revoke the old one.
+- **Project usage is copied.** For a collision, migrations 050 and 051 copy
+  the `artifact_project_usage` rows to every candidate. A project's artifacts
+  pane can therefore list an image that only the other repository's project
+  pulled. This over-reports on purpose (fail closed).
+- **Multi-replica object stores.** The artifact lock is per replica. Two
+  replicas that write the same ID at the same moment can each delete the
+  other's object in `Put` (see
+  [Object Key Layout](configuration.md#object-key-layout)). Usually the
+  result is a cache miss. If the two writes carry different content (a tag
+  moved upstream), the kept object can disagree with the recorded SHA-256; the
+  cache-hit integrity check then refuses it with a hard `INTEGRITY VIOLATION`
+  quarantine. Delete the artifact to re-fetch it. Stale content is never
+  served.
 - Docker overrides, allowlist entries and scripts that name a Docker artifact
   must use the new name (`docker:_pull_…`). Synthetic typosquat rows of the
   old form stay as history; the typosquat check re-evaluates the new name.
@@ -406,6 +472,40 @@ upgrade:
   path of a *different*, all-lowercase ID (`newtonsoft.json`) resolves to, so
   that ID could read the old file. Run the cleanup above there before
   starting the new release.
+
+### NuGet: canonical artifact IDs
+
+NuGet package IDs and versions are case-insensitive. The NuGet adapter now keys every artifact on the lowercase ID and version (`nuget:newtonsoft.json:13.0.3`, see [NuGet Adapter](adapters.md#nuget-adapter)). Data migration `049_nuget_canonical_artifact_ids` merges the case variants of one package into one row. The merged row keeps the most restrictive status; a hard quarantine is never downgraded. Expect after the upgrade:
+
+- Admin URLs and scripts with a mixed-case NuGet ID get 404. Use the lowercase ID.
+- Old audit rows keep the old ID. An `ARTIFACT_DELETED` row (`user_email = migration:049`) names the new ID.
+- Cache objects under the old IDs are orphaned. The next request re-downloads and re-scans the package.
+- The flat-container route answers 404 for a version that is not NuGet-normalised (`1.0`, `1.0.0.0`, `01.0.0`). NuGet clients always send the normalised form. Migration 049 does not rewrite such rows; they stay as history.
+
+Before the upgrade, list the packages that will merge. A group with different statuses ends with the most restrictive one:
+
+```sql
+SELECT ecosystem, LOWER(name) AS name, LOWER(version) AS version, COUNT(*) AS spellings
+  FROM artifacts
+ WHERE ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__'
+ GROUP BY ecosystem, LOWER(name), LOWER(version)
+HAVING COUNT(*) > 1;
+```
+
+List active override case variants too. Migrations 025, 045 and 049 keep one row of each group (no expiry first, then the later expiry) and revoke the others with an `OVERRIDE_REVOKED` audit row:
+
+```sql
+SELECT ecosystem, LOWER(name) AS name, LOWER(version) AS version, scope, kind, project_id, COUNT(*) AS variants
+  FROM policy_overrides
+ WHERE (ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__') AND revoked = FALSE
+ GROUP BY ecosystem, LOWER(name), LOWER(version), scope, kind, project_id
+HAVING COUNT(*) > 1;
+```
+
+### Go modules: refusals and invalid versions
+
+- A blocked or refused Go module answers **403**, not 410. The go command treats 404 and 410 as "not found" and, with `GOPROXY=<gate>,direct`, falls through to `direct`. A 403 stops it. Do not use `GOPROXY=<gate>|direct`: the `|` form falls through on every error.
+- An invalid version (not canonical semver on `.mod`/`.zip`, not file-name safe on `.info`) answers **404** before any upstream request. See [Go Modules Adapter](adapters.md#go-modules-adapter).
 
 ## Local Development (without Docker)
 
@@ -795,7 +895,7 @@ Replicas may start (or roll) at the same time: on PostgreSQL the schema and data
 
 - A waiting replica logs `waiting for migration lock held by another replica` (with the holder's backend pid) every 30 s. It gives up after **15 minutes** — also when the lock connection itself goes half-open — and fails startup with `timed out … waiting for the database migration lock (held by backend pid N …)`; the orchestrator restarts it. If that happens, look up the pid in `pg_stat_activity` — the holder is either still migrating or hung.
 - The lock connection is dialled with a 30 s timeout, so an unreachable database fails startup instead of hanging.
-- **Direct connection or session-mode pooler only.** The DSN must reach PostgreSQL directly or through a pooler in *session* mode. PgBouncer in *transaction* (or statement) mode hands each statement to a different server connection, so a session advisory lock is not held where it was taken and the replicas are no longer serialised.
+- **Direct connection or session-mode pooler only.** The DSN must reach PostgreSQL directly or through a pooler in *session* mode. PgBouncer in *transaction* (or statement) mode hands each statement to a different server connection, so a session advisory lock is not held where it was taken and the replicas are no longer serialised. This applies to a single replica too, see [PostgreSQL: direct or session-mode connection only](#postgresql-direct-or-session-mode-connection-only).
 - **`idle_session_timeout` / `idle_in_transaction_session_timeout`.** The lock connection sits idle while migrations run on the pool connections. If the server (or a proxy) closes idle sessions faster than your longest migration takes, the lock is silently released mid-migration. Keep these timeouts unset (`0`) for the gate's role, or longer than the slowest expected migration.
 
 ```bash

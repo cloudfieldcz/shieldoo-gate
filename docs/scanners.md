@@ -150,7 +150,7 @@ The scanner seeds the `popular_packages` table from embedded data on first run. 
 |---|---|---|---|
 | PyPI | bare canonical name (e.g. `requests`) | `pypi:name:*` | 403 |
 | npm | bare or scoped (`lodash`, `@scope/name`) | `npm:name:*` (scoped: `npm:_<len>_scope_name:*`, see [npm Artifact ID Format](adapters.md#npm-artifact-id-format)) | 403 |
-| NuGet | PascalCase id (`Newtonsoft.Json`) | `nuget:Id:*` | 403 |
+| NuGet | package id, any case (`Newtonsoft.Json`) | `nuget:<lowercase id>:*` (`nuget:newtonsoft.json:*`, see [NuGet Adapter](adapters.md#nuget-adapter)) | 403 |
 | Maven | `groupId:artifactId` (`com.google.guava:guava`) | `maven:groupId:artifactId:*` (4-segment) | 403 |
 | RubyGems | bare gem name (`rails`) | `rubygems:name:*` | 403 |
 | Go (`gomod`) | full module path (`github.com/spf13/viper`) | `go:modulePath:*` | **403** (not 404/410: on those `GOPROXY=gate,direct` would fall through to the origin) |

@@ -1,6 +1,6 @@
 # ADR-006: Per-project, per-package policy overrides (whitelist + blacklist)
 
-**Status:** Accepted
+**Status:** Accepted (precedence superseded in part by [ADR-023](ADR-023-per-project-override-precedence.md))
 **Date:** 2026-05-05
 **Builds on:** ADR-004 (per-project license policy override applies in lazy mode)
 
@@ -35,6 +35,10 @@ Resolution precedence in `internal/policy/engine.go`:
 3. Global ALLOW (`project_id IS NULL AND kind = 'allow'`) → ALLOW.
 4. Fall through to license policy / verdict rules.
 
+> Superseded in part by [ADR-023](ADR-023-per-project-override-precedence.md): tier 3 is gone.
+> Global rows (`project_id IS NULL`) no longer match; migration 041 copies active global
+> ALLOW rows into every project. A project ALLOW never lifts a hard quarantine.
+
 The current project is read from `project.FromContext(ctx)` — already populated by the proxy auth middleware. No adapter signatures change.
 
 `HasOverride` is preserved for the typosquat short-circuit but is now an ALLOW-only API: it returns false for DENY rows, so a per-project deny does not silently bypass typosquat detection (it still blocks, just for a different reason).
@@ -67,4 +71,4 @@ The admin UI surfaces the new mechanism via the existing project Artifacts tab. 
 
 - SQLite: table recreation (see `migrations/sqlite/026_project_policy_overrides.sql`) — copies all existing `policy_overrides` rows into a v26 table that has `project_id` (NULL for back-compat) and `kind='allow'`. Indexes are recreated. Idempotent under `TestInitDB_Idempotent`.
 - Postgres: `ADD COLUMN IF NOT EXISTS` for both new columns plus the rebuilt unique index.
-- Existing typosquat releases continue to work unchanged — they keep `project_id=NULL` and `kind='allow'`, so `HasOverride` finds them in the third (global ALLOW) tier.
+- Existing typosquat releases continue to work unchanged — they keep `project_id=NULL` and `kind='allow'`, so `HasOverride` finds them in the third (global ALLOW) tier. *Superseded by ADR-023: global rows no longer match (see above).*

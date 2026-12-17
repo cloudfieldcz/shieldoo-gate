@@ -1639,15 +1639,15 @@ paths:
         - `kind=deny` blocks the package even when policy would allow it (blacklist).
         - `scope=package` covers every version; `scope=version` requires `version` and matches it exactly.
 
-        Per-project DENY beats per-project ALLOW which beats global ALLOW.
+        Per-project DENY beats per-project ALLOW. Only this project's own rows apply; legacy global rows
+        (`project_id` NULL) never match (ADR-023, migration 041). No ALLOW lifts a hard quarantine.
         Returns 409 when an active override of the same `(ecosystem, name, version, scope, kind)` already exists for this project,
         or when the project is disabled (#417). An expired, never revoked override on the same key does not
         count: it is revoked in the same transaction (with an `OVERRIDE_REVOKED` audit row) and the new row is created (#422).
 
-        This is the **canonical endpoint for license-block releases** since
-        migration 036 (ADR-008). The global `POST /api/v1/artifacts/{id}/release`
-        returns 409 + `next_action` when called against a license-quarantined
-        artifact and points the caller here.
+        This endpoint and `POST /api/v1/artifacts/{id}/release` (which also needs `project_id`
+        since ADR-023) both create per-project license-block releases. The release endpoint has
+        no license-specific 409 any more.
       requestBody:
         required: true
         content:

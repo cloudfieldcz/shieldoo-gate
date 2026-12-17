@@ -710,7 +710,12 @@ every returned key. An ID holds at most one object: after a successful upload,
 `Put` deletes the ID's other direct objects (an older content under another
 `{sha256}`), the same as the local backend. Otherwise a changed content (a
 Docker tag moved by sync) would leave two objects, and `Get`, which returns the
-first one, could serve the old content against the new recorded SHA-256 (#416). A Maven ID
+first one, could serve the old content against the new recorded SHA-256 (#416).
+The artifact lock that serialises writes of one ID is per replica. On a
+multi-replica deployment two replicas can write the same ID at the same moment
+and each delete the other's object; the next request is then a cache miss, or,
+when the two contents differ, a cache hit that fails the integrity check (see
+[Upgrade notes](deployment.md#docker-pull-through-artifact-ids-415)). A Maven ID
 `maven:group:artifact:version` lands at
 `maven/{group}/{artifact}/{version}/{sha256}` (for example
 `maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses
