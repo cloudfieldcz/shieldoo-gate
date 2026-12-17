@@ -186,3 +186,23 @@ func TestMavenAdapter_VersionScopedQuarantine_BlocksCachedFiles(t *testing.T) {
 		assert.NotEqual(t, http.StatusOK, rec.Code, "HEAD %s must not succeed", f)
 	}
 }
+
+// A GAV hard quarantine written while a request waits for the file's artifact
+// lock (before the download) still refuses that request: the gate re-checks
+// the GAV row under the lock.
+func TestMavenAdapter_GAVHardQuarantineWhileWaitingForLock_Returns403(t *testing.T) {
+	up, hits := gavUpstream(t)
+	a := newMultiIndexMaven(t, up.URL, nil)
+
+	unlock := adapter.ArtifactLocker.Lock(jarID)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- fetch(t, a, gavDir+jarFile) }()
+	// Let the request pass the unlocked checks and block on the lock.
+	time.Sleep(200 * time.Millisecond)
+	seedLegacyGAV(t, a, model.HardQuarantinePrefixManual+" via API (all files of the version)")
+	unlock()
+
+	rec := <-done
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, 0, hits(gavDir+jarFile), "refused before the upstream download")
+}

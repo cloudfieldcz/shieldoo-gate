@@ -623,6 +623,12 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	unlock := adapter.ArtifactLocker.Lock(artifactID)
 	defer unlock()
 
+	// Re-check the GAV row under the lock: a version-scoped quarantine may
+	// have landed while this request waited.
+	if adapter.RefuseGAVHardQuarantine(w, r, a.db, legacyGAV, artifactID) {
+		return
+	}
+
 	// Detach from the HTTP request context — see PyPI adapter for rationale.
 	pctx, pcancel := adapter.PipelineContextFrom(r.Context())
 	defer pcancel()
