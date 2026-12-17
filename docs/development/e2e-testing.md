@@ -73,6 +73,24 @@ Because `best_effort` would let a broken bridge switch AI off silently,
 `/api/v1/health` does not list `ai-scanner` as healthy.
 In a git worktree, link the `.env` of the main checkout if you want AI on.
 
+**No-AI gate config (`config-init`).** Without AI the bridge answers `UNKNOWN`
+for every version diff. A `required` `version-diff` would then fail closed (503)
+on every package that has an older cached version, also in suites that do not
+test version-diff (PyPI deny, SBOM, Maven, license-per-project). The
+`criticality` map has no env override, so the `config-init` service in
+`docker-compose.e2e.yml` writes the gate config into the `e2e-gate-config`
+volume on every start:
+
+- `AI_SCANNER_ENABLED=true` (from `.env` or the shell): `config.e2e.yaml`
+  unchanged, so `version-diff` stays `required` as in PROD.
+- otherwise: a copy with `version-diff: "best_effort"`. The service exits (and
+  `--abort-on-container-exit` stops the run) if the `sed` matches nothing.
+
+This works for `make test-e2e-containerized`, plain `docker compose` runs and
+the pass overlays alike. Without AI, `test_version_diff` asserts that a diff with
+a baseline fails open (200) and `test_oversized_artifact` skips, because the
+terminal-error path needs a `required` `version-diff`.
+
 Always start from fresh volumes (`down -v`): migrations are recorded by sorted
 position, so a stale volume from an older branch can skip new migrations. `down -v` removes the
 named volumes so the next run starts from a clean DB/cache.
@@ -226,9 +244,10 @@ The stack is defined in `tests/e2e-shell/docker-compose.e2e.yml` (compose projec
 
 | Service | Role | Notes |
 |---|---|---|
-| `shieldoo-gate` | **The system under test.** | Built from `docker/Dockerfile`; trusts the test CA via `SSL_CERT_FILE`; healthchecked on `/api/v1/health`; mounts `config.e2e.yaml`. |
+| `shieldoo-gate` | **The system under test.** | Built from `docker/Dockerfile`; trusts the test CA via `SSL_CERT_FILE`; healthchecked on `/api/v1/health`; mounts the config written by `config-init` (`config.e2e.yaml`, or its no-AI variant). |
 | `scanner-bridge` | Python GuardDog/AI sidecar | gRPC over a shared Unix-socket volume (`e2e-bridge-socket`). Also mounts the gate cache **read-only** so the version-diff scanner can open the previous cached artifact. |
 | `private-index` | **HTTPS private upstream** (Caddy `2.8.4`) | Serves **all six** ecosystems' private fixtures from one `www/` tree at `https://private-index:8443`. The heart of multi-index testing — see §5. |
+| `config-init` | Gate config writer | Writes `config.yaml` into the `e2e-gate-config` volume, which the gate mounts at `/etc/shieldoo-gate`: `config.e2e.yaml` unchanged with AI on, a copy with `version-diff` downgraded to `best_effort` without AI (§1.1). Stays alive like `ca-init`. |
 | `ca-init` | CA bundler | Concatenates the gate image's system roots **+** the test CA into the shared `e2e-ca` volume, then **stays alive** (`tail -f`) — see §2.3. |
 | `push-registry` | Local `registry:2.8.3` | Only the Docker **push** target — *not* an upstream. |
 | `docker-dind` | Docker-in-Docker (privileged, test-only) | Backs the `docker`/`crane` registry tests. Never used in production. |
@@ -679,7 +698,7 @@ A genuine regression shows up as `Failed > 0`; grep the log for `[FAIL]`.
 | `trivy` | best_effort | yes | Runs as a subprocess in the gate on Docker/artifact scans; DB cached in `e2e-trivy-cache`. Exercised by the docker suites; failures fail **open** (best-effort) so a flaky DB download never reds the suite. |
 | `osv` | best_effort | yes | Queried over HTTPS during scans; best-effort. The push-from-CI vuln-scan OSV client (`vuln_scan.scanners.osv`) is a separate client: `api_url: ""` with a `timeout` set registers it against `https://api.osv.dev` in passes 1, 2 and 4; pass 3 points it at `osv-mock` (§4.1). The ecosystem `vuln_scan_*` suites SKIP rather than fail when OSV is unreachable. `vuln_scan_docker` FAILs on 0 findings when the run's `scanner_status.osv` is `ok`. OS packages are queried with release-qualified ecosystems (#425). `vuln_scan_shdg`'s `--fail-on critical` first-scan checks SKIP only when the run reports `critical_count = 0`; rc=0 with CRITICAL findings is a FAIL (#424). |
 | `builtin-reputation` | required | yes | `test_reputation` (container) asserts upstream-metadata risk scoring; thresholds raised in E2E (`suspicious 0.8`, `malicious 0.95`) to avoid pagination-inflated false positives. |
-| `version-diff` | required | yes (`mode: shadow`) | `test_version_diff` (both). The LLM diff step only fires when the bridge has `AI_SCANNER_ENABLED=true` (pass 4 / `.env`); otherwise it falls back to `UNKNOWN`→fail-open and only the **wiring** is exercised. `shadow` mode means the verdict never escalates to policy. |
+| `version-diff` | required with AI on; best_effort without AI (`config-init`, §1.1) | yes (`mode: shadow`) | `test_version_diff` (both). The LLM diff step only fires when the bridge has `AI_SCANNER_ENABLED=true` (pass 4 / `.env`); otherwise the bridge answers `UNKNOWN`, the best_effort scanner fails open (200) and only the **wiring** is exercised. `test_oversized_artifact` (terminal error → 403) needs `required` and runs with AI on only. `shadow` mode means the verdict never escalates to policy. |
 | `ai-scanner` | best_effort (not listed) | **no** (opt-in) | Off by default (`SGW_SCANNERS_AI_ENABLED`/`AI_SCANNER_ENABLED`). The dedicated `test_ai_scanner` is **host-only** (§3.3) and self-skips its integration checks unless AI is enabled; `test_vuln_scan_ai_ssrf` (container) self-skips when AI is off. So in the canonical containerized run the AI-scanner is present in config but its LLM path is not exercised — enable it via `tests/e2e-shell/.env` to run the malicious-`.pth` detection. |
 | `builtin-threat-feed` | required | **no** (`threat_feed.enabled: false`) | Disabled in E2E to avoid flaky TLS to the feed host; the feature's logic is unit/integration-tested. |
 

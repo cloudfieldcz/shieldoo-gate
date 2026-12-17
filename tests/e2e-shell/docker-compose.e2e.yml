@@ -11,6 +11,8 @@ services:
         condition: service_started
       ca-init:
         condition: service_healthy
+      config-init:
+        condition: service_healthy
       private-index:
         condition: service_started
     ports:
@@ -34,7 +36,9 @@ services:
       - e2e-gate-cache:/var/cache/shieldoo-gate
       - e2e-trivy-cache:/var/cache/trivy
       - e2e-gate-logs:/var/log/shieldoo-gate
-      - ./config.e2e.yaml:/etc/shieldoo-gate/config.yaml:ro
+      # config.yaml written by config-init: config.e2e.yaml as is with AI on,
+      # the no-AI variant without it.
+      - e2e-gate-config:/etc/shieldoo-gate:ro
       - e2e-ca:/shared:ro
     environment:
       SGW_SCANNERS_GUARDDOG_BRIDGE_SOCKET: /tmp/shieldoo-bridge.sock
@@ -187,6 +191,51 @@ services:
       - internal-net
     restart: "no"
 
+  # Writes the gate config. With AI on (AI_SCANNER_ENABLED=true, from
+  # tests/e2e-shell/.env) it is config.e2e.yaml unchanged. Without AI it is a
+  # no-AI variant: version-diff goes from "required" to "best_effort". The
+  # bridge answers UNKNOWN for every diff without AI, so a required
+  # version-diff fails closed on every package with an older cached version
+  # and breaks suites that do not test version-diff. Criticality is a map
+  # keyed by scanner name and has no env override, so the config is derived
+  # here, in every invocation (make, plain docker compose, overlays). A sed
+  # that matches nothing stops the run, so a config layout change cannot
+  # leave version-diff required by accident. Long-running like ca-init, so
+  # --abort-on-container-exit is not tripped.
+  config-init:
+    image: caddy:2.8.4-alpine
+    volumes:
+      - ./config.e2e.yaml:/src/config.e2e.yaml:ro
+      - e2e-gate-config:/out
+    environment:
+      AI_SCANNER_ENABLED: "${AI_SCANNER_ENABLED:-false}"
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        rm -f /out/config.yaml /out/config.tmp
+        if [ "$$AI_SCANNER_ENABLED" = "true" ]; then
+          cp /src/config.e2e.yaml /out/config.tmp
+          echo "config-init: AI on, config.e2e.yaml unchanged"
+        else
+          sed -E 's/^( +version-diff): "required"/\1: "best_effort"/' /src/config.e2e.yaml > /out/config.tmp
+          grep -qE '^ +version-diff: "best_effort"' /out/config.tmp || { echo "config-init: version-diff criticality not found in config.e2e.yaml" >&2; exit 1; }
+          echo "config-init: AI off, version-diff downgraded to best_effort"
+        fi
+        chmod 0644 /out/config.tmp
+        mv /out/config.tmp /out/config.yaml
+        tail -f /dev/null
+    healthcheck:
+      test: ["CMD", "test", "-s", "/out/config.yaml"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+      start_period: 2s
+    networks:
+      - internal-net
+    restart: "no"
+
   private-index:
     image: caddy:2.8.4-alpine
     container_name: shieldoo-e2e-private-index
@@ -251,3 +300,4 @@ volumes:
   e2e-trivy-cache:
   e2e-gate-logs:
   e2e-ca:
+  e2e-gate-config:

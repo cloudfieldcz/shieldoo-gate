@@ -5,7 +5,8 @@
 # Regression cover for the PROD incident where every fetch of
 # opencv-contrib-python 4.10.0.84 returned HTTP 503 forever:
 #
-#   1. version-diff is criticality "required" (config.e2e.yaml, mirroring PROD).
+#   1. version-diff is criticality "required" (config.e2e.yaml with AI on,
+#      mirroring PROD; the no-AI E2E config makes it best_effort).
 #   2. Its compressed-size guard (max_artifact_size_mb: 50) returns a TERMINAL
 #      scanner error for artifacts it can never ship to the bridge.
 #   3. The guard sits AFTER the previous-version lookup, so it only fires once a
@@ -69,10 +70,16 @@ test_oversized_artifact() {
     log_section "Oversized Artifact / Terminal Scanner Error Tests"
 
     # The terminal path only exists when version-diff is enabled AND criticality
-    # "required" (config.e2e.yaml sets both, mirroring PROD). There is no admin
-    # endpoint exposing scanner criticality, so this suite is outcome-gated
-    # instead: a served (200) target means the guard never fired and the run is
-    # reported as non-conclusive rather than as a pass or a failure.
+    # "required" (config.e2e.yaml sets both, mirroring PROD). Without AI,
+    # config-init (docker-compose.e2e.yml) runs the gate with version-diff
+    # best_effort, where a terminal error fails open, so the suite runs only
+    # with AI on. There is no admin endpoint exposing scanner criticality, so
+    # it is also outcome-gated: a served (200) target means the guard never
+    # fired and the run is reported as non-conclusive.
+    if [ "${AI_SCANNER_ENABLED:-false}" != "true" ]; then
+        log_skip "Oversized: needs version-diff required, which the E2E config sets only with AI on (AI_SCANNER_ENABLED=true)"
+        return
+    fi
 
     # -----------------------------------------------------------------------
     # 1. Seed a predecessor. A first-seen oversized package has no previous
