@@ -1044,7 +1044,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
-			adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEng, artifactID, status)
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEng, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
