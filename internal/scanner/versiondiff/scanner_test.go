@@ -358,7 +358,7 @@ func TestScan_BridgeReturnsClean(t *testing.T) {
 	mb := &mockBridge{
 		scanFn: func(_ context.Context, req *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
 			assert.Equal(t, prevSHA, req.PreviousPathSha256)
-			return &pb.DiffScanResponse{Verdict: "CLEAN", Confidence: 0.6, ModelUsed: "gpt-5.4-mini"}, nil
+			return &pb.DiffScanResponse{Verdict: "CLEAN", Confidence: 0.6, ModelUsed: "gpt-6-luna"}, nil
 		},
 	}
 	sock := startMockBridge(t, mb)
@@ -393,7 +393,7 @@ func TestScan_BridgeReturnsSuspiciousAboveMinConfidence(t *testing.T) {
 				Verdict: "SUSPICIOUS", Confidence: 0.85,
 				Findings:    []string{"new subprocess in setup.py"},
 				Explanation: "looks bad",
-				ModelUsed:   "gpt-5.4-mini",
+				ModelUsed:   "gpt-6-luna",
 			}, nil
 		},
 	}
@@ -422,7 +422,7 @@ func TestScan_BridgeReturnsSuspiciousBelowMinConfidence_DowngradesAndAuditsCLEAN
 			return &pb.DiffScanResponse{
 				Verdict: "SUSPICIOUS", Confidence: 0.30,
 				Findings:  []string{"weak signal"},
-				ModelUsed: "gpt-5.4-mini",
+				ModelUsed: "gpt-6-luna",
 			}, nil
 		},
 	}
@@ -467,7 +467,7 @@ func TestScan_BridgeReturnsMalicious_DowngradesToSuspicious(t *testing.T) {
 				Verdict: "MALICIOUS", Confidence: 0.95,
 				Findings:    []string{"setup.py exfiltrates ~/.aws"},
 				Explanation: "clear malware",
-				ModelUsed:   "gpt-5.4-mini",
+				ModelUsed:   "gpt-6-luna",
 			}, nil
 		},
 	}
@@ -599,7 +599,7 @@ func TestScan_BridgeReturnsMaliciousLowConfidence_StillDowngradesToSuspicious(t 
 			return &pb.DiffScanResponse{
 				Verdict: "MALICIOUS", Confidence: 0.30, // far below MinConfidence
 				Findings:  []string{"low-conf MALICIOUS"},
-				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+				ModelUsed: "gpt-6-luna", PromptVersion: "abc123",
 			}, nil
 		},
 	}
@@ -631,7 +631,7 @@ func TestScan_BridgeFindings_PersistedAsJSONArray(t *testing.T) {
 				Verdict: "SUSPICIOUS", Confidence: 0.85,
 				Findings:    []string{"first finding", "second finding with \"quotes\""},
 				Explanation: "ok",
-				ModelUsed:   "gpt-5.4-mini", PromptVersion: "abc123",
+				ModelUsed:   "gpt-6-luna", PromptVersion: "abc123",
 			}, nil
 		},
 	}
@@ -682,7 +682,7 @@ func TestScan_CachedRowReturnedWithoutBridgeCall(t *testing.T) {
 		`INSERT INTO version_diff_results
 		 (artifact_id, previous_artifact, diff_at, verdict, findings_json,
 		  ai_verdict, ai_confidence, ai_model_used, ai_prompt_version, ai_tokens_used)
-		 VALUES (?, ?, ?, 'CLEAN', '[]', 'CLEAN', 0.6, 'gpt-5.4-mini', '', 100)`,
+		 VALUES (?, ?, ?, 'CLEAN', '[]', 'CLEAN', 0.6, 'gpt-6-luna', '', 100)`,
 		"pypi:x:1.0", "pypi:x:0.9", time.Now().UTC(),
 	)
 	require.NoError(t, err)
@@ -720,7 +720,7 @@ func TestScan_ConcurrentSamePair_SingleflightCoalesces(t *testing.T) {
 			<-releaseFirst
 			return &pb.DiffScanResponse{
 				Verdict: "CLEAN", Confidence: 0.6,
-				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+				ModelUsed: "gpt-6-luna", PromptVersion: "abc123",
 			}, nil
 		},
 	}
@@ -781,7 +781,7 @@ func TestScan_LateFollowerAfterFlight_NoSecondBridgeCall(t *testing.T) {
 			<-release
 			return &pb.DiffScanResponse{
 				Verdict: "CLEAN", Confidence: 0.6,
-				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+				ModelUsed: "gpt-6-luna", PromptVersion: "abc123",
 			}, nil
 		},
 	}
@@ -841,7 +841,7 @@ func TestScan_LeaderCtxCancelledAfterBridge_RowStillPersisted(t *testing.T) {
 		scanFn: func(_ context.Context, _ *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
 			return &pb.DiffScanResponse{
 				Verdict: "CLEAN", Confidence: 0.6,
-				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+				ModelUsed: "gpt-6-luna", PromptVersion: "abc123",
 			}, nil
 		},
 	}
@@ -886,7 +886,7 @@ func TestScan_ShadowMode_VerdictForcedClean(t *testing.T) {
 			return &pb.DiffScanResponse{
 				Verdict: "SUSPICIOUS", Confidence: 0.9,
 				Findings:  []string{"shadow mode test"},
-				ModelUsed: "gpt-5.4-mini",
+				ModelUsed: "gpt-6-luna",
 			}, nil
 		},
 	}
@@ -922,7 +922,7 @@ func TestScan_RateLimited_SkipsBridge(t *testing.T) {
 	prevSHA := sha256Hex(prevContent)
 	mb := &mockBridge{
 		scanFn: func(_ context.Context, _ *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
-			return &pb.DiffScanResponse{Verdict: "CLEAN", Confidence: 0.6, ModelUsed: "gpt-5.4-mini"}, nil
+			return &pb.DiffScanResponse{Verdict: "CLEAN", Confidence: 0.6, ModelUsed: "gpt-6-luna"}, nil
 		},
 	}
 	sock := startMockBridge(t, mb)
@@ -1032,7 +1032,7 @@ func TestScan_PersistsScannerVersionColumn(t *testing.T) {
 		scanFn: func(_ context.Context, _ *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
 			return &pb.DiffScanResponse{
 				Verdict: "CLEAN", Confidence: 0.6,
-				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+				ModelUsed: "gpt-6-luna", PromptVersion: "abc123",
 			}, nil
 		},
 	}

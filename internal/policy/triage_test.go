@@ -225,7 +225,7 @@ func TestBuildTriageMetadataJSON(t *testing.T) {
 		Decision:    "ALLOW",
 		Confidence:  0.85,
 		Explanation: "test",
-		ModelUsed:   "gpt-5.4-mini",
+		ModelUsed:   "gpt-6-luna",
 		TokensUsed:  100,
 		CacheHit:    false,
 	}

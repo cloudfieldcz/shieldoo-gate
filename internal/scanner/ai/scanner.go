@@ -1,5 +1,5 @@
 // Package ai implements an AI-based supply chain security scanner that uses
-// LLM analysis (gpt-5.4-mini via Azure OpenAI) to detect malicious patterns
+// LLM analysis (gpt-6-luna via Azure OpenAI) to detect malicious patterns
 // in package install-time scripts.
 //
 // The scanner communicates with the Python scanner-bridge sidecar via gRPC,
@@ -27,7 +27,7 @@ type AIConfig struct {
 	Timeout  time.Duration
 	Socket   string // path to scanner-bridge Unix socket
 	Provider string // "openai" or "azure_openai"
-	Model    string // e.g. "gpt-5.4-mini"
+	Model    string // e.g. "gpt-6-luna"
 }
 
 // AIScanner calls the Python scanner-bridge AI analysis over gRPC.
