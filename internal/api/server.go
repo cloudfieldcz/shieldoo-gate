@@ -228,6 +228,9 @@ func (s *Server) Routes() chi.Router {
 			if s.adminScopeEnforced {
 				r.Use(auth.RequireScopeByMethod())
 			}
+			// Body cap for every admin route (413 over 1 MiB). After authn/authz,
+			// so an unauthenticated caller never gets a body read.
+			r.Use(limitAdminBody(maxAdminBodyBytes))
 
 			// Artifacts
 			r.Get("/artifacts", s.handleListArtifacts)

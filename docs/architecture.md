@@ -179,3 +179,4 @@ See also: [Policy Engine](policy.md)
 4. **Append-only audit log** — No UPDATE or DELETE operations on the `audit_log` table. Every decision is traceable.
 5. **Input validation** — Package names and versions are validated against `^[a-zA-Z0-9._\-]+$` to prevent path traversal and injection.
 6. **No secret logging** — Authorization headers and API keys are scrubbed from log output.
+7. **Admin request body cap** — every admin API route under `/api/v1` accepts at most 1 MiB of request body (`limitAdminBody` in `internal/api/body_limit.go`, mounted after authentication and scope checks). A larger body gets `413` before the handler runs, with or without a Content-Length. The override endpoints keep a tighter 64 KiB cap. The SBOM upload route is mounted outside this group and keeps its own `vuln_scan.max_sbom_bytes` cap; the package proxy ports are not affected.

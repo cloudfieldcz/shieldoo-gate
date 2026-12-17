@@ -39,6 +39,14 @@ info:
 
     Scopes are orthogonal least-privilege roles: only `admin:write ⇒ admin:read`;
     no other implication. A `proxy:fetch`-only token cannot perform admin actions.
+
+    ## Request body size
+
+    Every admin API route under `/api/v1` accepts a request body of at most
+    **1 MiB**; a larger body gets **413** `{"error":"request body too large"}`
+    whether or not it declares a Content-Length. The override endpoints keep a
+    lower 64 KiB cap. The SBOM upload (`POST /api/v1/projects/{label}/components/{name}/scans`)
+    is not covered and keeps its own `vuln_scan.max_sbom_bytes` cap.
   version: 1.2.0
   license:
     name: Apache 2.0
@@ -401,6 +409,7 @@ paths:
                   enum: [file, version]
                   default: file
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Artifact quarantined
           content:
@@ -461,6 +470,7 @@ paths:
                   description: Stored as the override reason. Defaults to `manual release` when empty.
                   example: "False positive: safe package"
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Project override created (or reused if one already exists)
           content:
@@ -861,6 +871,7 @@ paths:
             schema:
               $ref: "#/components/schemas/CreateDockerTagRequest"
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Tag created or moved
           content:
@@ -998,6 +1009,7 @@ paths:
                     keys:manage). A scope the caller does not hold returns 403.
                   example: ["proxy:fetch", "scan:upload"]
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: API key created
           content:
@@ -1067,6 +1079,7 @@ paths:
             schema:
               $ref: "#/components/schemas/APIKeyUpdateRequest"
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: The updated key (or the unchanged key if there was nothing to change)
           content:
@@ -1268,6 +1281,7 @@ paths:
                   enum: [strict, balanced, permissive]
                   description: The policy mode to set
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Policy mode updated
           content:
@@ -1330,6 +1344,7 @@ paths:
                 display_name: { type: string }
                 description:  { type: string }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Created
           content:
@@ -1370,6 +1385,7 @@ paths:
                 description:  { type: string }
                 enabled:      { type: boolean }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Updated
           content:
@@ -1546,6 +1562,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/LicensePolicyUpdate" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Updated view
           content:
@@ -1603,6 +1620,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/NotificationRecipientsUpdate" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Stored list
           content:
@@ -1678,6 +1696,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/ProjectOverrideRequest" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Override created
           content:
@@ -1732,6 +1751,7 @@ paths:
               properties:
                 reason: { type: string, description: Free-form revoke reason for the audit log }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Override revoked (or already revoked)
           content:
@@ -1774,6 +1794,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/GlobalLicensePolicyUpdate" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Updated view
           content:
@@ -1980,6 +2001,7 @@ paths:
                 enabled:      { type: boolean }
                 ai_enabled:   { type: boolean }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "204": { description: Updated }
         "400": { description: Invalid request body }
         "404": { description: Component not found }
@@ -2089,6 +2111,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/IgnoreCreateRequest" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Ignore created
           content:
@@ -2266,6 +2289,7 @@ paths:
                 package_name:    { type: string }
                 package_version: { type: string }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Draft reason
           content:
@@ -2340,6 +2364,15 @@ components:
         maximum: 200
 
   responses:
+    PayloadTooLarge:
+      description: |
+        Request body larger than 1 MiB, the cap on every admin API route under
+        `/api/v1` (some routes set a lower cap). Over-cap bodies are refused
+        before the handler runs, with or without a Content-Length.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
     NotFound:
       description: Resource not found
       content:
