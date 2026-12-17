@@ -191,8 +191,9 @@ services:
       - internal-net
     restart: "no"
 
-  # Writes the gate config. With AI on (AI_SCANNER_ENABLED=true, from
-  # tests/e2e-shell/.env) it is config.e2e.yaml unchanged. Without AI it is a
+  # Writes the gate config. With AI on (AI_SCANNER_ENABLED=true in any letter
+  # case, from tests/e2e-shell/.env) it is config.e2e.yaml unchanged; a value
+  # other than true, false or empty stops the run. Without AI it is a
   # no-AI variant: version-diff goes from "required" to "best_effort". The
   # bridge answers UNKNOWN for every diff without AI, so a required
   # version-diff fails closed on every package with an older cached version
@@ -215,7 +216,15 @@ services:
       - |
         set -e
         rm -f /out/config.yaml /out/config.tmp
-        if [ "$$AI_SCANNER_ENABLED" = "true" ]; then
+        # The bridge reads AI_SCANNER_ENABLED case-insensitively, so compare
+        # in lower case. Only true or false (empty = false): any other value
+        # stops the run instead of silently picking a config.
+        ai=$$(printf '%s' "$$AI_SCANNER_ENABLED" | tr '[:upper:]' '[:lower:]')
+        case "$$ai" in
+          true|false|"") ;;
+          *) echo "config-init: AI_SCANNER_ENABLED must be true or false, got '$$AI_SCANNER_ENABLED'" >&2; exit 1 ;;
+        esac
+        if [ "$$ai" = "true" ]; then
           cp /src/config.e2e.yaml /out/config.tmp
           echo "config-init: AI on, config.e2e.yaml unchanged"
         else

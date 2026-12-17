@@ -81,15 +81,25 @@ test version-diff (PyPI deny, SBOM, Maven, license-per-project). The
 `docker-compose.e2e.yml` writes the gate config into the `e2e-gate-config`
 volume on every start:
 
-- `AI_SCANNER_ENABLED=true` (from `.env` or the shell): `config.e2e.yaml`
-  unchanged, so `version-diff` stays `required` as in PROD.
-- otherwise: a copy with `version-diff: "best_effort"`. The service exits (and
-  `--abort-on-container-exit` stops the run) if the `sed` matches nothing.
+- `AI_SCANNER_ENABLED=true` in any letter case (from `.env` or the shell), as
+  the bridge reads it: `config.e2e.yaml` unchanged, so `version-diff` stays
+  `required` as in PROD.
+- `false` or empty: a copy with `version-diff: "best_effort"`.
+- any other value (for example `yes`): the service exits 1 with a clear
+  message, and `--abort-on-container-exit` stops the run. It also exits 1 if
+  the `sed` matches nothing.
 
 This works for `make test-e2e-containerized`, plain `docker compose` runs and
 the pass overlays alike. Without AI, `test_version_diff` asserts that a diff with
 a baseline fails open (200) and `test_oversized_artifact` skips, because the
 terminal-error path needs a `required` `version-diff`.
+
+The UI suites (`tests/ui-e2e/run.sh`, `run-proxy.sh`) also depend on
+`config-init`: their overlay bind-mounts `config.ui.yaml` at
+`/etc/shieldoo-gate/config.yaml`, inside the `e2e-gate-config` volume that
+`config-init` fills. The gate waits for `config-init` to be healthy, so the
+file exists as the mount point; if `config-init` fails, the UI gate does not
+start either.
 
 Always start from fresh volumes (`down -v`): migrations are recorded by sorted
 position, so a stale volume from an older branch can skip new migrations. `down -v` removes the
