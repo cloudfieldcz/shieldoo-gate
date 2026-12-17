@@ -385,3 +385,95 @@ func TestScanServiceRun_LiveRunFails_WritesOneAuditRow(t *testing.T) {
 	require.Len(t, audit.entries, 1, "the ordinary failure path still audits exactly once")
 	assert.Equal(t, model.EventScanRunFailed, audit.entries[0].EventType)
 }
+
+// seedNextPendingRun adds a pending scan_run to an existing component, reusing the
+// SBOM blob seedPendingRun stored under name.
+func seedNextPendingRun(t *testing.T, db *config.GateDB, componentID int64, name string) int64 {
+	t.Helper()
+	body := []byte(`{"bomFormat":"CycloneDX"}`)
+	sum := sha256.Sum256(body)
+	res, err := db.Exec(
+		`INSERT INTO scan_runs
+		   (component_id, trigger, status, sbom_blob_path, sbom_size_bytes, sbom_format,
+		    sbom_sha256, started_at, scanner_status, critical_count, high_count,
+		    medium_count, low_count, new_critical_count, new_high_count, component_count)
+		 VALUES (?, 'upload', 'pending', ?, ?, 'cyclonedx-json', ?,
+		         datetime('now'), '', 0, 0, 0, 0, 0, 0, 0)`,
+		componentID, "sboms/components/"+name+".json", len(body), hex.EncodeToString(sum[:]))
+	require.NoError(t, err)
+	id, err := res.LastInsertId()
+	require.NoError(t, err)
+	return id
+}
+
+// #424: a component's first scan has no previous run, so every unsuppressed finding is
+// new. Skipping the delta there left new_*_count at 0 and let `shdg --fail-on critical`
+// pass on CRITICAL findings. A second scan of the same SBOM must report nothing new.
+func TestScanServiceRun_FirstScan_CountsEveryFindingAsNew(t *testing.T) {
+	db := newTestDB(t)
+	blobs := newMemBlobStore()
+	store := component.NewStore(db)
+	ctx := context.Background()
+	audit := &recordingAudit{}
+
+	componentID, firstRunID := seedPendingRun(t, db, blobs, "fresh", 0)
+	_, err := store.CreateIgnore(ctx, &component.Ignore{
+		ComponentID: componentID, CVEID: "CVE-2026-0003", PackageName: "ignored",
+		Reason: "not reachable", CreatedByEmail: "ops@example.com",
+	})
+	require.NoError(t, err)
+
+	svc := component.NewScanService(component.ScanServiceConfig{}, component.ScanServiceDeps{
+		DB:    db,
+		Store: store,
+		Blob:  blobs,
+		Audit: audit,
+		Scanner: &stubScanner{findings: []*component.ScanFinding{
+			finding("CVE-2026-0001", "a", "1.0.0", component.SeverityCritical),
+			finding("CVE-2026-0002", "b", "2.0.0", component.SeverityCritical),
+			finding("CVE-2026-0003", "ignored", "3.0.0", component.SeverityCritical),
+			finding("CVE-2026-0004", "c", "4.0.0", component.SeverityHigh),
+			finding("CVE-2026-0005", "d", "5.0.0", component.SeverityMedium),
+		}},
+		DeltaFunc: component.DeltaFunc(store),
+	})
+
+	require.NoError(t, svc.Run(ctx, firstRunID))
+	first, err := store.GetScanRun(ctx, firstRunID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), first.CriticalCount)
+	assert.Equal(t, int64(1), first.HighCount)
+	assert.Equal(t, first.CriticalCount, first.NewCriticalCount, "first scan: every critical is new")
+	assert.Equal(t, first.HighCount, first.NewHighCount, "first scan: every high is new")
+	var events []model.EventType
+	for _, e := range audit.entries {
+		events = append(events, e.EventType)
+	}
+	assert.ElementsMatch(t, []model.EventType{model.EventScanNewCritical, model.EventScanNewHigh}, events)
+
+	// The scanner returns fresh structs each run in production; rebuild them so the
+	// first run's suppression flags do not leak into the second.
+	svc2 := component.NewScanService(component.ScanServiceConfig{}, component.ScanServiceDeps{
+		DB:    db,
+		Store: store,
+		Blob:  blobs,
+		Audit: audit,
+		Scanner: &stubScanner{findings: []*component.ScanFinding{
+			finding("CVE-2026-0001", "a", "1.0.0", component.SeverityCritical),
+			finding("CVE-2026-0002", "b", "2.0.0", component.SeverityCritical),
+			finding("CVE-2026-0003", "ignored", "3.0.0", component.SeverityCritical),
+			finding("CVE-2026-0004", "c", "4.0.0", component.SeverityHigh),
+			finding("CVE-2026-0005", "d", "5.0.0", component.SeverityMedium),
+		}},
+		DeltaFunc: component.DeltaFunc(store),
+	})
+	audit.entries = nil
+	secondRunID := seedNextPendingRun(t, db, componentID, "fresh")
+	require.NoError(t, svc2.Run(ctx, secondRunID))
+	second, err := store.GetScanRun(ctx, secondRunID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), second.CriticalCount)
+	assert.Zero(t, second.NewCriticalCount, "same SBOM again: nothing new")
+	assert.Zero(t, second.NewHighCount, "same SBOM again: nothing new")
+	assert.Empty(t, audit.entries, "no alert for findings already seen")
+}
