@@ -28,14 +28,19 @@ def _build_client() -> tuple:
     """Build the appropriate OpenAI client based on environment configuration.
 
     Returns (client, model) tuple. Supports both Azure OpenAI and standard OpenAI.
+    Raises RuntimeError when AI_SCANNER_API_KEY is empty: openai 3.x refuses to
+    build a client without credentials, so the caller (main.py, at servicer
+    start) treats that as "AI unavailable" instead of crashing the bridge.
     """
     provider = os.environ.get("AI_SCANNER_PROVIDER", "azure_openai")
     model = os.environ.get("AI_SCANNER_MODEL", "gpt-6-luna")
+    api_key = os.environ.get("AI_SCANNER_API_KEY", "")
+    if not api_key:
+        raise RuntimeError("AI_SCANNER_API_KEY is empty — AI scanner unavailable")
 
     if provider == "azure_openai":
         endpoint = os.environ.get("AI_SCANNER_AZURE_ENDPOINT", "")
         deployment = os.environ.get("AI_SCANNER_AZURE_DEPLOYMENT", model)
-        api_key = os.environ.get("AI_SCANNER_API_KEY", "")
         api_version = os.environ.get("AI_SCANNER_AZURE_API_VERSION", "2025-04-01-preview")
         client = AsyncAzureOpenAI(
             azure_endpoint=endpoint,
@@ -45,13 +50,19 @@ def _build_client() -> tuple:
         )
         return client, deployment
     else:
-        api_key = os.environ.get("AI_SCANNER_API_KEY", "")
         client = AsyncOpenAI(api_key=api_key)
         return client, model
 
 
-# Module-level client and model, initialized once on import.
-_client, _model = _build_client()
+# Module-level client and model. The client is NOT built at import time:
+# main.py imports this module (via diff_scanner) unconditionally, and building
+# a client without credentials raises, which would take GuardDog down with it.
+# main.ScannerBridgeServicer builds it inside the AI event loop when
+# AI_SCANNER_ENABLED=true; until then every LLM call returns UNKNOWN.
+_client = None
+_model = os.environ.get("AI_SCANNER_MODEL", "gpt-6-luna")
+
+NOT_CONFIGURED = "AI client not configured"
 
 
 async def scan(request) -> dict:
@@ -86,6 +97,9 @@ async def _call_llm(content: str) -> dict:
     """Call the LLM with the extracted content and parse the response."""
     system_prompt_path = PROMPTS_DIR / "security_analyst.txt"
     system_prompt = system_prompt_path.read_text(encoding="utf-8")
+
+    if _client is None:
+        return _unknown(NOT_CONFIGURED)
 
     try:
         resp = await _client.chat.completions.create(

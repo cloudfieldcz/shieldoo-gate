@@ -273,6 +273,9 @@ async def _call_llm(prompt: str, prompt_version: str) -> dict:
         ai_scanner._model, len(prompt), prompt_hash, prompt_version,
     )
 
+    if ai_scanner._client is None:
+        return _unknown(ai_scanner.NOT_CONFIGURED)
+
     try:
         resp = await ai_scanner._client.chat.completions.create(
             model=ai_scanner._model,

@@ -376,7 +376,7 @@ scanners:
 | Variable | Description |
 |---|---|
 | `AI_SCANNER_ENABLED` | `"true"` to enable the scanner in the Python bridge |
-| `AI_SCANNER_API_KEY` | Azure OpenAI or OpenAI API key |
+| `AI_SCANNER_API_KEY` | Azure OpenAI or OpenAI API key. If it is empty, the bridge still starts and GuardDog keeps working, but AI is off: the bridge logs `AI scanner failed to initialize, AI disabled` and every AI RPC (scan, version-diff, triage, ignore-reason draft) answers as if `AI_SCANNER_ENABLED` were `false`. The OpenAI client is built at servicer start, never at module import. |
 | `AI_SCANNER_PROVIDER` | `"azure_openai"` (default) or `"openai"` |
 | `AI_SCANNER_MODEL` | Model name (only for `provider: "openai"`; Azure uses deployment name) |
 | `AI_SCANNER_AZURE_ENDPOINT` | Azure OpenAI endpoint URL (required for Azure provider) |

@@ -175,15 +175,18 @@ class ScannerBridgeServicer(scanner_pb2_grpc.ScannerBridgeServicer):
                 ).start()
 
                 import ai_scanner
-                self._ai_scanner = ai_scanner
-                # Re-initialize the OpenAI client inside the persistent loop so the
+                # Build the OpenAI client inside the persistent loop so the
                 # underlying httpx2 connection pool is bound to the correct loop.
                 asyncio.run_coroutine_threadsafe(
                     self._reinit_ai_client(), self._ai_loop
                 ).result(timeout=10)
+                # Only expose the AI module once it has a client: on failure
+                # (e.g. empty AI_SCANNER_API_KEY) every AI RPC answers
+                # "AI scanner not enabled" and GuardDog keeps working.
+                self._ai_scanner = ai_scanner
                 logger.info("AI scanner module loaded (model: %s)", ai_scanner._model)
             except Exception as e:
-                logger.error("AI scanner failed to initialize: %s", e)
+                logger.error("AI scanner failed to initialize, AI disabled: %s", e)
 
     @staticmethod
     async def _reinit_ai_client():
