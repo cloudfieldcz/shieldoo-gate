@@ -325,3 +325,82 @@ func TestCheckDigestChanged_NamespacedPyPI_ChecksAsPyPI(t *testing.T) {
 	assert.True(t, changed)
 	assert.Contains(t, digest, "etag:")
 }
+
+// The public and an extra-index (private) package of the same name@version
+// are different artifacts with different digests. Their digest histories
+// must not mix, or each cache hit would look like an upstream mutation and
+// write a hard quarantine. The callers are passed the base ecosystem on
+// purpose: the history must be keyed on the stored ecosystem of the
+// artifact ID whatever the caller passes.
+func TestHandleTagMutability_SameNameVersionAcrossIndexes_NotQuarantined(t *testing.T) {
+	for _, tc := range []struct {
+		eco, privateEco, callerPrivateEco string
+	}{
+		{"npm", "npm__private", "npm"},
+		{"npm", "npm__private", "npm__private"},
+		{"pypi", "pypi__corp", "pypi__corp"},
+		{"nuget", "nuget__corp", "nuget"},
+	} {
+		t.Run(tc.privateEco+"/caller="+tc.callerPrivateEco, func(t *testing.T) {
+			adapter.ClearHeadCache()
+			db, err := config.InitDB(config.SQLiteMemoryConfig())
+			require.NoError(t, err)
+			defer db.Close()
+
+			serve := func(digest string) *httptest.Server {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch tc.eco {
+					case "npm":
+						w.Header().Set("Content-Type", "application/json")
+						fmt.Fprintf(w, `{"dist":{"integrity":"sha512-%s"}}`, digest)
+					default:
+						w.Header().Set("ETag", `"`+digest+`"`)
+						w.Header().Set("Content-Length", "100")
+					}
+				}))
+				t.Cleanup(srv.Close)
+				return srv
+			}
+			pub, priv := serve("public"), serve("private")
+			url := func(srv *httptest.Server) string {
+				if tc.eco == "npm" {
+					return srv.URL + "/pkg/-/pkg-1.0.0.tgz"
+				}
+				return srv.URL + "/pkg-1.0.0.bin"
+			}
+
+			pubID := tc.eco + ":pkg:1.0.0"
+			privID := tc.privateEco + ":pkg:1.0.0"
+			for _, row := range [][2]string{{pubID, tc.eco}, {privID, tc.privateEco}} {
+				now := time.Now().UTC()
+				_, err := db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+					VALUES (?, ?, 'pkg', '1.0.0', '', 'sha', 1, ?, ?, '')`, row[0], row[1], now, now)
+				require.NoError(t, err)
+				_, err = db.Exec(`INSERT INTO artifact_status (artifact_id, status) VALUES (?, 'CLEAN')`, row[0])
+				require.NoError(t, err)
+			}
+
+			cfg := config.TagMutabilityConfig{Enabled: true, Action: "quarantine", CheckOnCacheHit: true}
+			hit := func(callerEco, id string, srv *httptest.Server) bool {
+				w := httptest.NewRecorder()
+				return adapter.HandleTagMutability(context.Background(), cfg, db, &http.Client{},
+					callerEco, "pkg", "1.0.0", id, url(srv), httptest.NewRequest(http.MethodGet, "/", nil), w)
+			}
+			for i := 0; i < 2; i++ {
+				adapter.ClearHeadCache()
+				assert.False(t, hit(tc.eco, pubID, pub), "public hit %d", i)
+				adapter.ClearHeadCache()
+				assert.False(t, hit(tc.callerPrivateEco, privID, priv), "private hit %d", i)
+			}
+
+			for _, id := range []string{pubID, privID} {
+				var status string
+				require.NoError(t, db.Get(&status, `SELECT status FROM artifact_status WHERE artifact_id = ?`, id))
+				assert.Equal(t, "CLEAN", status, id)
+			}
+			var mutated int
+			require.NoError(t, db.Get(&mutated, `SELECT COUNT(*) FROM audit_log WHERE event_type = 'TAG_MUTATED'`))
+			assert.Equal(t, 0, mutated)
+		})
+	}
+}

@@ -349,7 +349,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 		}
 		// Tag mutability check on cache hit.
 		if adapter.HandleTagMutability(ctx, a.tagMutabilityCfg, a.db, a.httpClient,
-			string(scanner.EcosystemNPM), pkgName, version, artifactID, upstreamURL, r, w) {
+			eco, pkgName, version, artifactID, upstreamURL, r, w) {
 			return
 		}
 		// License policy gate — blocks if the artifact's license is disallowed

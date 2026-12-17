@@ -399,7 +399,7 @@ Stores entries from the community threat feed. Used by the built-in threat feed 
 | Column | Type | Description |
 |---|---|---|
 | `sha256` | TEXT PK | SHA-256 hash of the known-malicious artifact |
-| `ecosystem` | TEXT NOT NULL | Package ecosystem |
+| `ecosystem` | TEXT NOT NULL | Stored ecosystem of the artifact ID, namespaced for an extra upstream index (`npm__private`), so a public and a private package with the same name@version keep separate histories |
 | `package_name` | TEXT NOT NULL | Package name |
 | `version` | TEXT | Specific version (may be null) |
 | `reported_at` | DATETIME NOT NULL | When the threat was first reported |
