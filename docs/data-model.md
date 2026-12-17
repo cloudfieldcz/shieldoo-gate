@@ -359,6 +359,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `LICENSE_WARNED` | Artifact served with a license-policy warning |
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
 | `PROJECT_NOT_FOUND` | Strict-mode request referenced an unknown project label |
+| `PROJECT_DISABLED` | Proxy request refused (403) because its Basic-auth user names a disabled project; `project_id` is the disabled project, `user_email` the API key owner (or the user name for the global token) (#417). Written at most once per minute per (project, credential) on each replica (`auth.DisabledProjectAuditInterval`); every request is still refused |
 | `SBOM_GENERATED` | Per-project CycloneDX 1.5 SBOM exported via `GET /api/v1/projects/{id}/sbom` (`metadata_json`: `project_label`, `size_bytes`, `format`) |
 | `INTEGRITY_VIOLATION` | Cached or upstream artifact bytes no longer match the recorded SHA-256 |
 | `ARTIFACT_DELETED` | Artifact removed from cache and store via the admin API |
@@ -436,7 +437,7 @@ Key method: `Matches(ecosystem, name, version string) bool` — checks if the ov
 
 **Indexes:**
 - `idx_policy_overrides_lookup ON (ecosystem, name, version, revoked)` — fast override lookup
-- `idx_policy_overrides_unique_active ON (ecosystem, (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END), (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(version) ELSE version END), scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. NuGet names and versions (also `nuget__<index>`) are compared case-insensitively; every other ecosystem compares the stored name and version exactly. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. Created by migration 026 with a case-exact `name`; rebuilt in its current form by data migrations `045_override_unique_index_canonical_name` and `049_nuget_canonical_artifact_ids`. The canonical definition is the `overrideUniqueActiveIndexSQL` constant in `internal/config/data_migrations.go` (the 026 SQL files are kept as applied, with a pointer comment).
+- `idx_policy_overrides_unique_active ON (ecosystem, (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END), (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(version) ELSE version END), scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. NuGet names and versions (also `nuget__<index>`) are compared case-insensitively; every other ecosystem compares the stored name and version exactly. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. The index filters on `revoked` only, so an expired but never revoked row still holds the slot; the override create paths revoke such a row (with an `OVERRIDE_REVOKED` audit row) in the same transaction before inserting the new one (#422). Created by migration 026 with a case-exact `name`; rebuilt in its current form by data migrations `045_override_unique_index_canonical_name` and `049_nuget_canonical_artifact_ids`. The canonical definition is the `overrideUniqueActiveIndexSQL` constant in `internal/config/data_migrations.go` (the 026 SQL files are kept as applied, with a pointer comment).
 - `idx_policy_overrides_project_lookup ON (project_id, ecosystem, name, version, revoked)` — fast per-project override lookup (added by migration 026)
 
 #### License-block releases live per-project (migration 036)
@@ -677,7 +678,7 @@ Logical project / namespace used to scope artifact usage, license policy, and po
 | `description` | TEXT | Optional description |
 | `created_at` | TIMESTAMPTZ NOT NULL | Creation timestamp |
 | `created_via` | TEXT NOT NULL DEFAULT 'lazy' | One of `lazy` (auto-created on request), `api` (explicit admin call), `seed` (the bootstrap row) |
-| `enabled` | BOOLEAN NOT NULL DEFAULT TRUE | Disabled projects reject requests |
+| `enabled` | BOOLEAN NOT NULL DEFAULT TRUE | `FALSE` = disabled (#417): proxy requests naming the label get 403 `project_disabled` and a `PROJECT_DISABLED` audit row (no fallback to `default` or another project, no lazy re-creation; disabling `default` refuses empty-username requests), its ALLOW overrides do not apply, and override creation, CVE-ignore creation on its components and SBOM upload answer 409. Other replicas see the change within `projects.cache_ttl`. With `proxy_auth` off requests carry no project at all, so disabling `default` has no effect there |
 
 **Go struct:** `model.Project` (`internal/model/project.go`)
 

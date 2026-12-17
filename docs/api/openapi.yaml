@@ -499,6 +499,8 @@ paths:
             - `legacy_docker_artifact`: a Docker row under a legacy (pre-#414/#415) name, kept
               as history by data migrations 050/051. Pulls use the new `_pull_`/`_push_` id, so
               an override on it would never apply; use the image's current artifact.
+            - `project is disabled …` (plain `error` string): the chosen project is disabled
+              (#417); re-enable it first.
           content:
             application/json:
               schema:
@@ -547,7 +549,7 @@ paths:
           description: Filter by event type
           schema:
             type: string
-            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
+            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, PROJECT_DISABLED, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
       responses:
         "200":
           description: Paginated list of audit log entries
@@ -643,6 +645,8 @@ paths:
         "404":
           description: Unknown project
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The project is disabled (#417); no override is created
 
   /api/v1/overrides/{id}:
     parameters:
@@ -706,7 +710,7 @@ paths:
         "400":
           $ref: "#/components/responses/BadRequest"
         "409":
-          description: "`legacy_docker_artifact`: the artifact is a legacy Docker row kept as history; no override is created"
+          description: "`legacy_docker_artifact`: the artifact is a legacy Docker row kept as history, or the project is disabled (#417); no override is created"
 
   /api/v1/stats/summary:
     get:
@@ -1348,11 +1352,26 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Project" }
     delete:
-      summary: Soft-disable a project (metadata only in v1.2)
+      summary: Disable a project
       operationId: disableProject
       tags: [projects]
+      description: |
+        Sets `enabled=false` (same as `PATCH {"enabled": false}`); the row and its overrides are kept.
+        While disabled (#417):
+        - proxy requests whose Basic-auth user names the project are refused with
+          403 `{"error":"project_disabled"}` and a `PROJECT_DISABLED` audit row; they are never
+          served under the default or any other project, and the label is not lazily re-created;
+        - the project's ALLOW overrides do not apply (its DENY overrides keep blocking);
+        - creating overrides for it (`POST /api/v1/overrides`, `/projects/{id}/overrides`,
+          `/artifacts/{id}/override`, `/artifacts/{id}/release`), CVE ignores on its components
+          and SBOM uploads answer 409.
+        - `PROJECT_DISABLED` is written at most once per minute per (project, credential) per replica.
+        With `proxy_auth` off there is no project context at all, so disabling `default` has no effect there.
+        Other replicas notice the change within `projects.cache_ttl` (default 5m).
+        `PATCH {"enabled": true}` re-enables it with its overrides intact.
       responses:
         "204": { description: Disabled }
+        "404": { description: Not found }
 
   /api/v1/projects/{id}/artifacts:
     parameters:
@@ -1621,7 +1640,9 @@ paths:
         - `scope=package` covers every version; `scope=version` requires `version` and matches it exactly.
 
         Per-project DENY beats per-project ALLOW which beats global ALLOW.
-        Returns 409 when an active override of the same `(ecosystem, name, version, scope, kind)` already exists for this project.
+        Returns 409 when an active override of the same `(ecosystem, name, version, scope, kind)` already exists for this project,
+        or when the project is disabled (#417). An expired, never revoked override on the same key does not
+        count: it is revoked in the same transaction (with an `OVERRIDE_REVOKED` audit row) and the new row is created (#422).
 
         This is the **canonical endpoint for license-block releases** since
         migration 036 (ADR-008). The global `POST /api/v1/artifacts/{id}/release`
@@ -1640,7 +1661,7 @@ paths:
               schema: { $ref: "#/components/schemas/ProjectOverride" }
         "400": { description: "Invalid request body, a non-ASCII NuGet / PyPI name, or a Docker name that is not a `_pull_`/`_push_` artifact name" }
         "404": { description: Project not found }
-        "409": { description: "Duplicate active override (NuGet names compared case-insensitively)" }
+        "409": { description: "Duplicate active, unexpired override (NuGet names compared case-insensitively), or the project is disabled" }
 
   /api/v1/projects/{id}/exceptions:
     parameters:
@@ -1809,7 +1830,7 @@ paths:
           in: path
           required: true
           schema: { type: string }
-          description: Project label (per ADR-001)
+          description: Project label (per ADR-001); trimmed and lowercased before lookup, like the proxy Basic-auth user
         - name: name
           in: path
           required: true
@@ -1836,6 +1857,8 @@ paths:
         "400": { description: SBOM body fails structural validation (depth/component/string limits) }
         "401": { description: Missing or invalid Bearer PAT }
         "403": { description: PAT does not carry the scan:upload scope }
+        "404": { description: Unknown project label }
+        "409": { description: The project is disabled (#417) }
         "413": { description: SBOM body exceeds vuln_scan.max_sbom_bytes }
         "415": { description: Unsupported Content-Type (must be application/vnd.cyclonedx+json) }
         "422": { description: Per-project component cap reached }
@@ -2035,7 +2058,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Ignore" }
         "400": { description: Invalid request body }
-        "409": { description: Per-component ignore cap (100) reached }
+        "409": { description: "An identical active ignore already exists, or the component's project is disabled (#417)" }
+        "429": { description: Per-component ignore cap reached }
 
   /api/v1/vulnerabilities/components/{id}/ignores/{ignoreId}:
     delete:
@@ -2761,7 +2785,7 @@ components:
           format: date-time
         event_type:
           type: string
-          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
+          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, PROJECT_DISABLED, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
         artifact_id:
           type: string
         client_ip:
@@ -3284,7 +3308,9 @@ components:
         description: { type: string }
         created_at:  { type: string, format: date-time }
         created_via: { type: string, enum: [lazy, api, seed] }
-        enabled:     { type: boolean }
+        enabled:
+          type: boolean
+          description: "false = disabled: proxy requests are refused (403 `project_disabled`), its ALLOW overrides do not apply and no override can be created for it"
 
     LicensePolicyView:
       type: object

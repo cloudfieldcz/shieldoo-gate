@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -88,6 +89,20 @@ func (s *Server) handleCreateIgnore(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		expiresAt = &t
+	}
+	// No new exceptions for a disabled project (#417), like override creation.
+	var projectEnabled bool
+	err = s.db.QueryRowContext(r.Context(),
+		`SELECT p.enabled FROM components c JOIN projects p ON p.id = c.project_id WHERE c.id = ?`, id).Scan(&projectEnabled)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// Unknown component: Ignore.Create reports it.
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	case !projectEnabled:
+		writeError(w, http.StatusConflict, "project is disabled: CVE ignores cannot be created for it; re-enable the project first")
+		return
 	}
 	user := auth.UserFromContext(r.Context())
 	byEmail := ""

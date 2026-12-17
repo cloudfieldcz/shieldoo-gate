@@ -45,6 +45,11 @@
 #                                    "scan pending (cached)" BLOCKED audit row);
 #                                    a quarantine, a project DENY or any other
 #                                    refusal never does. PostgreSQL passes.
+#   test_followup_expired_override   #422: an expired, never revoked override
+#                                    does not block re-creating it (201, the
+#                                    expired row is revoked with an
+#                                    OVERRIDE_REVOKED audit row); an active
+#                                    one still answers 409. Admin API only.
 #
 # Every check uses fresh project labels and run-unique Docker repositories, so
 # earlier suites and earlier runs cannot leak into the assertions. Package
@@ -1397,5 +1402,54 @@ test_followup_scan_pending_503() {
     else
         log_fail "Scan pending 503: a Maven miss answered ${p%%|*} with Retry-After '$(cut -d'|' -f2 <<<"$p")'"
     fi
+    return 0
+}
+
+test_followup_expired_override() {
+    log_section "Follow-up #422: an expired override does not block re-creating it"
+    local label pid run body code first second revoked audit
+    run=$(_fu_run_id)
+    label="fu-exp-${run}"
+    pid=$(e2e_project_id "$label")
+    if [ -z "$pid" ]; then
+        log_fail "Expired override: cannot create project ${label}"
+        return 0
+    fi
+    _fu_exp_post() { # $1 = expires_at (may be empty) → "<code> <id>"
+        local out c
+        out=$(mktemp)
+        c=$(admin_curl -s -o "$out" -w "%{http_code}" -X POST "${E2E_ADMIN_URL}/api/v1/projects/${pid}/overrides" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg x "$1" '{ecosystem:"npm", name:"fu-expired-pkg", scope:"package", kind:"deny", reason:"e2e #422"} + (if $x == "" then {} else {expires_at:$x} end)')" || true)
+        echo "${c} $(jq -r '.id // empty' <"$out" 2>/dev/null || true)"
+        rm -f "$out"
+    }
+    read -r code first <<<"$(_fu_exp_post "2020-01-01T00:00:00Z")" || true
+    assert_eq "Expired override: an already expired override is created" "201" "$code"
+    read -r code second <<<"$(_fu_exp_post "")" || true
+    assert_eq "Expired override: re-creating it on the same key returns 201, not 409" "201" "$code"
+    if [ -n "${first:-}" ] && [ -n "${second:-}" ]; then
+        body=$(api_get "/api/v1/projects/${pid}/overrides" 2>/dev/null || true)
+        revoked=$(jq -r --argjson id "$first" '.items[]? | select(.id == $id) | .revoked' <<<"$body" 2>/dev/null || true)
+        assert_eq "Expired override: the expired row is revoked" "true" "$revoked"
+        # Page through OVERRIDE_REVOKED rows (newest first) until the row is
+        # found: a long run_all writes many of them.
+        local page=1 rows n
+        audit=0
+        while [ "$page" -le 100 ]; do
+            body=$(api_get "/api/v1/audit?event_type=OVERRIDE_REVOKED&per_page=200&page=${page}" 2>/dev/null || true)
+            rows=$(jq '.data | length' <<<"$body" 2>/dev/null || echo 0)
+            n=$(jq --arg m "\"override_id\":${first}," --argjson p "$pid" \
+                '[.data[]? | select(.project_id == $p and ((.metadata_json // "") | contains($m)))] | length' <<<"$body" 2>/dev/null || echo 0)
+            audit=$((audit + ${n:-0}))
+            [ "$audit" -gt 0 ] && break
+            [ "${rows:-0}" -lt 200 ] && break
+            page=$((page + 1))
+        done
+        assert_eq "Expired override: one OVERRIDE_REVOKED audit row for the expired row" "1" "$audit"
+    fi
+    read -r code _ <<<"$(_fu_exp_post "")" || true
+    assert_eq "Expired override: an active duplicate still returns 409" "409" "$code"
+    [ -n "${second:-}" ] && e2e_revoke_override "$second" >/dev/null
     return 0
 }
