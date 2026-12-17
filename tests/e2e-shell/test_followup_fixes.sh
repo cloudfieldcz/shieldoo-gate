@@ -120,6 +120,24 @@ _fu_fetch() {
     _fu_curl "$1" -o "$3" -w '%{http_code}' "$2" || true
 }
 
+# _fu_first_fetch_ok desc code → 0 when the first fetch of a known-good
+# package returned 200. Only answers that point at the network or upstream
+# skip the case: 000 (no answer / timeout), 502 (the gate's "upstream fetch
+# failed") and 504. Everything else fails: a gate block (403/410) or a gate
+# 5xx on a known-good package is exactly the regression these checks exist
+# to catch, so it must not turn into a green SKIP.
+_fu_first_fetch_ok() {
+    local desc="$1" code="$2"
+    case "$code" in
+        200) return 0 ;;
+        000|502|504)
+            log_skip "${desc} returned HTTP ${code} (upstream unreachable)" ;;
+        *)
+            log_fail "${desc} returned HTTP ${code}, expected 200 (gate block or gate error on a known-good package)" ;;
+    esac
+    return 1
+}
+
 # _fu_probe label method url [curl args...] →
 #   "code|retry_after|error|artifact|reason"
 # (body fields are empty for HEAD and for non-JSON bodies).
@@ -396,14 +414,12 @@ test_followup_maven_per_file() {
     local work code
     work=$(mktemp -d)
     code=$(_fu_fetch "$A" "$jar_url" "${work}/jar1")
-    if [ "$code" != "200" ]; then
-        log_skip "Maven per-file: ${jar} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "Maven per-file: ${jar}" "$code"; then
         rm -rf "$work"
         return 0
     fi
     code=$(_fu_fetch "$A" "$src_url" "${work}/src1")
-    if [ "$code" != "200" ]; then
-        log_skip "Maven per-file: ${src} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "Maven per-file: ${src}" "$code"; then
         rm -rf "$work"
         return 0
     fi
@@ -561,8 +577,7 @@ test_followup_npm_scoped_ids() {
     local work code
     work=$(mktemp -d)
     code=$(_fu_fetch "$A" "$scoped_url" "${work}/t1")
-    if [ "$code" != "200" ]; then
-        log_skip "npm scoped ids: @types/ms@${ver} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "npm scoped ids: @types/ms@${ver}" "$code"; then
         rm -rf "$work"
         return 0
     fi
@@ -711,8 +726,7 @@ test_followup_nuget_casing() {
 
     work=$(mktemp -d)
     code=$(_fu_fetch "$A" "$u_mixed" "${work}/n1")
-    if [ "$code" != "200" ]; then
-        log_skip "NuGet casing: ${id_mixed} ${ver} returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "NuGet casing: ${id_mixed} ${ver}" "$code"; then
         rm -rf "$work"
         _fu_nuget_registration_casing "$A" "$B" "$pa" "$pb"
         return 0
@@ -857,8 +871,7 @@ test_followup_gomod_case_paths() {
         zip="${E2E_GOMOD_URL}/${esc}/@v/${ver}.zip"
         gid="go:${mod}:${ver}"
         code=$(_fu_fetch "$A" "$zip" "${work}/${key}1")
-        if [ "$code" != "200" ]; then
-            log_skip "Go case paths: ${mod}@${ver} .zip returned HTTP ${code} (upstream or scanner unavailable)"
+        if ! _fu_first_fetch_ok "Go case paths: ${mod}@${ver} .zip" "$code"; then
             continue
         fi
         assert_eq "Go case paths: ${mod}@${ver} .info relayed for the escaped path" "200" \
@@ -1292,8 +1305,8 @@ test_followup_scan_pending_503() {
     gzip="${E2E_GOMOD_URL}/github.com/pkg/errors/@v/v0.9.1.zip"
     gid="go:github.com/pkg/errors:v0.9.1"
     code=$(_fu_code "$A" "$gzip")
-    if [ "$code" != "200" ]; then
-        log_skip "Scan pending 503: github.com/pkg/errors@v0.9.1 returned HTTP ${code} (upstream or scanner unavailable)"
+    if ! _fu_first_fetch_ok "Scan pending 503: github.com/pkg/errors@v0.9.1" "$code"; then
+        :
     else
         p=$(_fu_pending_probe "$B" GET "$gzip" "$gid")
         _fu_assert_pending "Scan pending 503: cached Go module on a scan-pending row" "$p"
