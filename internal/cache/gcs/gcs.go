@@ -78,7 +78,8 @@ func NewGCSCacheStore(cfg config.GCSCacheConfig) (*GCSCacheStore, error) {
 
 // objectKey builds the GCS object key for an artifact:
 // {prefix}/{segment}/.../{segment}/{sha256}, one level per ':'-separated
-// segment of the artifact ID (see cache.ArtifactKeySegments).
+// segment of the artifact ID, with '/' and '%' inside a segment escaped
+// (see cache.ObjectKeySegments, #423).
 func (s *GCSCacheStore) objectKey(segments []string, sha string) string {
 	key := strings.Join(append(append([]string{}, segments...), sha), "/")
 	if s.prefix != "" {
@@ -92,7 +93,7 @@ func (s *GCSCacheStore) objectKey(segments []string, sha string) string {
 // only direct children of this prefix belong to the artifact
 // (cache.IsDirectChild), deeper keys belong to longer IDs.
 func (s *GCSCacheStore) objectKeyPrefixFromID(artifactID string) (string, error) {
-	segments, err := cache.ArtifactKeySegments(artifactID)
+	segments, err := cache.ObjectKeySegments(artifactID)
 	if err != nil {
 		return "", fmt.Errorf("gcs cache: %w", err)
 	}
@@ -110,7 +111,7 @@ func (s *GCSCacheStore) objectKeyPrefixFromID(artifactID string) (string, error)
 // deliberately ignored: a Maven name is "group:artifact", and building the
 // key from it made Put and Get disagree so Maven never hit the cache (#402).
 func (s *GCSCacheStore) artifactObjectKey(artifact scanner.Artifact, sha string) (string, error) {
-	segments, err := cache.ArtifactKeySegments(artifact.ID)
+	segments, err := cache.ObjectKeySegments(artifact.ID)
 	if err != nil {
 		return "", fmt.Errorf("gcs cache: %w", err)
 	}

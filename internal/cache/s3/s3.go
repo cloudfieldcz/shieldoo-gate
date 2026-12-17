@@ -120,7 +120,8 @@ func NewS3CacheStore(cfg config.S3CacheConfig) (*S3CacheStore, error) {
 
 // objectKey builds the S3 object key for an artifact:
 // {prefix}/{segment}/.../{segment}/{sha256}, one level per ':'-separated
-// segment of the artifact ID (see cache.ArtifactKeySegments).
+// segment of the artifact ID, with '/' and '%' inside a segment escaped
+// (see cache.ObjectKeySegments, #423).
 func (s *S3CacheStore) objectKey(segments []string, sha string) string {
 	key := strings.Join(append(append([]string{}, segments...), sha), "/")
 	if s.prefix != "" {
@@ -134,7 +135,7 @@ func (s *S3CacheStore) objectKey(segments []string, sha string) string {
 // only direct children of this prefix belong to the artifact
 // (cache.IsDirectChild), deeper keys belong to longer IDs.
 func (s *S3CacheStore) objectKeyPrefixFromID(artifactID string) (string, error) {
-	segments, err := cache.ArtifactKeySegments(artifactID)
+	segments, err := cache.ObjectKeySegments(artifactID)
 	if err != nil {
 		return "", fmt.Errorf("s3 cache: %w", err)
 	}
@@ -152,7 +153,7 @@ func (s *S3CacheStore) objectKeyPrefixFromID(artifactID string) (string, error) 
 // deliberately ignored: a Maven name is "group:artifact", and building the
 // key from it made Put and Get disagree so Maven never hit the cache (#402).
 func (s *S3CacheStore) artifactObjectKey(artifact scanner.Artifact, sha string) (string, error) {
-	segments, err := cache.ArtifactKeySegments(artifact.ID)
+	segments, err := cache.ObjectKeySegments(artifact.ID)
 	if err != nil {
 		return "", fmt.Errorf("s3 cache: %w", err)
 	}
