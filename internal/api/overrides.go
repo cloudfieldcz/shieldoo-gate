@@ -283,7 +283,8 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	// Read-then-write: take the write lock first (SQLITE_BUSY_SNAPSHOT).
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return

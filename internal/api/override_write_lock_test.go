@@ -53,3 +53,37 @@ func TestOverrideCreate_ConcurrentSQLiteWAL_AllSucceed(t *testing.T) {
 		assert.Equal(t, http.StatusCreated, c, "request %d", i)
 	}
 }
+
+// Concurrent revokes (read the row, then update it) must all succeed on a
+// WAL SQLite file, like creates.
+func TestOverrideRevoke_ConcurrentSQLiteWAL_AllSucceed(t *testing.T) {
+	db, err := config.InitDB(config.DatabaseConfig{Backend: "sqlite", SQLite: config.SQLiteConfig{Path: filepath.Join(t.TempDir(), "gate.db")}})
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	srv := api.NewServer(db, nil, nil, nil)
+	svc, err := project.NewService(project.Config{Mode: project.ModeStrict}, db)
+	require.NoError(t, err)
+	t.Cleanup(svc.Stop)
+	srv.SetProjectService(svc)
+	pid := seedProject(t, svc, "wal")
+
+	const n = 24
+	ids := make([]int64, n)
+	for i := 0; i < n; i++ {
+		require.NoError(t, db.QueryRow(`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
+			VALUES ('npm', ?, '', 'package', ?, 'allow', 'r', 't', CURRENT_TIMESTAMP, FALSE) RETURNING id`, fmt.Sprintf("pkg-%d", i), pid).Scan(&ids[i]))
+	}
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			codes[i] = doJSON(t, srv, http.MethodDelete, fmt.Sprintf("/api/v1/overrides/%d", ids[i]), nil).Code
+		}(i)
+	}
+	wg.Wait()
+	for i, c := range codes {
+		assert.Equal(t, http.StatusOK, c, "request %d", i)
+	}
+}
