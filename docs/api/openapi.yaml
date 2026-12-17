@@ -3422,7 +3422,7 @@ components:
             high_count:          { type: integer }
             medium_count:        { type: integer }
             low_count:           { type: integer }
-            new_critical_count:  { type: integer, description: "Δ vs the previous successful run" }
+            new_critical_count:  { type: integer, description: "Δ vs the previous successful run (unsuppressed findings only). On a component's first run every finding is new, so it equals critical_count." }
             new_high_count:      { type: integer }
             stale:               { type: boolean, description: "True when last_scan_at is older than vuln_scan.stale_threshold" }
 

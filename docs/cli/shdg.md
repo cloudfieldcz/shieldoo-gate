@@ -112,6 +112,9 @@ ignoring it would hide vulnerabilities and turn the CI gate into a no-op.
 **`--fail-on` gates on *new* findings, not on the total.** It reads the run's
 `new_critical_count` / `new_high_count`, i.e. the delta against the component's previous
 successful run — a CRITICAL that was already there last run does not fail the build.
+**On a component's first scan there is no previous run, so every unsuppressed finding is
+new:** the first `--fail-on critical` run of a new component fails on any CRITICAL it
+carries (before #424 the first scan reported `new_critical_count: 0` and passed).
 "New" is keyed on `(cve, package, version)`, so **bumping a dependency that still carries
 an unfixed CRITICAL fails a gate that went green before the bump**: the CVE now sits on a
 different version, which is a different vulnerable artefact. That is deliberate — see
