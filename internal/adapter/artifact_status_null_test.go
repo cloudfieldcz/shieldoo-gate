@@ -1,0 +1,63 @@
+package adapter_test
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+)
+
+// Legacy artifact_status rows can carry a NULL quarantine_reason (migration
+// 044 expects them). A NULL reason reads as empty, which is a hard
+// quarantine (security invariant 1), not a status read error (#418).
+func runNullReasonStatusTest(t *testing.T, db *config.GateDB) {
+	t.Helper()
+	id := fmt.Sprintf("npm:legacy-null-%d:1.0.0", time.Now().UnixNano())
+	now := time.Now().UTC()
+	_, err := db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES (?, 'npm', 'legacy-null', '1.0.0', '', '', 0, ?, ?, '')`, id, now, now)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at)
+		VALUES (?, 'QUARANTINED', NULL, ?)`, id, now)
+	require.NoError(t, err)
+
+	st, err := adapter.GetArtifactStatus(db, id)
+	require.NoError(t, err)
+	require.NotNil(t, st)
+	assert.Equal(t, model.StatusQuarantined, st.Status)
+	assert.Equal(t, "", st.QuarantineReason)
+	assert.True(t, adapter.QuarantineBlocks(t.Context(), db, nil, id, st), "NULL reason is a hard quarantine")
+
+	w := httptest.NewRecorder()
+	assert.True(t, adapter.RefuseHardQuarantine(w, db, id))
+	assert.Equal(t, http.StatusForbidden, w.Code, "cache-miss path refuses with 403, not 503")
+}
+
+func TestGetArtifactStatus_NullReason_ReturnsHardQuarantine(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	runNullReasonStatusTest(t, db)
+}
+
+// Runs against a real PostgreSQL when SGW_TEST_POSTGRES_DSN points at a
+// scratch database.
+func TestGetArtifactStatus_NullReasonPostgres_ReturnsHardQuarantine(t *testing.T) {
+	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	db, err := config.InitDB(config.DatabaseConfig{Backend: "postgres", Postgres: config.PostgresConfig{DSN: dsn}})
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	runNullReasonStatusTest(t, db)
+}

@@ -259,7 +259,7 @@ Where it applies:
 3. **Hard quarantines hold on a cache miss too.** After the artifact lock and before the upstream fetch, every adapter calls `adapter.RefuseHardQuarantine`. The status upsert never overwrites a hard quarantine.
 4. **Serving through an override is audited.** A serve of a soft-quarantined (or unscanned) artifact through an ALLOW override writes a `SERVED_UNDER_OVERRIDE` audit row with `override_id`, `project_id` and the shared reason. A fresh-scan serve always writes the row. Cache hits write it at most once per hour for each (artifact, project, override), so hot packages and manifests do not add a row per build; the debounce is in memory, per gate replica, and resets on restart. Each debounce map holds at most 10,000 keys: when it is full, expired keys are dropped first and then the oldest key, so a flood of distinct keys cannot grow memory without bound (an evicted key at worst writes one extra row).
 
-**Hard and soft quarantine.** The default is **hard**. Only a `quarantine_reason` that starts with `soft quarantine: ` is soft (`model.IsHardQuarantine`); an empty or unknown reason is hard.
+**Hard and soft quarantine.** The default is **hard**. Only a `quarantine_reason` that starts with `soft quarantine: ` is soft (`model.IsHardQuarantine`); an empty, NULL or unknown reason is hard. Legacy rows with a NULL `quarantine_reason` (manual quarantines written before ADR-023) read as empty in the serve path (`adapter.GetArtifactStatus`), so a `QUARANTINED` row with a NULL reason is refused with 403 and a `BLOCKED` audit row on every path, not with a status read error (503).
 
 | Class | Sources | Reason written |
 |---|---|---|

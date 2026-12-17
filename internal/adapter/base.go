@@ -548,11 +548,13 @@ func UpdateLastAccessedAt(db *config.GateDB, artifactID string) {
 }
 
 // GetArtifactStatus retrieves the current status of an artifact by ID.
-// Returns (nil, nil) when no row is found.
+// Returns (nil, nil) when no row is found. A NULL quarantine_reason (legacy
+// rows) reads as empty: on a QUARANTINED row that is a hard quarantine
+// (security invariant 1), refused with 403 rather than a read error (#418).
 func GetArtifactStatus(db *config.GateDB, artifactID string) (*model.ArtifactStatus, error) {
 	var status model.ArtifactStatus
 	err := db.Get(&status,
-		`SELECT artifact_id, status, quarantine_reason, quarantined_at, released_at, rescan_due_at, last_scan_id
+		`SELECT artifact_id, status, COALESCE(quarantine_reason, '') AS quarantine_reason, quarantined_at, released_at, rescan_due_at, last_scan_id
 		 FROM artifact_status WHERE artifact_id = ?`, artifactID)
 	if err != nil {
 		if err == sql.ErrNoRows {
