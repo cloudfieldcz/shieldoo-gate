@@ -98,6 +98,10 @@ func (s *RescanScheduler) Start() {
 		Int("batch_size", s.batchSize).
 		Int64("max_concurrent", s.maxConcurrent).
 		Msg("rescan scheduler started")
+
+	// Run a first cycle right away: rows queued while the gate was down, or
+	// by a migration, must not wait a full interval.
+	s.Notify()
 }
 
 // Notify wakes up the scheduler to process pending rescans immediately.
@@ -135,20 +139,43 @@ func (s *RescanScheduler) run(ctx context.Context) {
 	}
 }
 
-// runCycle selects artifacts due for rescan and processes them concurrently.
+// runCycle processes every artifact queued for rescan, batchSize at a time,
+// so a large backlog is drained in one cycle instead of one batch per
+// interval. Batches are read in artifact-ID order after the last ID of the
+// previous batch, so every pending row is attempted once per cycle: a row
+// that stays PENDING_SCAN after its attempt (scan error, cache miss, retry
+// later) neither repeats within the cycle nor hides the rows after it.
 func (s *RescanScheduler) runCycle(ctx context.Context) {
-	artifacts, err := s.selectArtifacts(ctx)
-	if err != nil {
-		log.Error().Err(err).Msg("rescan scheduler: failed to select artifacts")
-		return
+	total := 0
+	afterID := ""
+	for ctx.Err() == nil {
+		artifacts, err := s.selectArtifacts(ctx, afterID)
+		if err != nil {
+			log.Error().Err(err).Msg("rescan scheduler: failed to select artifacts")
+			return
+		}
+		if len(artifacts) == 0 {
+			break
+		}
+		if total == 0 {
+			log.Info().Int("count", len(artifacts)).Msg("rescan scheduler: starting cycle")
+		}
+		s.runBatch(ctx, artifacts)
+		total += len(artifacts)
+		if len(artifacts) < s.batchSize {
+			break
+		}
+		afterID = artifacts[len(artifacts)-1].ID
 	}
-	if len(artifacts) == 0 {
+	if total == 0 {
 		log.Debug().Msg("rescan scheduler: no artifacts due for rescan")
 		return
 	}
+	log.Info().Int("count", total).Msg("rescan scheduler: cycle complete")
+}
 
-	log.Info().Int("count", len(artifacts)).Msg("rescan scheduler: starting cycle")
-
+// runBatch rescans one batch concurrently, bounded by maxConcurrent.
+func (s *RescanScheduler) runBatch(ctx context.Context, artifacts []artifactRow) {
 	var wg sync.WaitGroup
 	for _, art := range artifacts {
 		if ctx.Err() != nil {
@@ -165,23 +192,22 @@ func (s *RescanScheduler) runCycle(ctx context.Context) {
 		}(art)
 	}
 	wg.Wait()
-
-	log.Info().Int("count", len(artifacts)).Msg("rescan scheduler: cycle complete")
 }
 
-// selectArtifacts queries artifacts queued for manual rescan (PENDING_SCAN).
-// Only manually triggered rescans are processed; automatic periodic rescans
+// selectArtifacts queries up to batchSize artifacts queued for rescan
+// (PENDING_SCAN) with an ID greater than afterID ("" starts at the first),
+// in ID order. Only queued rescans are processed; automatic periodic rescans
 // of CLEAN/SUSPICIOUS artifacts are not performed.
-func (s *RescanScheduler) selectArtifacts(ctx context.Context) ([]artifactRow, error) {
+func (s *RescanScheduler) selectArtifacts(ctx context.Context, afterID string) ([]artifactRow, error) {
 	var rows []artifactRow
 	err := s.db.SelectContext(ctx, &rows,
 		`SELECT a.id, a.ecosystem, a.name, a.version, a.sha256, a.storage_path, a.size_bytes, a.upstream_url
 		 FROM artifacts a
 		 JOIN artifact_status s ON a.id = s.artifact_id
-		 WHERE s.status = 'PENDING_SCAN'
-		 ORDER BY a.last_accessed_at DESC
+		 WHERE s.status = 'PENDING_SCAN' AND a.id > ?
+		 ORDER BY a.id
 		 LIMIT ?`,
-		s.batchSize,
+		afterID, s.batchSize,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("rescan scheduler: selecting artifacts: %w", err)
@@ -236,8 +262,14 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	}
 
 	// 3. Scan with all applicable scanners, excluding AI scanner (its results
-	// are deterministic for the same artifact content — no value in re-running).
-	scanReport, scanErr := s.scanEngine.ScanAll(ctx, scanArtifact, "ai-scanner")
+	// are deterministic for the same artifact content — no value in re-running)
+	// unless the artifact was never scanned: then nothing has run yet, and the
+	// AI scanner gives the same coverage as on a fresh pull.
+	var exclude []string
+	if s.hasScanResults(ctx, art.ID) {
+		exclude = append(exclude, "ai-scanner")
+	}
+	scanReport, scanErr := s.scanEngine.ScanAll(ctx, scanArtifact, exclude...)
 	if scanErr != nil {
 		log.Error().Err(scanErr).Str("artifact", art.ID).Msg("rescan scheduler: scan error, preserving current status")
 		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
@@ -397,6 +429,20 @@ func (s *RescanScheduler) clearRescanDueAt(artifactID string) {
 	if err != nil {
 		log.Error().Err(err).Str("artifact", artifactID).Msg("rescan scheduler: failed to clear rescan_due_at")
 	}
+}
+
+// hasScanResults reports whether any scanner has stored a result for the
+// artifact. The adapter-injected extra-licenses row is not a scan. On a DB
+// error it answers true, keeping the default AI-scanner exclusion.
+func (s *RescanScheduler) hasScanResults(ctx context.Context, artifactID string) bool {
+	var n int
+	err := s.db.GetContext(ctx, &n,
+		`SELECT COUNT(*) FROM scan_results WHERE artifact_id = ? AND scanner_name <> 'extra-licenses'`, artifactID)
+	if err != nil {
+		log.Warn().Err(err).Str("artifact", artifactID).Msg("rescan scheduler: counting scan results failed")
+		return true
+	}
+	return n > 0
 }
 
 // updateRescanDueAt sets the next rescan time for an artifact.

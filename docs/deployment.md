@@ -259,6 +259,7 @@ Work through this list for the release that ships per-project overrides (epic #3
 - [ ] **Docker overrides:** use the `docker:_pull_…` / `docker:_push_…` names in scripts and allowlists. See [Docker artifact IDs](#docker-pull-through-artifact-ids-415).
 - [ ] **Local cache:** expect re-fetches for IDs with uppercase letters. Clean up old directories with `LC_ALL=C`. See [Local cache](#local-cache-encoded-directory-names-413).
 - [ ] **Object-store cache:** expect one re-fetch per Go module. Delete orphaned keys if storage matters. See [Go keys](#object-store-cache-escaped-go-module-paths-423) and [orphaned keys](#object-store-cache-orphaned-keys-after-the-key-derivation-fix).
+- [ ] **Extra upstream indexes:** expect a rescan of cached extra-index artifacts (`<ecosystem>__<index>`) right after the start. Until it finishes they answer `503` + `Retry-After` (or `403` under `on_scan_error: block`). See [Extra-index artifacts are rescanned](#extra-index-artifacts-are-rescanned-sql-migration-046).
 - [ ] **Vulnerability counts:** expect CRITICAL/HIGH counts to rise after the first rescan. OSV severity now comes from CVSS vectors. See [Finding severity](vulnerability-scan.md#finding-severity).
 - [ ] **Admin UI sessions:** expect operators whose session is older than `auth.session_max_lifetime` (default `12h`) to be signed out on their next request. The cap now applies to sessions stored before the upgrade, and again whenever you lower the setting. See [ADR-024](adr/ADR-024-admin-session-lifetime.md).
 - [ ] **Image components:** expect new OSV findings for OS packages (apk/deb/AlmaLinux/Rocky rpm) after the first rescan. OSV now queries release-qualified ecosystems such as `Alpine:v3.20`. Findings Trivy already had merge and keep their CVE ignores; CVEs only OSV knows and AlmaLinux/Rocky `ALSA-`/`RLSA-` errata are new, so new CRITICALs can send mail and fail `shdg --fail-on`. Watch `shieldoo_gate_osv_os_packages_skipped_total{reason="no_release"}` for SBOMs without distro data. See [OS package coverage](vulnerability-scan.md#os-package-coverage).
@@ -342,6 +343,26 @@ DELETE FROM scan_findings WHERE scan_run_id NOT IN (SELECT id FROM scan_runs);
 ```
 
 Re-run `PRAGMA foreign_key_check;` to confirm it returns nothing. Any other table it lists needs the same `DELETE ... WHERE <fk_column> NOT IN (SELECT id FROM <parent>)`. PostgreSQL deployments are not affected.
+
+### Extra-index artifacts are rescanned (SQL migration 046)
+
+Artifacts from an extra upstream index carry a namespaced ecosystem such as `npm__private` ([ADR-017](adr/ADR-017-multi-upstream-indexes.md)). Before this release the scan engine selected scanners on the exact ecosystem string, so these artifacts were cached without scanner results; Maven ones had only the adapter's `extra-licenses` row. The engine now selects scanners on the base ecosystem (see [Scanners: extra-index artifacts](scanners.md#extra-index-artifacts-namespaced-ecosystems)).
+
+SQL migration `046_rescan_extra_index_artifacts.sql` handles the cached ones automatically:
+
+- It selects every `CLEAN` or `SUSPICIOUS` artifact with a namespaced ecosystem and no scanner result other than `extra-licenses`.
+- It sets them to `PENDING_SCAN` with reason `scan pending: required scanner unavailable` and writes one `RESCAN_QUEUED` audit row each. That status blocks serving until the rescan has a verdict, unless the project holds an ALLOW override. Quarantined and already pending rows are not changed.
+- The rescan scheduler starts a cycle at startup and drains every pending batch in one cycle, so the backlog does not wait for `rescan.interval`. For these never-scanned artifacts the rescan also runs the AI scanner, which a rescan normally skips.
+- An artifact that is no longer in the cache stays `PENDING_SCAN` until the next request fetches and scans it again.
+
+No operator action is needed. To follow progress, count the remaining rows:
+
+```sql
+SELECT COUNT(*) FROM artifact_status s JOIN artifacts a ON a.id = s.artifact_id
+ WHERE s.status = 'PENDING_SCAN' AND a.ecosystem LIKE '%!_!_%' ESCAPE '!';
+```
+
+If `rescan.enabled` is `false`, the queued artifacts stay blocked until they are fetched again; enable the scheduler for the upgrade or delete the rows so the next request fetches and scans them.
 
 ### Maven: one artifact per repository file
 

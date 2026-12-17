@@ -299,14 +299,16 @@ threat_feed:
 # layer switched off while believing it is on. Set the url, or set `enabled: false`.
 
 # ─── Rescan Scheduler (v1.1) ──────────────────────────────────────
-# Processes only manually triggered rescans (PENDING_SCAN status set via
+# Processes only queued rescans (PENDING_SCAN status, e.g. set via
 # POST /api/v1/artifacts/{id}/rescan). Automatic periodic rescans of
-# CLEAN/SUSPICIOUS artifacts are not performed.
-# The AI scanner is excluded from rescans (deterministic for same content).
+# CLEAN/SUSPICIOUS artifacts are not performed. A cycle runs at startup,
+# every interval and on every queued rescan, and drains all pending batches.
+# The AI scanner is excluded from rescans (deterministic for same content),
+# except for an artifact that has no scanner result yet.
 rescan:
   enabled: true                       # Enable the rescan scheduler
   interval: "24h"                     # How often the scheduler checks for pending rescans
-  batch_size: 100                     # Max artifacts per cycle
+  batch_size: 100                     # Artifacts selected per query; a cycle repeats until none are left
   max_concurrent: 5                   # Max parallel scans per cycle
 
 # ─── Logging ───────────────────────────────────────────────────────

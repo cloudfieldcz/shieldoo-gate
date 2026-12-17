@@ -161,7 +161,7 @@ func TestRescanScheduler_SelectsOnlyPendingScan(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	artifacts, err := sched.selectArtifacts(ctx)
+	artifacts, err := sched.selectArtifacts(ctx, "")
 	require.NoError(t, err)
 	require.Len(t, artifacts, 1)
 	assert.Equal(t, "pypi:pending-pkg:1.0", artifacts[0].ID)
@@ -185,7 +185,7 @@ func TestRescanScheduler_SkipsNonPendingScan(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	artifacts, err := sched.selectArtifacts(ctx)
+	artifacts, err := sched.selectArtifacts(ctx, "")
 	require.NoError(t, err)
 	assert.Len(t, artifacts, 0)
 }
