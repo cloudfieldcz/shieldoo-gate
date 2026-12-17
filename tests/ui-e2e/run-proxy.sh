@@ -32,7 +32,7 @@ esac
 GATE_INTERNAL_URL="http://shieldoo-gate:8080"
 GATE_HOST_HEALTH="http://localhost:18080/api/v1/health"
 # Same pinned image as run.sh (amd64 digest); bump both together.
-PW_IMAGE="mcr.microsoft.com/playwright:v1.65.2-jammy@sha256:df39c10b10cab1a83daf267b5455e09fd3813b172f581413b6823fbab9580bf1"
+PW_IMAGE="mcr.microsoft.com/playwright:v1.66.0-jammy@sha256:450abbbcc3b15265e0b639598bc34f7c3a494a7c35856053f8f01f74dced1bfb"
 
 export SGW_PROXY_AUTH_ENABLED=true SGW_PROJECTS_MODE=lazy
 SGW_PROXY_TOKEN="$(openssl rand -hex 16)"
