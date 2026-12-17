@@ -17,8 +17,9 @@ import (
 )
 
 // manifestBackfillName matches the docs/plans/2026-05-06-docker-image-size.md
-// migration number; tracked in data_migrations to guarantee single-run.
-const manifestBackfillName = "028_docker_manifest_meta_backfill"
+// migration number; tracked in data_migrations to guarantee single-run. The
+// name lives in config so runDataMigrations knows it as one of this binary's.
+const manifestBackfillName = config.DockerManifestBackfillMigration
 
 // backfillMaxBacklog short-circuits the eager path when the pending count is
 // too large for runDataMigrations' 10-minute ceiling and falls back to lazy-

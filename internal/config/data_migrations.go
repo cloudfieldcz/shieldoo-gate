@@ -39,6 +39,42 @@ var dataMigrations = []dataMigration{
 	{name: "051_docker_upstream_artifact_ids", fn: migrateDockerUpstreamArtifactIDs},
 }
 
+// DockerManifestBackfillMigration is the data_migrations name of the Docker
+// manifest metadata backfill. It runs outside runDataMigrations (it needs the
+// cache, see internal/adapter/docker/manifest_backfill.go) but is still a
+// name this binary writes, so checkNoNewerDataMigrations accepts it.
+const DockerManifestBackfillMigration = "028_docker_manifest_meta_backfill"
+
+// checkNoNewerDataMigrations refuses a database that a newer release has
+// already migrated: a data_migrations row whose name this binary does not
+// know. Data migrations rewrite artifact IDs (048, 049, 050, 051), so a binary
+// that predates one looks rows up under the old ID scheme and can refuse
+// clean artifacts (cache-integrity 403) or miss a quarantine stored under the
+// new ID. Typical causes: a rollback without restoring the pre-upgrade
+// database backup, or an old replica restarting during a rolling upgrade.
+func checkNoNewerDataMigrations(db *sqlx.DB) error {
+	known := map[string]bool{DockerManifestBackfillMigration: true}
+	for _, m := range dataMigrations {
+		known[m.name] = true
+	}
+	var applied []string
+	if err := db.Select(&applied, `SELECT name FROM data_migrations ORDER BY name`); err != nil {
+		return fmt.Errorf("config: listing data_migrations: %w", err)
+	}
+	var unknown []string
+	for _, name := range applied {
+		if !known[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("config: database was migrated by a newer release (data migrations %s unknown to this binary); "+
+			"run the newer release, or restore the database backup taken before the upgrade (see docs/deployment.md#upgrading-to-this-release)",
+			strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
 // runDataMigrations applies any pending Go-level data migrations in slice
 // order. They are tracked by name in the `data_migrations` table, independently
 // of `schema_migrations`. A new data migration takes the next number after the
@@ -51,6 +87,9 @@ func runDataMigrations(db *sqlx.DB) error {
 		applied_at  TIMESTAMP NOT NULL
 	)`); err != nil {
 		return fmt.Errorf("config: creating data_migrations: %w", err)
+	}
+	if err := checkNoNewerDataMigrations(db); err != nil {
+		return err
 	}
 	for _, m := range dataMigrations {
 		var count int

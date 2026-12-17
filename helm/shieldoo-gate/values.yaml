@@ -2,6 +2,15 @@
 
 replicaCount: 1
 
+# Deployment update strategy. Recreate stops every old pod before the first
+# new pod starts. Keep it for any upgrade whose release ships data migrations
+# that rewrite artifact IDs (the per-project overrides release does: 048-051):
+# an old pod running next to a migrated database refuses clean artifacts and
+# can miss quarantines. See docs/deployment.md#upgrading-to-this-release.
+# RollingUpdate is safe only between releases whose upgrade notes allow it.
+updateStrategy:
+  type: Recreate
+
 image:
   repository: ghcr.io/cloudfieldcz/shieldoo-gate
   tag: ""  # defaults to Chart.appVersion
