@@ -1,0 +1,127 @@
+# config.upgrade.yaml — minimal gate config for the release-upgrade E2E test
+# (tests/e2e-shell/upgrade/run_upgrade.sh). The SAME file is mounted into the
+# previous release and into the image built from the current branch, so it may
+# only use keys both versions understand.
+#
+# No scanner bridge: guarddog / AI / version-diff / reputation / trivy / OSV
+# are off and nothing is listed under scanners.criticality, so no unregistered
+# scanner is `required` (that would stop the gate at startup). The typosquat
+# pre-scan (built in) stays on: its blocks are what the override checks lift.
+# The database backend comes from SGW_DATABASE_* env vars (compose file).
+
+server:
+  host: "0.0.0.0"
+
+ports:
+  pypi: 5000
+  npm: 4873
+  nuget: 5001
+  docker: 5002
+  maven: 8085
+  rubygems: 8086
+  gomod: 8087
+  admin: 8080
+
+upstreams:
+  pypi:
+    default: "https://pypi.org"
+  npm:
+    default: "https://registry.npmjs.org"
+  nuget:
+    default: "https://api.nuget.org"
+  maven:
+    default: "https://repo1.maven.org/maven2"
+  rubygems:
+    default: "https://rubygems.org"
+  gomod:
+    default: "https://proxy.golang.org"
+  docker:
+    default_registry: "https://registry-1.docker.io"
+    sync:
+      enabled: false
+    push:
+      enabled: false
+
+cache:
+  backend: "local"
+  local:
+    path: "/var/cache/shieldoo-gate"
+    max_size_gb: 5
+
+database:
+  backend: "sqlite"
+  sqlite:
+    path: "/var/lib/shieldoo-gate/gate.db"
+  postgres:
+    dsn: ""
+    max_open_conns: 10
+    max_idle_conns: 2
+    conn_max_lifetime: "5m"
+
+scanners:
+  parallel: true
+  timeout: "60s"
+  criticality: {}
+  guarddog:
+    enabled: false
+  trivy:
+    enabled: false
+  osv:
+    enabled: false
+  ai:
+    enabled: false
+  version_diff:
+    enabled: false
+  reputation:
+    enabled: false
+  typosquat:
+    enabled: true
+    top_packages_count: 5000
+    max_edit_distance: 2
+    allowlist: []
+
+rescan:
+  enabled: false
+
+policy:
+  mode: "strict"
+  block_if_verdict: "MALICIOUS"
+  quarantine_if_verdict: "SUSPICIOUS"
+  minimum_confidence: 0.7
+  allowlist: []
+  licenses:
+    enabled: false
+
+threat_feed:
+  enabled: false
+
+log:
+  level: "info"
+  format: "text"
+
+proxy_auth:
+  enabled: true
+  global_token_env: "SGW_PROXY_TOKEN"
+
+projects:
+  mode: "lazy"
+  default_label: "default"
+  max_count: 100
+  lazy_create_rate: 50
+  usage_flush_period: "2s"
+
+sbom:
+  enabled: false
+
+# Vulnerability scan: on, without scanner backends (a scan is a no-op), so the
+# seed can create a component and a CVE ignore through the API (migration 046).
+vuln_scan:
+  enabled: true
+  max_sbom_bytes: 1048576
+  max_components: 100
+  max_components_per_project: 20
+  scanners:
+    osv:
+      api_url: ""
+    trivy:
+      binary_path: ""

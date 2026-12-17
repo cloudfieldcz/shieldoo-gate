@@ -16,8 +16,11 @@ services:
       POSTGRES_DB: shieldoo_e2e
       POSTGRES_USER: shieldoo
       POSTGRES_PASSWORD: shieldoo_e2e_pass
+    # -h 127.0.0.1: the entrypoint's init-time server listens on the Unix
+    # socket only, so a socket probe reports ready before the restart and the
+    # gate then hits "connection refused". TCP is up only on the final server.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U shieldoo -d shieldoo_e2e"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shieldoo -d shieldoo_e2e"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -50,6 +53,10 @@ services:
         condition: service_healthy
       azurite:
         condition: service_healthy
+      osv-mock:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
     environment:
       # Database → PostgreSQL
       SGW_DATABASE_BACKEND: "postgres"
@@ -65,9 +72,22 @@ services:
       # Policy mode → permissive for pass 3
       SGW_POLICY_MODE: "permissive"
 
+      # Vulnerability notifications (test_vuln_notifications.sh), pass 3 only:
+      # OSV through the stateful mock (non-sgw-e2e-* packages are forwarded to
+      # api.osv.dev), per-project new-CRITICAL e-mail on (SMTP = mailpit, from
+      # alerts.email in config.e2e.yaml), and a rescan sweep every 20s instead
+      # of 24h so the suite sees scheduled cycles. Keep the interval in step with
+      # E2E_VULN_NOTIFY_RESCAN_INTERVAL below.
+      SGW_VULN_SCAN_SCANNERS_OSV_API_URL: "http://osv-mock:8080"
+      SGW_VULN_SCAN_NOTIFICATIONS_ENABLED: "true"
+      SGW_VULN_SCAN_RESCAN_INTERVAL: "20s"
+
   test-runner:
     environment:
       SGW_CACHE_BACKEND: "azure_blob"
       SGW_DATABASE_BACKEND: "postgres"
       # Policy mode (test-runner needs to know current mode for adaptive assertions)
       SGW_POLICY_MODE: "permissive"
+      # Runs test_vuln_notifications (skipped in every other pass).
+      E2E_VULN_NOTIFY: "true"
+      E2E_VULN_NOTIFY_RESCAN_INTERVAL: "20s"

@@ -1,0 +1,63 @@
+# docker-compose.oidc.yml — opt-in OIDC admin-session lifetime E2E (ADR-024, issue #403 G7).
+#
+# Driven by run_oidc.sh; always run with `-p shieldoo-e2e-oidc`. No host ports are
+# published and no container_name is set, so it can run next to the main
+# `shieldoo-e2e` stack. Every request comes from the `client` container on the
+# compose network, so the IdP and the gate share one set of hostnames (idp, gate).
+# TEST-ONLY fixtures (fixed client secret, mock IdP that signs anyone in).
+
+name: shieldoo-e2e-oidc
+
+services:
+  idp:
+    # Mock OIDC provider: non-interactive login (authorize redirects straight back
+    # with a code), id_token carries nonce + the claims from mock-oauth2.json.
+    image: ghcr.io/navikt/mock-oauth2-server:3.0.1@sha256:4f3660e5f3586b81fe2e0d42d0c9fcd3c8c64268db0d3ade261dadd70d27020b
+    environment:
+      SERVER_PORT: "8080"
+      JSON_CONFIG_PATH: /config/mock-oauth2.json
+    volumes:
+      - ./mock-oauth2.json:/config/mock-oauth2.json:ro
+    networks: [oidc-net]
+    restart: "no"
+
+  gate:
+    build:
+      context: ../../..
+      dockerfile: docker/Dockerfile
+    image: shieldoo-gate:e2e-oidc
+    platform: ${SGW_PLATFORM:-}
+    environment:
+      SGW_OIDC_CLIENT_SECRET: "e2e-oidc-secret"
+    volumes:
+      - ./config.oidc.yaml:/etc/shieldoo-gate/config.yaml:ro
+      - gate-data:/var/lib/shieldoo-gate
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/api/v1/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    networks: [oidc-net]
+    restart: "no"
+
+  client:
+    # Test driver: curl + jq for the HTTP flow, sqlite3 to inspect the sessions table
+    # in the gate's (shared) data volume. Same pinned alpine as the gate runtime.
+    image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    command: ["sh", "-c", "apk add --no-cache bash curl jq sqlite >/dev/null && touch /ready && exec sleep infinity"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    volumes:
+      - ./checks.sh:/e2e/checks.sh:ro
+      - gate-data:/gate-data
+    networks: [oidc-net]
+    restart: "no"
+
+networks:
+  oidc-net: {}
+
+volumes:
+  gate-data: {}

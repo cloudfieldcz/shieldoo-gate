@@ -1,0 +1,76 @@
+# docker-compose.upgrade.yml — release-upgrade E2E (run_upgrade.sh).
+#
+# Always used with `-p shieldoo-e2e-upgrade`. gate-old (previous release) and
+# gate-new (image built from this branch) share the database and cache volumes
+# and the same host ports; run_upgrade.sh never runs both at once.
+# No container_name: the project name keeps everything separate from the main
+# `shieldoo-e2e` stack. Host ports are bound to 127.0.0.1 only.
+#
+# SECURITY: credentials below are TEST-ONLY for ephemeral containers.
+
+x-gate: &gate
+  environment:
+    SGW_PROXY_TOKEN: "${SGW_PROXY_TOKEN:?run via run_upgrade.sh}"
+    SGW_DATABASE_BACKEND: "${UPG_DB_BACKEND:-postgres}"
+    SGW_DATABASE_POSTGRES_DSN: "postgres://shieldoo:shieldoo_upgrade_pass@postgres:5432/shieldoo_upgrade?sslmode=disable&connect_timeout=5"
+  volumes:
+    - gate-data:/var/lib/shieldoo-gate
+    - gate-cache:/var/cache/shieldoo-gate
+    - ./config.upgrade.yaml:/etc/shieldoo-gate/config.yaml:ro
+  ports:
+    - "127.0.0.1:${UPG_PORT_ADMIN:-28080}:8080"
+    - "127.0.0.1:${UPG_PORT_PYPI:-28081}:5000"
+    - "127.0.0.1:${UPG_PORT_NPM:-28082}:4873"
+    - "127.0.0.1:${UPG_PORT_NUGET:-28083}:5001"
+    - "127.0.0.1:${UPG_PORT_MAVEN:-28084}:8085"
+    - "127.0.0.1:${UPG_PORT_DOCKER:-28085}:5002"
+  healthcheck:
+    test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/api/v1/health"]
+    interval: 2s
+    timeout: 3s
+    retries: 60
+  restart: "no"
+
+services:
+  postgres:
+    image: postgres:17.4-alpine@sha256:7062a2109c4b51f3c792c7ea01e83ed12ef9a980886e3b3d380a7d2e5f6ce3f5
+    environment:
+      POSTGRES_DB: shieldoo_upgrade
+      POSTGRES_USER: shieldoo
+      POSTGRES_PASSWORD: shieldoo_upgrade_pass
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shieldoo -d shieldoo_upgrade"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    restart: "no"
+
+  # Previous release, pinned by tag + index digest (amd64 only upstream).
+  gate-old:
+    <<: *gate
+    image: "${UPG_OLD_IMAGE:?run via run_upgrade.sh}"
+    platform: linux/amd64
+
+  # Built from this branch by run_upgrade.sh (docker/Dockerfile).
+  gate-new:
+    <<: *gate
+    image: "${UPG_NEW_IMAGE:-shieldoo-gate:e2e-upgrade-new}"
+
+  # SQLite variant only: row checks / legacy seeds against the shared gate.db
+  # (python's sqlite3 module; the gate images ship no sqlite3 CLI).
+  sqlite:
+    image: python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    profiles: ["tools"]
+    user: "100:101"
+    volumes:
+      - gate-data:/var/lib/shieldoo-gate
+      - ./sqlite_exec.py:/opt/sqlite_exec.py:ro
+    entrypoint: ["python3", "-I", "/opt/sqlite_exec.py", "/var/lib/shieldoo-gate/gate.db"]
+    restart: "no"
+
+volumes:
+  gate-data:
+  gate-cache:
+  pg-data:

@@ -280,7 +280,8 @@ test_typosquat() {
     # ------------------------------------------------------------------
     # 6e. NuGet typosquat: "Newtonsoft.Jsom" is ed=1 from "Newtonsoft.Json".
     # The pre-scan hook in handleRegistration must block it before any
-    # upstream call, persist the synthetic row at nuget:Newtonsoft.Jsom:*,
+    # upstream call, persist the synthetic row at the canonical lower-case
+    # id nuget:newtonsoft.jsom:* (#406),
     # and the override Release must let subsequent requests through.
     # ------------------------------------------------------------------
     local nuget_typo_status
@@ -289,7 +290,7 @@ test_typosquat() {
         "${E2E_NUGET_URL}/v3/registration/Newtonsoft.Jsom/index.json")
     if [ "$nuget_typo_status" = "403" ]; then
         log_pass "Typosquat: NuGet typosquat 'Newtonsoft.Jsom' blocked with HTTP 403"
-        local nuget_id_enc="nuget:Newtonsoft.Jsom:%2A"
+        local nuget_id_enc="nuget:newtonsoft.jsom:%2A"
         local nuget_status_persist
         nuget_status_persist=$(api_jq "/api/v1/artifacts/${nuget_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
         assert_eq "Typosquat: NuGet synthetic row persisted as QUARANTINED (version=*)" \

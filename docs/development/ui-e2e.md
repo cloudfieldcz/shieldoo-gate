@@ -107,8 +107,9 @@ make test-ui-update
 bash tests/ui-e2e/run.sh --keep
 
 # Per-project release flow through the real proxy (own throwaway gate with
-# proxy auth on; local only, not in CI):
+# proxy auth on; runs on SQLite and on PostgreSQL; local only, not in CI):
 make test-ui-proxy
+bash tests/ui-e2e/run-proxy.sh --db postgres   # one backend only
 ```
 
 `make test-ui-update` regenerates **every** baseline
@@ -124,7 +125,9 @@ typosquat block and overrides, so it cannot share the empty-state gate of
 `make test-ui`; there it self-skips. `make test-ui-proxy`
 ([`tests/ui-e2e/run-proxy.sh`](../../tests/ui-e2e/run-proxy.sh)) brings up the
 same UI gate with proxy auth on and a random token, runs only this spec and
-tears the stack down. It covers: release without `project_id` → 400; the
+tears the stack down. The target runs it twice, on SQLite and on PostgreSQL
+(`--db postgres` layers `tests/ui-e2e/docker-compose.ui-pg.yml`): the release
+503 of the 0.20 cycle only showed on PostgreSQL. It covers: release without `project_id` → 400; the
 release dialog releases for one project, the artifact stays a soft quarantine,
 the override is listed for that project only (Overrides page with
 `?project=`), the releasing project passes the proxy and another project stays

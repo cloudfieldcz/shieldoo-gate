@@ -42,6 +42,8 @@ source "${SCRIPT_DIR}/test_integrity.sh"
 source "${SCRIPT_DIR}/test_projects.sh"
 source "${SCRIPT_DIR}/test_per_project_overrides.sh"
 source "${SCRIPT_DIR}/test_project_isolation.sh"
+source "${SCRIPT_DIR}/test_followup_fixes.sh"
+source "${SCRIPT_DIR}/test_disabled_projects.sh"
 source "${SCRIPT_DIR}/test_sbom.sh"
 source "${SCRIPT_DIR}/test_license_policy.sh"
 source "${SCRIPT_DIR}/test_license_per_project.sh"
@@ -54,6 +56,7 @@ source "${SCRIPT_DIR}/test_vuln_scan_log_redaction.sh"
 source "${SCRIPT_DIR}/test_vuln_scan_super_token_audit.sh"
 source "${SCRIPT_DIR}/test_vuln_scan_ai_ssrf.sh"
 source "${SCRIPT_DIR}/test_vuln_scan_shdg.sh"
+source "${SCRIPT_DIR}/test_vuln_notifications.sh"
 source "${SCRIPT_DIR}/test_override_migration.sh"
 
 # E2E_ONLY selects suites: a space- or comma-separated list of test function
@@ -213,6 +216,23 @@ e2e_run test_project_isolation_seeded
 e2e_run test_project_isolation_docker
 e2e_run test_project_isolation_api
 
+# Disabled projects (#403 G8): a disabled project's requests and overrides.
+e2e_run test_disabled_projects
+
+# Follow-ups of the per-project-overrides epic (#403): injective artifact IDs
+# (Maven per-file, npm scoped, NuGet casing, Go paths, Docker _push_/_pull_),
+# repo-scoped pushed blobs and the scan-pending 503. It pushes
+# library/hello-world, which shadows that Docker Hub name for the rest of the
+# pass (no later suite pulls it); it revokes every override it creates, so
+# test_override_migration (041) copies nothing.
+e2e_run test_followup_maven_per_file
+e2e_run test_followup_npm_scoped_ids
+e2e_run test_followup_nuget_casing
+e2e_run test_followup_gomod_case_paths
+e2e_run test_followup_docker_push_scope
+e2e_run test_followup_docker_push_ids
+e2e_run test_followup_scan_pending_503
+
 e2e_run test_sbom
 
 # License policy: API guards + per-ecosystem enforcement.
@@ -248,6 +268,12 @@ e2e_run test_vuln_scan_shdg_image
 # Component mapping across projects. After the vuln_scan_* suites: its SBOM
 # uploads share the global token's scan-upload burst (10, then 1/minute).
 e2e_run test_project_isolation_components
+
+# Per-project new-CRITICAL e-mail (#403 G6): osv-mock + mailpit + a 20s
+# vuln rescan, configured in pass 3 only (self-skips elsewhere). After the
+# other SBOM uploads: it shares the global token's scan-upload limit and
+# waits out a 429.
+e2e_run test_vuln_notifications
 
 # Migrations 041/044 re-run on the live PostgreSQL DB. MUST stay last: 041
 # copies every active ALLOW row (also other suites' rows) into every project.
