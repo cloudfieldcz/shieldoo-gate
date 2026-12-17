@@ -29,9 +29,6 @@ const (
 	HardQuarantinePrefixThreatFeed    = "threat feed:"
 )
 
-// SQLSoftQuarantineLike is a LIKE pattern that matches soft quarantine reasons.
-const SQLSoftQuarantineLike = SoftQuarantinePrefix + "%"
-
 // SQLIsSoftQuarantine returns an SQL predicate that is true when column
 // starts with SoftQuarantinePrefix. Unlike LIKE, which ignores ASCII case in
 // SQLite, the comparison is exact in both SQLite and PostgreSQL, so it

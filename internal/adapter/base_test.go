@@ -167,6 +167,26 @@ func TestGetArtifactStatus_NotFound_ReturnsNilNil(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+func TestInsertArtifact_UpperCaseSoftPrefix_IsHardAndNotOverwritten(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	art := model.Artifact{Ecosystem: "pypi", Name: "evil", Version: "1.0", SHA256: "abc", CachedAt: now, LastAccessedAt: now}
+	reason := "SOFT QUARANTINE: verdict MALICIOUS meets block threshold"
+	require.True(t, model.IsHardQuarantine(reason))
+	require.NoError(t, adapter.InsertArtifact(db, art.ID(), art, model.ArtifactStatus{
+		ArtifactID: art.ID(), Status: model.StatusQuarantined, QuarantineReason: reason, QuarantinedAt: &now}))
+
+	require.NoError(t, adapter.InsertArtifact(db, art.ID(), art, model.ArtifactStatus{ArtifactID: art.ID(), Status: model.StatusClean}))
+
+	var status, got string
+	require.NoError(t, db.QueryRow(`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, art.ID()).Scan(&status, &got))
+	assert.Equal(t, string(model.StatusQuarantined), status)
+	assert.Equal(t, reason, got)
+}
+
 // ---------------------------------------------------------------------------
 // InsertScanResults
 // ---------------------------------------------------------------------------
