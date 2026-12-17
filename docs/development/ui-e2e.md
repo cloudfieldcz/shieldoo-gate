@@ -123,6 +123,12 @@ that fail the comparison, and a small intended change (one new filter
 control) stays under `maxDiffPixelRatio`, so the stale baseline would be kept.
 Review every changed PNG before committing.
 
+The dashboard baseline (`dashboard.png`) must show all scanners healthy, with
+no "Scanner Degraded" banner. A banner in it means the scanner-bridge was down
+when the baseline was captured, so do not commit it. On any failure
+`tests/ui-e2e/run.sh` prints the scanner health map and dumps the
+scanner-bridge and gate logs.
+
 ### Proxy-backed spec (`typosquat-override.spec.ts`)
 
 The per-project release flow needs the npm proxy and creates projects, a
