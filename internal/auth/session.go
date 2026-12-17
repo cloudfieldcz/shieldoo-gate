@@ -71,6 +71,20 @@ func (s *SessionStore) expiryFor(createdAt, now time.Time) time.Time {
 	return exp
 }
 
+// effectiveExpiry is the moment a stored session stops being valid: the earlier of its
+// stored expires_at and created_at + maxLifetime. The absolute cap is re-applied on every
+// read, not only when expires_at is written, so rows stored before the cap existed or
+// before session_max_lifetime was shortened cannot outlive the configured limit.
+// created_at is NOT NULL in the schema; a zero created_at (unusable) yields a limit far in
+// the past, so such a row fails closed and is treated as expired.
+func (s *SessionStore) effectiveExpiry(sess *model.Session) time.Time {
+	exp := sess.ExpiresAt.UTC()
+	if limit := sess.CreatedAt.UTC().Add(s.maxLifetime); limit.Before(exp) {
+		return limit
+	}
+	return exp
+}
+
 // Create persists a new session for the given verified identity (and its raw OIDC id_token,
 // used later as id_token_hint for RP-initiated logout) and returns its opaque ID.
 func (s *SessionStore) Create(u *UserInfo, idToken string) (string, error) {
@@ -110,7 +124,8 @@ func (s *SessionStore) IDTokenFor(id string) string {
 }
 
 // Validate returns the identity for a live session and records activity. It returns
-// (nil, false) when the session is missing or expired; an expired row is deleted.
+// (nil, false) when the session is missing or expired (see effectiveExpiry: the absolute
+// lifetime applies even when the stored expires_at is later); an expired row is deleted.
 // Expiry is NOT extended here — only Refresh slides the window, so background polling
 // by an open but idle tab does not keep the session alive.
 func (s *SessionStore) Validate(id string) (*UserInfo, bool) {
@@ -125,18 +140,20 @@ func (s *SessionStore) Validate(id string) (*UserInfo, bool) {
 		return nil, false
 	}
 	now := s.now().UTC()
-	if !sess.ExpiresAt.After(now) {
+	exp := s.effectiveExpiry(sess)
+	if !exp.After(now) {
 		_ = s.db.DeleteSession(id)
 		return nil, false
 	}
-	// Record activity (best-effort; keep the existing expiry).
-	_ = s.db.TouchSession(id, now, sess.ExpiresAt)
+	// Record activity (best-effort; keep the expiry, clamped to the absolute lifetime so
+	// a legacy over-long expires_at is healed on first use).
+	_ = s.db.TouchSession(id, now, exp)
 	return &UserInfo{Subject: sess.Subject, Email: sess.Email, Name: sess.Name}, true
 }
 
 // Refresh slides a live session's expiry by the idle TTL, capped at created_at + max
 // lifetime, and returns the new expiry. Returns false when the session is missing or
-// already expired (expired rows are deleted).
+// already expired, including past created_at + max lifetime (expired rows are deleted).
 func (s *SessionStore) Refresh(id string) (time.Time, bool, error) {
 	if id == "" {
 		return time.Time{}, false, nil
@@ -149,10 +166,11 @@ func (s *SessionStore) Refresh(id string) (time.Time, bool, error) {
 		return time.Time{}, false, err
 	}
 	now := s.now().UTC()
-	if !sess.ExpiresAt.After(now) {
+	if !s.effectiveExpiry(sess).After(now) {
 		_ = s.db.DeleteSession(id)
 		return time.Time{}, false, nil
 	}
+	// effectiveExpiry > now implies created_at + maxLifetime > now, so exp is in the future.
 	exp := s.expiryFor(sess.CreatedAt.UTC(), now)
 	if err := s.db.TouchSession(id, now, exp); err != nil {
 		return time.Time{}, false, err
@@ -184,7 +202,8 @@ func (s *SessionStore) janitorLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			if n, err := s.db.DeleteExpiredSessions(s.now().UTC()); err != nil {
+			now := s.now().UTC()
+			if n, err := s.db.DeleteExpiredSessions(now, now.Add(-s.maxLifetime)); err != nil {
 				log.Warn().Err(err).Msg("auth: expired-session sweep failed")
 			} else if n > 0 {
 				log.Debug().Int64("removed", n).Msg("auth: swept expired sessions")

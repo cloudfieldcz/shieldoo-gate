@@ -563,9 +563,9 @@ Server-side admin UI sessions (migration 038, extended by 039). The session cook
 | `id_token` | TEXT NOT NULL DEFAULT '' | Raw OIDC ID token, used as `id_token_hint` for RP-initiated logout (migration 039; `''` degrades to local-only logout) |
 | `created_at` | DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP | Session creation time |
 | `last_seen_at` | DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP | Last request time |
-| `expires_at` | DATETIME NOT NULL | Expiry enforced server-side: `auth.session_ttl` after login or the last refresh, never past `created_at + auth.session_max_lifetime` (see ADR-024) |
+| `expires_at` | DATETIME NOT NULL | Expiry enforced server-side: `auth.session_ttl` after login or the last refresh, never past `created_at + auth.session_max_lifetime` (see ADR-024). The cap is re-applied on every read, so a row whose stored `expires_at` is later than `created_at + auth.session_max_lifetime` (written before the cap existed or before the setting was lowered) is treated as expired at the cap |
 
-**Indexes:** `idx_sessions_expires_at ON (expires_at)` — for the expiry sweep.
+**Indexes:** `idx_sessions_expires_at ON (expires_at)` — for the expiry sweep. The janitor deletes rows with `expires_at <= now` **or** `created_at <= now - session_max_lifetime`; the `created_at` branch has no index, which is fine for the small `sessions` table.
 
 ### `triage_cache`
 

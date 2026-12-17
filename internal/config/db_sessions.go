@@ -55,10 +55,11 @@ func (db *GateDB) DeleteSession(id string) error {
 	return nil
 }
 
-// DeleteExpiredSessions purges sessions whose expiry is at or before now and
-// returns the number removed.
-func (db *GateDB) DeleteExpiredSessions(now time.Time) (int64, error) {
-	res, err := db.Exec("DELETE FROM sessions WHERE expires_at <= ?", now)
+// DeleteExpiredSessions purges sessions whose expiry is at or before now, or that were
+// created at or before createdBefore (past their absolute lifetime even if a legacy
+// expires_at is later), and returns the number removed.
+func (db *GateDB) DeleteExpiredSessions(now, createdBefore time.Time) (int64, error) {
+	res, err := db.Exec("DELETE FROM sessions WHERE expires_at <= ? OR created_at <= ?", now, createdBefore)
 	if err != nil {
 		return 0, fmt.Errorf("db: delete expired sessions: %w", err)
 	}
