@@ -50,6 +50,25 @@ type Artifact struct {
 	// Populated by the adapter before ScanAll; merged into ScanResult.Licenses
 	// by the Trivy scanner alongside its own extraction results.
 	ExtraLicenses []string
+	// SourceEcosystem is the ecosystem stored on the artifact row, set by
+	// Engine.ScanAll when it hands a scanner an artifact from an extra
+	// upstream index (`npm__private`): Ecosystem then holds the base
+	// ecosystem (`npm`), which every scanner matches and sends to external
+	// services, while the ID, cache key and artifact_status stay namespaced.
+	// Empty for an artifact of the default index. Read it through
+	// StoredEcosystem.
+	SourceEcosystem Ecosystem
+}
+
+// StoredEcosystem returns the ecosystem the artifact row carries: the
+// namespaced form (`npm__private`) for an extra-index artifact, else
+// Ecosystem. Scanners that query earlier artifacts (version-diff) must key on
+// it, so a baseline never crosses upstream indexes.
+func (a Artifact) StoredEcosystem() Ecosystem {
+	if a.SourceEcosystem != "" {
+		return a.SourceEcosystem
+	}
+	return a.Ecosystem
 }
 
 type Finding struct {

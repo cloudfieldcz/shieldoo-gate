@@ -308,3 +308,20 @@ func TestCheckDigestChanged_UnknownEcosystem_NoChange(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, changed)
 }
+
+// An extra-index PyPI artifact reaches the check with its namespaced
+// ecosystem (pypi__<index>); it must get the same check as plain pypi.
+func TestCheckDigestChanged_NamespacedPyPI_ChecksAsPyPI(t *testing.T) {
+	adapter.ClearHeadCache()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"new-etag-abc"`)
+		w.Header().Set("Content-Length", "12345")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	changed, digest, err := adapter.CheckDigestChanged(context.Background(), "pypi__corp", srv.URL+"/package.whl", "old-sha256-hash", &http.Client{})
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Contains(t, digest, "etag:")
+}

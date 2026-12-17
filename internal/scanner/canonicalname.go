@@ -71,6 +71,20 @@ func BaseEcosystem(eco Ecosystem) Ecosystem {
 	return eco
 }
 
+// IsKnownEcosystem reports whether eco is a known base ecosystem, or a known
+// base ecosystem namespaced with a valid index name (`npm__private`), in the
+// exact lowercase form the adapters write. The scan engine refuses any other
+// value rather than matching no scanner.
+func IsKnownEcosystem(eco Ecosystem) bool {
+	base, index, namespaced := strings.Cut(string(eco), "__")
+	switch Ecosystem(base) {
+	case EcosystemPyPI, EcosystemNPM, EcosystemDocker, EcosystemNuGet, EcosystemMaven, EcosystemRubyGems, EcosystemGo:
+	default:
+		return false
+	}
+	return !namespaced || indexNameRe.MatchString(index)
+}
+
 // asciiLower folds ASCII A-Z only. Unicode case mapping (strings.ToLower)
 // would turn look-alikes such as the Kelvin sign U+212A into "k" and differs
 // from SQL LOWER (ASCII-only in SQLite, locale-aware in PostgreSQL).

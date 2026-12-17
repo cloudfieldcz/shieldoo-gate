@@ -177,13 +177,19 @@ type previousCandidate struct {
 // them; the diff path uses the newest one whose blob is still cached. Legacy
 // GAV IDs without a filename have no known kind and are never a baseline.
 // Other ecosystems get the single newest row.
+//
+// Rows match on artifact.StoredEcosystem(), so the baseline always comes from
+// the same upstream index as the new artifact.
 func (s *VersionDiffScanner) lookupPrevious(ctx context.Context, artifact scanner.Artifact) ([]previousCandidate, error) {
 	const q = `SELECT a.id, a.sha256, a.version FROM artifacts a
 		 JOIN artifact_status s ON a.id = s.artifact_id
 		 WHERE a.ecosystem = ? AND a.name = ? AND a.id != ?
 		   AND s.status IN ('CLEAN', 'SUSPICIOUS')
 		 ORDER BY a.cached_at DESC`
-	eco := string(artifact.Ecosystem)
+	// Key on the stored (namespaced) ecosystem: an artifact from an extra
+	// upstream index (`npm__private`) is diffed only against earlier
+	// versions from the same index, never across indexes (ADR-017).
+	eco := string(artifact.StoredEcosystem())
 	if !model.IsMavenEcosystem(eco) {
 		var c previousCandidate
 		if err := s.db.QueryRowContext(ctx, q+` LIMIT 1`, eco, artifact.Name, artifact.ID).Scan(&c.id, &c.sha, &c.version); err != nil {

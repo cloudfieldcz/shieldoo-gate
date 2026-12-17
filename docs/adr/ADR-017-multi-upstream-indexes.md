@@ -55,6 +55,17 @@ becomes `pypi__corp`. `__` is chosen because it is valid under the cache layer's
 **scanner `Ecosystem` field also carries the namespaced segment** so the persisted artifact row + cache
 isolate per index (the release-gate query keys on `?ecosystem=eco__<index>`).
 
+**Scanner selection uses the base ecosystem.** `scanner.Engine.ScanAll` matches each scanner's
+`SupportedEcosystems()` against `scanner.BaseEcosystem(artifact.Ecosystem)`, so `npm__private` gets
+the same scanner set and criticality as `npm`. Each scanner receives the base ecosystem in
+`Artifact.Ecosystem` and the namespaced one in `Artifact.SourceEcosystem`
+(`Artifact.StoredEcosystem()`); external lookups and the scanner bridge see only base names.
+`version-diff` picks its baseline on `StoredEcosystem()`, so it never diffs across indexes. An
+ecosystem that does not map to a known base ecosystem fails closed (`scan-engine` terminal error,
+always required). Before this change the engine compared the exact ecosystem string, so an
+extra-index artifact matched no scanner; SQL migration `046_rescan_extra_index_artifacts` queues those cached artifacts for a rescan.
+See [Scanners: extra-index artifacts](../scanners.md#extra-index-artifacts-namespaced-ecosystems).
+
 ### 3. Metadata rewrite is per-ecosystem and **fail-closed** — never a byte regex over adversarial markup
 
 A metadata-rewrite miss is a **silent full scan-bypass** (an artifact reaches the client without scanning),
@@ -113,7 +124,8 @@ shared `UpstreamAuth` is explicitly deferred (maintainer decision #4).
 - Each per-ecosystem rewrite is a scan-bypass surface and got a dedicated **implementation** security review
   (not just a plan review). The non-negotiable release gate — "a secondary-index artifact is actually
   scanned + cached, not bypassed" — is proven end-to-end per ecosystem in the docker-compose E2E harness
-  (PyPI/npm/NuGet/RubyGems/Go/Maven, all green).
+  (PyPI/npm/NuGet/RubyGems/Go/Maven). The E2E checks assert stored `scan_results` rows from the
+  base ecosystem's scanners, not only the artifact row.
 - **Limitations:** for the flat-coordinate ecosystems (npm/nuget/rubygems/gomod/maven) extra indexes **must
   be `packages`-scoped** (the download leg recovers the index by re-resolution; an unscoped extra index
   cannot be recovered → unsupported). Whole-index enumeration (e.g. RubyGems `/versions`, the PyPI root

@@ -120,24 +120,51 @@ func (e *Engine) criticalityFor(name string) Criticality {
 	return CriticalityBestEffort
 }
 
-// ScanAll runs all scanners that support the artifact's ecosystem in parallel
-// and returns a ScanReport describing scan completeness. Retryable errors are
-// retried per the engine's retry budget; failures are recorded in
-// report.Errored rather than degraded to a clean verdict. Optional excludeNames
-// skips best-effort scanners (recorded in report.Skipped); required scanners
-// cannot be excluded.
+// EngineScannerName is the pseudo-scanner ScanAll reports as errored when it
+// cannot map an artifact's ecosystem to a known base ecosystem. The policy
+// engine always treats it as required, so such an artifact fails closed per
+// policy.on_scan_error instead of passing with an empty scan report.
+const EngineScannerName = "scan-engine"
+
+// ScanAll runs all scanners that support the artifact's base ecosystem in
+// parallel and returns a ScanReport describing scan completeness. Retryable
+// errors are retried per the engine's retry budget; failures are recorded in
+// report.Errored rather than degraded to a clean verdict. Optional
+// excludeNames skips best-effort scanners (recorded in report.Skipped);
+// required scanners cannot be excluded.
+//
+// An artifact from an extra upstream index carries a namespaced ecosystem
+// (`npm__private`, ADR-017). Scanners are selected on the base ecosystem, so
+// it gets the same scanner set and criticality as a default-index artifact.
+// Each scanner receives the artifact with Ecosystem set to the base
+// ecosystem and SourceEcosystem set to the namespaced one; the ID is
+// unchanged. An ecosystem that is not a known (optionally namespaced) base
+// ecosystem fails closed: EngineScannerName is reported as a terminal error.
 func (e *Engine) ScanAll(ctx context.Context, artifact Artifact, excludeNames ...string) (ScanReport, error) {
 	excludeSet := make(map[string]struct{}, len(excludeNames))
 	for _, n := range excludeNames {
 		excludeSet[n] = struct{}{}
 	}
 
-	var applicable []Scanner
 	report := ScanReport{Errored: map[string]*ScanError{}}
+	if !IsKnownEcosystem(artifact.Ecosystem) {
+		err := fmt.Errorf("scan engine: artifact %s: ecosystem %q does not map to a known ecosystem", artifact.ID, artifact.Ecosystem)
+		report.Expected = append(report.Expected, EngineScannerName)
+		report.Errored[EngineScannerName] = NewScanError(ErrKindTerminal, err)
+		scannerErrorsTotal.WithLabelValues(EngineScannerName, ErrKindTerminal.String()).Inc()
+		return report, err
+	}
+	base := BaseEcosystem(artifact.Ecosystem)
+	if base != artifact.Ecosystem {
+		artifact.SourceEcosystem = artifact.Ecosystem
+		artifact.Ecosystem = base
+	}
+
+	var applicable []Scanner
 	for _, s := range e.scanners {
 		supports := false
 		for _, eco := range s.SupportedEcosystems() {
-			if eco == artifact.Ecosystem {
+			if eco == base {
 				supports = true
 				break
 			}

@@ -651,7 +651,10 @@ func (e *Engine) requiredScannerUnavailable(report scanner.ScanReport) []ScanUna
 	}
 	out := make([]ScanUnavailable, 0, len(report.Errored))
 	for scannerName, err := range report.Errored {
-		if e.cfg.ScannerCriticality[scannerName] != scanner.CriticalityRequired {
+		// The scan engine's own entry (an ecosystem it could not map to any
+		// scanner) is always required: it must never pass as a clean,
+		// empty report, whatever the operator declared required.
+		if scannerName != scanner.EngineScannerName && e.cfg.ScannerCriticality[scannerName] != scanner.CriticalityRequired {
 			continue
 		}
 		kind := scanner.ErrKindRetryable.String()

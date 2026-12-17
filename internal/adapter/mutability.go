@@ -14,6 +14,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 // headCacheEntry stores the result of a HEAD/metadata check with a TTL.
@@ -68,7 +69,9 @@ func CheckDigestChanged(ctx context.Context, ecosystem, upstreamURL, cachedSHA25
 	var digest string
 	var err error
 
-	switch ecosystem {
+	// A namespaced ecosystem (`pypi__corp`, extra upstream index) gets the
+	// check of its base ecosystem; the cache key above keeps the full form.
+	switch scanner.BaseEcosystem(scanner.Ecosystem(ecosystem)) {
 	case "pypi":
 		changed, digest, err = checkPyPIDigest(ctx, upstreamURL, cachedSHA256, httpClient)
 	case "npm":
