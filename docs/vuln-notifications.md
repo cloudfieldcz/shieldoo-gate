@@ -3,7 +3,9 @@
 When the scheduled rescan finds a **new CRITICAL** finding in a component, Shieldoo Gate
 e-mails the recipients configured for the component's project. HIGH and lower severities
 are not mailed. The feature is part of the [vulnerability scan](vulnerability-scan.md)
-pipeline and is off by default.
+pipeline and is off by default. How a finding becomes CRITICAL (CVSS v3/v4 vectors, OSV
+`database_specific.severity`, Trivy labels) is described in
+[Finding severity](vulnerability-scan.md#finding-severity).
 
 ## What triggers a message
 
