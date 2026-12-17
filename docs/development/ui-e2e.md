@@ -43,7 +43,8 @@ Visual baselines are only stable if rendering is reproducible:
   container.
 
   Bumping `@playwright/test` across a **minor** (e.g. 1.61.x → 1.62.0) ships a
-  new bundled Chromium revision, so `PW_IMAGE` in `run.sh` must move in the same
+  new bundled Chromium revision, so `PW_IMAGE` in `run.sh` **and**
+  [`run-proxy.sh`](../../tests/ui-e2e/run-proxy.sh) must move in the same
   commit — the tag *and* the amd64 manifest digest. Leaving the image behind
   fails every test at launch with
   `browserType.launch: Executable doesn't exist at /ms-playwright/…`. Dependabot

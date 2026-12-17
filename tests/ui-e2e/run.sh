@@ -47,11 +47,11 @@ GATE_HOST_HEALTH="http://localhost:18080/api/v1/health"
 # architecture so baselines are portable — an Apple-Silicon (arm64) dev machine
 # pulls and runs this same amd64 image under emulation, byte-identical to the
 # amd64 CI runner. (The gate compose pins linux/amd64 for the same reason.)
-# The tag MUST match the @playwright/test minor in ui/package.json (1.65.x);
+# The tag MUST match the @playwright/test minor in ui/package.json (1.66.x);
 # bump tag + amd64 digest + package.json together. A minor bump ships a new
 # bundled Chromium revision, so leaving the image behind fails every test with
 # "browserType.launch: Executable doesn't exist at /ms-playwright/...".
-PW_IMAGE="mcr.microsoft.com/playwright:v1.65.2-jammy@sha256:df39c10b10cab1a83daf267b5455e09fd3813b172f581413b6823fbab9580bf1"
+PW_IMAGE="mcr.microsoft.com/playwright:v1.66.0-jammy@sha256:450abbbcc3b15265e0b639598bc34f7c3a494a7c35856053f8f01f74dced1bfb"
 
 UPDATE_ARG=""
 KEEP_STACK=false
