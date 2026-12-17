@@ -187,6 +187,26 @@ func TestInsertArtifact_UpperCaseSoftPrefix_IsHardAndNotOverwritten(t *testing.T
 	assert.Equal(t, reason, got)
 }
 
+// A fresh fetch writes a new status, so the scheduler's failure count
+// starts again at zero.
+func TestInsertArtifact_FreshStatus_ResetsRescanAttempts(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	art := model.Artifact{Ecosystem: "pypi", Name: "pkg", Version: "1.0", SHA256: "abc", CachedAt: now, LastAccessedAt: now}
+	require.NoError(t, adapter.InsertArtifact(db, art.ID(), art, model.ArtifactStatus{ArtifactID: art.ID(), Status: model.StatusPendingScan}))
+	_, err = db.Exec(`UPDATE artifact_status SET rescan_attempts = 7 WHERE artifact_id = ?`, art.ID())
+	require.NoError(t, err)
+
+	require.NoError(t, adapter.InsertArtifact(db, art.ID(), art, model.ArtifactStatus{ArtifactID: art.ID(), Status: model.StatusPendingScan}))
+
+	var attempts int
+	require.NoError(t, db.Get(&attempts, `SELECT rescan_attempts FROM artifact_status WHERE artifact_id = ?`, art.ID()))
+	assert.Equal(t, 0, attempts)
+}
+
 // ---------------------------------------------------------------------------
 // InsertScanResults
 // ---------------------------------------------------------------------------

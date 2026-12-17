@@ -645,7 +645,8 @@ func InsertArtifact(db *config.GateDB, artifactID string, artifact model.Artifac
 		 ON CONFLICT (artifact_id) DO UPDATE SET
 		     status = EXCLUDED.status, quarantine_reason = EXCLUDED.quarantine_reason,
 		     quarantined_at = EXCLUDED.quarantined_at, released_at = EXCLUDED.released_at,
-		     rescan_due_at = EXCLUDED.rescan_due_at, last_scan_id = EXCLUDED.last_scan_id
+		     rescan_due_at = EXCLUDED.rescan_due_at, last_scan_id = EXCLUDED.last_scan_id,
+		     rescan_attempts = 0
 		 WHERE NOT (artifact_status.status = 'QUARANTINED'
 		            AND (artifact_status.quarantine_reason IS NULL OR NOT (`+model.SQLIsSoftQuarantine("artifact_status.quarantine_reason")+`)))`,
 		artifactID,

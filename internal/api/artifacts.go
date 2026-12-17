@@ -641,7 +641,7 @@ func queueManualRescan(ctx context.Context, tx *config.GateTx, id string, now ti
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO artifact_status (artifact_id, status, rescan_due_at)
 		 VALUES (?, 'PENDING_SCAN', ?)
-		 ON CONFLICT(artifact_id) DO UPDATE SET status='PENDING_SCAN', rescan_due_at=excluded.rescan_due_at
+		 ON CONFLICT(artifact_id) DO UPDATE SET status='PENDING_SCAN', rescan_due_at=excluded.rescan_due_at, rescan_attempts=0
 		 WHERE NOT (artifact_status.status = 'QUARANTINED'
 		            AND (artifact_status.quarantine_reason IS NULL
 		                 OR NOT (`+model.SQLIsSoftQuarantine("artifact_status.quarantine_reason")+`)))`,

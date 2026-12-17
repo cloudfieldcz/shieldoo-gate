@@ -57,3 +57,27 @@ func TestQueueManualRescan_HardQuarantineAfterCheck_NotOverwritten(t *testing.T)
 		assert.Equal(t, w.status, status, id)
 	}
 }
+
+// A manual rescan starts a fresh retry sequence: the failure count that
+// drives the scheduler's backoff is reset.
+func TestQueueManualRescan_ResetsRescanAttempts(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC()
+	_, err = db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES ('p', 'pypi', 'p', '1.0', '', '', 0, ?, ?, '')`, now, now)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO artifact_status (artifact_id, status, rescan_attempts) VALUES ('p', 'PENDING_SCAN', 6)`)
+	require.NoError(t, err)
+
+	tx, err := db.BeginTxx(context.Background(), nil)
+	require.NoError(t, err)
+	_, err = queueManualRescan(context.Background(), tx, "p", now)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	var attempts int
+	require.NoError(t, db.Get(&attempts, `SELECT rescan_attempts FROM artifact_status WHERE artifact_id = 'p'`))
+	assert.Equal(t, 0, attempts)
+}

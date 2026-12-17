@@ -31,6 +31,7 @@ type artifactRow struct {
 	StoragePath string `db:"storage_path"`
 	SizeBytes   int64  `db:"size_bytes"`
 	UpstreamURL string `db:"upstream_url"`
+	Attempts    int    `db:"rescan_attempts"`
 }
 
 // RescanScheduler processes manually triggered rescans (PENDING_SCAN).
@@ -127,9 +128,8 @@ func (s *RescanScheduler) Stop() {
 
 // run is the main loop: tick or notify, run cycle, repeat.
 func (s *RescanScheduler) run(ctx context.Context) {
-	// Tick at the retry delay, not only at the interval, so rows pushed back
-	// after a failed attempt are retried on time. A tick with nothing due is
-	// one cheap SELECT.
+	// Tick at the shortest retry delay, so a row pushed back after a failed
+	// attempt is retried on time. A tick with nothing due is one SELECT.
 	ticker := time.NewTicker(s.retryDelay())
 	defer ticker.Stop()
 
@@ -145,17 +145,20 @@ func (s *RescanScheduler) run(ctx context.Context) {
 	}
 }
 
-// runCycle processes every artifact queued for rescan, batchSize at a time,
-// so a large backlog is drained in one cycle instead of one batch per
-// interval. Batches are read in artifact-ID order after the last ID of the
-// previous batch, so every pending row is attempted once per cycle: a row
-// that stays PENDING_SCAN after its attempt (scan error, cache miss, retry
-// later) neither repeats within the cycle nor hides the rows after it.
+// maxCycleBatches bounds the work of one cycle to maxCycleBatches*batchSize
+// rows; the rest wait for the next tick.
+const maxCycleBatches = 5
+
+// runCycle processes the artifacts due for rescan, batchSize at a time and
+// at most maxCycleBatches batches. Batches are read in artifact-ID order
+// after the last ID of the previous batch: a row that stays PENDING_SCAN
+// after its attempt (scan error, cache miss, retry later) neither repeats
+// within the cycle nor hides the rows after it.
 func (s *RescanScheduler) runCycle(ctx context.Context) {
 	total := 0
 	afterID := ""
 	dueBy := time.Now().UTC()
-	for ctx.Err() == nil {
+	for batches := 0; batches < maxCycleBatches && ctx.Err() == nil; batches++ {
 		artifacts, err := s.selectArtifacts(ctx, afterID, dueBy)
 		if err != nil {
 			log.Error().Err(err).Msg("rescan scheduler: failed to select artifacts")
@@ -204,13 +207,14 @@ func (s *RescanScheduler) runBatch(ctx context.Context, artifacts []artifactRow)
 // selectArtifacts queries up to batchSize artifacts queued for rescan
 // (PENDING_SCAN) that are due by dueBy (rescan_due_at NULL or not later) and
 // have an ID greater than afterID ("" starts at the first), in ID order. A
-// row that failed its last attempt carries rescan_due_at one interval ahead,
-// so it is not retried on every cycle. Only queued rescans are processed; automatic periodic rescans
-// of CLEAN/SUSPICIOUS artifacts are not performed.
+// row that failed its last attempt carries a later rescan_due_at (see
+// backoffDelay), so it is not retried on every cycle. Only queued rescans are
+// processed; automatic periodic rescans of CLEAN/SUSPICIOUS artifacts are not
+// performed.
 func (s *RescanScheduler) selectArtifacts(ctx context.Context, afterID string, dueBy time.Time) ([]artifactRow, error) {
 	var rows []artifactRow
 	err := s.db.SelectContext(ctx, &rows,
-		`SELECT a.id, a.ecosystem, a.name, a.version, a.sha256, a.storage_path, a.size_bytes, a.upstream_url
+		`SELECT a.id, a.ecosystem, a.name, a.version, a.sha256, a.storage_path, a.size_bytes, a.upstream_url, s.rescan_attempts
 		 FROM artifacts a
 		 JOIN artifact_status s ON a.id = s.artifact_id
 		 WHERE s.status = 'PENDING_SCAN' AND a.id > ?
@@ -240,15 +244,14 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	}
 	if err != nil {
 		if err == cache.ErrNotFound {
-			// Artifact evicted from cache: it stays pending until the next
-			// request fetches and scans it again. Retry after one interval,
-			// not on every cycle.
+			// Artifact evicted from cache: only a fresh fetch can scan it
+			// again, so check back after a full interval.
 			log.Warn().Str("artifact", art.ID).Msg("rescan scheduler: artifact not in cache, skipping")
-			s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
+			s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
 			return
 		}
 		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: cache get error, skipping")
-		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
+		s.recordFailure(art)
 		return
 	}
 
@@ -290,7 +293,7 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	scanReport, scanErr := s.scanEngine.ScanAll(ctx, scanArtifact, exclude...)
 	if scanErr != nil {
 		log.Error().Err(scanErr).Str("artifact", art.ID).Msg("rescan scheduler: scan error, preserving current status")
-		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
+		s.recordFailure(art)
 		return
 	}
 	results := scanReport.Results
@@ -323,14 +326,16 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 
 	// A required scanner was unavailable. The scan is incomplete, so preserve
 	// the current status (never downgrade to clean) and reschedule. Emit
-	// SCAN_UNAVAILABLE so the outage is never silent.
-	if len(decision.ScanUnavailable) > 0 {
+	// SCAN_UNAVAILABLE so the outage is never silent, but only on the first
+	// failed attempt of the row: audit_log is append-only, and a retry every
+	// few minutes during a long outage would flood it.
+	sharedAction, sharedReason := decision.SharedAction()
+	if len(decision.ScanUnavailable) > 0 && (sharedAction != policy.ActionRetryLater || art.Attempts == 0) {
 		adapter.AuditScanUnavailable(ctx, s.db, decision, art.ID, "rescan", "", "")
 	}
 	// The stored status comes from the shared verdict (ADR-023).
-	sharedAction, sharedReason := decision.SharedAction()
 	if sharedAction == policy.ActionRetryLater {
-		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
+		s.recordFailure(art)
 		return
 	}
 
@@ -348,17 +353,17 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	)
 	switch sharedAction {
 	case policy.ActionQuarantine, policy.ActionBlock:
-		update = `UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ?, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
+		update = `UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ?, rescan_due_at = NULL, rescan_attempts = 0 WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
 		args = []any{string(model.StatusQuarantined), sharedReason, now, art.ID}
 		event = model.EventQuarantined
 		reason = fmt.Sprintf("reclassified during scheduled rescan: %s", sharedReason)
 	case policy.ActionAllowWithWarning:
-		update = `UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
+		update = `UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL, rescan_attempts = 0 WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
 		args = []any{string(model.StatusClean), art.ID}
 		event = model.EventAllowedWithWarning
 		reason = fmt.Sprintf("scheduled rescan: %s", decision.Reason)
 	default:
-		update = `UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
+		update = `UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL, rescan_attempts = 0 WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
 		args = []any{string(model.StatusClean), art.ID}
 		event = model.EventScanned
 		reason = fmt.Sprintf("scheduled rescan: %s", decision.Reason)
@@ -430,13 +435,13 @@ func (s *RescanScheduler) storedExtraLicenses(ctx context.Context, artifactID st
 	return licenses
 }
 
-// maxRetryDelay caps how long a failed rescan attempt (scanner outage, cache
-// miss or cache error) waits before the next try. rescan.interval defaults to
-// 24h; a row queued with a blocking reason must not wait that long because
-// the bridge was not ready during one cycle.
+// maxRetryDelay is the wait after the first failed rescan attempt (scanner
+// outage, scan or cache error). rescan.interval defaults to 24h; a row queued
+// with a blocking reason must not wait that long because the bridge was not
+// ready during one cycle.
 const maxRetryDelay = 5 * time.Minute
 
-// retryDelay is the wait before a failed attempt is retried:
+// retryDelay is the wait after the first failed attempt:
 // min(rescan.interval, maxRetryDelay).
 func (s *RescanScheduler) retryDelay() time.Duration {
 	if s.interval < maxRetryDelay {
@@ -445,10 +450,36 @@ func (s *RescanScheduler) retryDelay() time.Duration {
 	return maxRetryDelay
 }
 
-// updateRescanDueAt sets the next rescan time for an artifact.
+// backoffDelay is the wait after the attempts-th consecutive failure:
+// retryDelay doubled per earlier failure, capped at rescan.interval.
+func (s *RescanScheduler) backoffDelay(attempts int) time.Duration {
+	d := s.retryDelay()
+	for i := 1; i < attempts && d < s.interval; i++ {
+		d *= 2
+	}
+	if d > s.interval {
+		return s.interval
+	}
+	return d
+}
+
+// recordFailure counts a failed attempt and reschedules the row after
+// backoffDelay.
+func (s *RescanScheduler) recordFailure(art artifactRow) {
+	attempts := art.Attempts + 1
+	_, err := s.db.Exec(
+		`UPDATE artifact_status SET rescan_attempts = ?, rescan_due_at = ? WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
+		attempts, time.Now().UTC().Add(s.backoffDelay(attempts)), art.ID,
+	)
+	if err != nil {
+		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to record failed attempt")
+	}
+}
+
+// updateRescanDueAt sets the next rescan time for a pending artifact.
 func (s *RescanScheduler) updateRescanDueAt(artifactID string, next time.Time) {
 	_, err := s.db.Exec(
-		`UPDATE artifact_status SET rescan_due_at = ? WHERE artifact_id = ?`,
+		`UPDATE artifact_status SET rescan_due_at = ? WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
 		next, artifactID,
 	)
 	if err != nil {

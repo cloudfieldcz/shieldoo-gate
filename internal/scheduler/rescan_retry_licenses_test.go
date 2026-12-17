@@ -18,7 +18,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
-// A failed attempt (scanner outage, cache miss) is retried after at most
+// The first failed attempt (scanner outage, scan error) is retried after at most
 // maxRetryDelay, not after a full rescan.interval: with the default 24h an
 // outage during the startup cycle would keep queued rows blocked for a day.
 func TestRescanScheduler_RetryDelay_CappedAtMaxRetryDelay(t *testing.T) {
@@ -40,7 +40,6 @@ func TestRescanScheduler_TransientScanError_RetriedSoon(t *testing.T) {
 	tmpPath := createTempFile(t)
 	const id = "npm__private:pkg:1.0"
 	insertTestArtifact(t, db, id, "npm__private", "pkg", "1.0", model.StatusPendingScan, nil)
-	insertTestArtifact(t, db, "npm:gone:1.0", "npm", "gone", "1.0", model.StatusPendingScan, nil)
 
 	engine := scanner.NewEngine([]scanner.Scanner{&stubScanner{shouldFail: true}}, 30*time.Second, 0)
 	policyEng := policy.NewEngine(policy.EngineConfig{
@@ -54,13 +53,11 @@ func TestRescanScheduler_TransientScanError_RetriedSoon(t *testing.T) {
 	before := time.Now().UTC()
 	sched.runCycle(context.Background())
 
-	for _, rid := range []string{id, "npm:gone:1.0"} {
-		st := getArtifactStatus(t, db, rid)
-		assert.Equal(t, model.StatusPendingScan, st.Status, rid)
-		require.NotNil(t, st.RescanDueAt, rid)
-		assert.True(t, st.RescanDueAt.After(before), rid)
-		assert.True(t, st.RescanDueAt.Before(before.Add(maxRetryDelay+time.Minute)), "%s retried within %s, got %s", rid, maxRetryDelay, st.RescanDueAt)
-	}
+	st := getArtifactStatus(t, db, id)
+	assert.Equal(t, model.StatusPendingScan, st.Status)
+	require.NotNil(t, st.RescanDueAt)
+	assert.True(t, st.RescanDueAt.After(before))
+	assert.True(t, st.RescanDueAt.Before(before.Add(maxRetryDelay+time.Minute)), "retried within %s, got %s", maxRetryDelay, st.RescanDueAt)
 }
 
 // licenseRecorder records the ExtraLicenses each scan received.

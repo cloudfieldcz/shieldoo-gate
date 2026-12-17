@@ -33,7 +33,7 @@ func (s *Server) handleRescanQuarantined(w http.ResponseWriter, r *http.Request)
 	// Queue soft quarantines only: a later scan must not overwrite a hard
 	// quarantine (ADR-023).
 	_, err := s.db.ExecContext(r.Context(),
-		`UPDATE artifact_status SET status = 'PENDING_SCAN', rescan_due_at = ? WHERE status = 'QUARANTINED' AND `+model.SQLIsSoftQuarantine("quarantine_reason"),
+		`UPDATE artifact_status SET status = 'PENDING_SCAN', rescan_due_at = ?, rescan_attempts = 0 WHERE status = 'QUARANTINED' AND `+model.SQLIsSoftQuarantine("quarantine_reason"),
 		now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to queue rescans")

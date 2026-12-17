@@ -302,16 +302,19 @@ threat_feed:
 # Processes only queued rescans (PENDING_SCAN status, e.g. set via
 # POST /api/v1/artifacts/{id}/rescan). Automatic periodic rescans of
 # CLEAN/SUSPICIOUS artifacts are not performed. A cycle runs at startup,
-# every min(interval, 5m) and on every queued rescan, and drains all due
-# batches. A row that stays pending (scanner outage, evicted from the cache)
-# is retried after min(interval, 5m) (rescan_due_at). A Maven/Go rescan reuses
+# every min(interval, 5m) and on every queued rescan, and processes at most
+# 5 x batch_size due rows per cycle. A failed attempt (scanner outage, scan or
+# cache error) is retried after min(interval, 5m), doubled per consecutive
+# failure up to interval (rescan_due_at, rescan_attempts). SCAN_UNAVAILABLE is
+# audited once per row and outage. A row evicted from the cache is retried
+# after the full interval: only a fresh fetch repairs it. A Maven/Go rescan reuses
 # the licenses the adapter stored on fetch (effective POM, module zip).
 # The AI scanner is excluded from rescans (deterministic for same content),
 # except for an artifact that has no scanner result yet.
 rescan:
   enabled: true                       # Enable the rescan scheduler
   interval: "24h"                     # How often the scheduler checks for pending rescans
-  batch_size: 100                     # Artifacts selected per query; a cycle repeats until none are left
+  batch_size: 100                     # Artifacts selected per query; a cycle runs at most 5 queries
   max_concurrent: 5                   # Max parallel scans per cycle
 
 # ─── Logging ───────────────────────────────────────────────────────
@@ -681,7 +684,9 @@ When an admin triggers a rescan via `POST /api/v1/artifacts/{id}/rescan`, the ar
 
 Automatic periodic rescans of `CLEAN` or `SUSPICIOUS` artifacts are not performed — only explicitly requested rescans are processed.
 
-**Fail-open semantics:** Scanner errors preserve the current artifact status and never escalate to `QUARANTINED`. Cache misses skip the artifact and clear `rescan_due_at`. An artifact row with an empty `sha256` (typosquat synthetic row, migration-048 legacy stub) vouches for no bytes, so a cached blob under its ID counts as a cache miss too, never as an `INTEGRITY VIOLATION`.
+**Fail-open semantics:** Scanner errors preserve the current artifact status and never escalate to `QUARANTINED`.
+
+**Retry and backoff:** A failed attempt (required-scanner outage, scan error, cache error) increments `artifact_status.rescan_attempts` and sets `rescan_due_at` to `min(interval, 5m)`, doubled per consecutive failure and capped at `interval` (5m, 10m, 20m, … with the default 24h). `SCAN_UNAVAILABLE` is written on the first failed attempt of a row only, so a long outage does not flood the append-only audit log. A cache miss sets `rescan_due_at` one full `interval` ahead, because only a fresh fetch can repair it. A successful rescan, a manual rescan and a fresh fetch reset `rescan_attempts` to 0. One cycle processes at most `5 × batch_size` due rows; the rest wait for the next tick. An artifact row with an empty `sha256` (typosquat synthetic row, migration-048 legacy stub) vouches for no bytes, so a cached blob under its ID counts as a cache miss too, never as an `INTEGRITY VIOLATION`.
 
 **Concurrency control:** Uses a semaphore to limit parallel scans to `max_concurrent`.
 
