@@ -50,15 +50,29 @@ func SeverityFromString(raw string) scanner.Severity {
 // severity sources.
 func ScoreFromCVSSVector(vector string) (float64, error) {
 	vector = strings.TrimSpace(vector)
+	var (
+		score float64
+		err   error
+	)
 	switch {
 	case strings.HasPrefix(vector, "CVSS:3.0/"):
-		return cvss3BaseScore(vector, false)
+		score, err = cvss3BaseScore(vector, false)
 	case strings.HasPrefix(vector, "CVSS:3.1/"):
-		return cvss3BaseScore(vector, true)
+		score, err = cvss3BaseScore(vector, true)
 	case strings.HasPrefix(vector, "CVSS:4.0/"):
-		return cvss4Score(vector)
+		score, err = cvss4Score(vector)
+	default:
+		return 0, fmt.Errorf("cvss: unsupported vector %q", vector)
 	}
-	return 0, fmt.Errorf("cvss: unsupported vector %q", vector)
+	if err != nil {
+		return 0, err
+	}
+	// Defensive: the equations only see table weights, but a score outside
+	// 0..10 must never reach findings, aggregation or JSON encoding.
+	if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score > 10 {
+		return 0, fmt.Errorf("cvss: score %v out of range for %q", score, vector)
+	}
+	return score, nil
 }
 
 // parseCVSSMetrics splits `CVSS:x.y/K:V/K:V` into a metric map. Duplicate keys and

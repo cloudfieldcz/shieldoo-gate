@@ -3,6 +3,7 @@ package manifest
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -12,14 +13,26 @@ import (
 // mean normalized severity distance to the highest-severity vector of that macro
 // vector (CVSS v4.0 specification, section 8.2).
 
-// cvss4Allowed lists every valid metric and value (CVSS v4.0 specification, section 7).
-var cvss4Allowed = map[string]string{
-	"AV": "NALP", "AC": "LH", "AT": "NP", "PR": "NLH", "UI": "NPA",
-	"VC": "HLN", "VI": "HLN", "VA": "HLN", "SC": "HLN", "SI": "HLN", "SA": "HLN",
-	"E": "XAPU", "CR": "XHML", "IR": "XHML", "AR": "XHML",
-	"MAV": "XNALP", "MAC": "XLH", "MAT": "XNP", "MPR": "XNLH", "MUI": "XNPA",
-	"MVC": "XHLN", "MVI": "XHLN", "MVA": "XHLN", "MSC": "XHLN", "MSI": "XSHLN", "MSA": "XSHLN",
-	"S": "XNP", "AU": "XNY", "R": "XAUI", "V": "XDC", "RE": "XLMH", "U": "X",
+// cvss4Allowed lists every valid metric and value (CVSS v4.0 specification,
+// sections 2-5). Values are whole tokens: the supplemental Provider Urgency (U)
+// uses multi-character values (Clear, Green, Amber, Red). Supplemental metrics
+// (S, AU, R, V, RE, U) are validated but never affect the score.
+var cvss4Allowed = map[string][]string{
+	"AV": {"N", "A", "L", "P"}, "AC": {"L", "H"}, "AT": {"N", "P"}, "PR": {"N", "L", "H"}, "UI": {"N", "P", "A"},
+	"VC": {"H", "L", "N"}, "VI": {"H", "L", "N"}, "VA": {"H", "L", "N"},
+	"SC": {"H", "L", "N"}, "SI": {"H", "L", "N"}, "SA": {"H", "L", "N"},
+	"E":  {"X", "A", "P", "U"},
+	"CR": {"X", "H", "M", "L"}, "IR": {"X", "H", "M", "L"}, "AR": {"X", "H", "M", "L"},
+	"MAV": {"X", "N", "A", "L", "P"}, "MAC": {"X", "L", "H"}, "MAT": {"X", "N", "P"},
+	"MPR": {"X", "N", "L", "H"}, "MUI": {"X", "N", "P", "A"},
+	"MVC": {"X", "H", "L", "N"}, "MVI": {"X", "H", "L", "N"}, "MVA": {"X", "H", "L", "N"},
+	"MSC": {"X", "H", "L", "N"}, "MSI": {"X", "S", "H", "L", "N"}, "MSA": {"X", "S", "H", "L", "N"},
+	"S":  {"X", "N", "P"},
+	"AU": {"X", "N", "Y"},
+	"R":  {"X", "A", "U", "I"},
+	"V":  {"X", "D", "C"},
+	"RE": {"X", "L", "M", "H"},
+	"U":  {"X", "Clear", "Green", "Amber", "Red"},
 }
 
 var cvss4Mandatory = []string{"AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA"}
@@ -56,8 +69,7 @@ func cvss4Parse(vector string) (cvss4, error) {
 		return nil, err
 	}
 	for k, v := range metrics {
-		allowed, ok := cvss4Allowed[k]
-		if !ok || len(v) != 1 || !strings.Contains(allowed, v) {
+		if !slices.Contains(cvss4Allowed[k], v) {
 			return nil, fmt.Errorf("cvss: invalid metric %s:%s in %q", k, v, vector)
 		}
 	}

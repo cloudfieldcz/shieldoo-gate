@@ -132,3 +132,47 @@ func TestMaxSeverity_MixedInputs_ReturnsMoreSevere(t *testing.T) {
 		}
 	}
 }
+
+// Supplemental metrics (S, AU, R, V, RE, U) are valid in any vector, including the
+// multi-character Provider Urgency values, and never change the score. Expected
+// scores are from the Red Hat reference implementation.
+func TestScoreFromCVSSVector_V4SupplementalMetrics_AcceptedAndIgnored(t *testing.T) {
+	cases := []struct {
+		vector, base string
+		want         float64
+	}{
+		{"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/S:P/AU:Y/R:A/V:D/RE:L/U:Red",
+			"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", 9.3},
+		{"CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/U:Amber",
+			"CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", 7.3},
+		{"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N/E:P/S:N/AU:N/R:I/V:C/RE:H/U:Clear",
+			"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:N/VA:N/SC:N/SI:N/SA:N/E:P", 5.5},
+		{"CVSS:4.0/AV:P/AC:H/AT:N/PR:H/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N/U:Green",
+			"CVSS:4.0/AV:P/AC:H/AT:N/PR:H/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N", 4.1},
+		{"CVSS:4.0/AV:P/AC:H/AT:N/PR:H/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N/S:X/AU:X/R:X/V:X/RE:X/U:X",
+			"CVSS:4.0/AV:P/AC:H/AT:N/PR:H/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N", 4.1},
+	}
+	for _, c := range cases {
+		got, err := ScoreFromCVSSVector(c.vector)
+		if err != nil {
+			t.Fatalf("ScoreFromCVSSVector(%q) error: %v", c.vector, err)
+		}
+		base, err := ScoreFromCVSSVector(c.base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != c.want || base != c.want {
+			t.Errorf("%q = %.1f (without supplemental %.1f), want %.1f", c.vector, got, base, c.want)
+		}
+	}
+	for _, bad := range []string{
+		"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/U:Purple",
+		"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/U:R",
+		"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/AU:NY",
+		"CVSS:4.0/AV:NA/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+	} {
+		if _, err := ScoreFromCVSSVector(bad); err == nil {
+			t.Errorf("ScoreFromCVSSVector(%q): want error", bad)
+		}
+	}
+}

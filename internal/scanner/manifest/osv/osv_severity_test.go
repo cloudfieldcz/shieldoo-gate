@@ -129,3 +129,49 @@ func TestOSVManifestScanner_Scan_RealCVSSVector_ReportsCritical(t *testing.T) {
 		t.Errorf("finding = (%s, %.1f), want (CRITICAL, 10.0)", f.Severity, f.CVSSScore)
 	}
 }
+
+// A non-finite or out-of-range numeric score must be ignored, in string and
+// JSON-number form, without poisoning the maximum of the valid entries or
+// failing decoding of the record.
+func TestSeverityFromOSV_InvalidNumericScores_Ignored(t *testing.T) {
+	valid := `{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}`
+	for _, bad := range []string{
+		`"NaN"`, `"nan"`, `"Inf"`, `"+Inf"`, `"-Inf"`, `"1e999"`, `"-1"`, `"11"`, `"10.1"`,
+		`1e999`, `-1`, `11`, `-1e999`,
+	} {
+		t.Run(bad, func(t *testing.T) {
+			body := `{"id":"GHSA-test","severity":[{"type":"CVSS_V3","score":` + bad + `},` + valid + `,{"type":"CVSS_V3","score":` + bad + `}]}`
+			var d vulnDetail
+			if err := json.Unmarshal([]byte(body), &d); err != nil {
+				t.Fatalf("decoding: %v", err)
+			}
+			sev, score := severityFromOSV(d)
+			if sev != scanner.SeverityCritical || score != 9.8 {
+				t.Errorf("severityFromOSV = (%s, %v), want (CRITICAL, 9.8)", sev, score)
+			}
+			if _, err := json.Marshal(score); err != nil {
+				t.Errorf("score %v not JSON-encodable: %v", score, err)
+			}
+
+			only := `{"id":"GHSA-test","severity":[{"type":"CVSS_V3","score":` + bad + `}]}`
+			d = vulnDetail{}
+			if err := json.Unmarshal([]byte(only), &d); err != nil {
+				t.Fatalf("decoding: %v", err)
+			}
+			if sev, score := severityFromOSV(d); sev != scanner.SeverityInfo || score != 0 {
+				t.Errorf("only invalid score: severityFromOSV = (%s, %v), want (INFO, 0)", sev, score)
+			}
+		})
+	}
+}
+
+func TestValidScore_Boundaries_AcceptsOnlyFiniteZeroToTen(t *testing.T) {
+	for in, want := range map[string]bool{
+		"0": true, "10": true, "9.8": true, "10.0": true,
+		"-0.1": false, "10.01": false, "NaN": false, "Inf": false, "1e999": false, "x": false,
+	} {
+		if _, ok := validScore(in); ok != want {
+			t.Errorf("validScore(%q) ok = %v, want %v", in, ok, want)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/manifest"
+	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
 )
@@ -137,10 +139,11 @@ type batchResult struct {
 
 // osvSeverity is one entry of the OSV severity[] array. Score is a CVSS vector
 // string for CVSS_V2/V3/V4, a label for "Ubuntu", and in some feeds a plain
-// number (as a string or a JSON number), so it is decoded loosely.
+// number (as a string or a JSON number). It stays raw so that an out-of-range
+// JSON number (1e999) cannot fail decoding of the whole record.
 type osvSeverity struct {
-	Type  string `json:"type"`
-	Score any    `json:"score"`
+	Type  string          `json:"type"`
+	Score json.RawMessage `json:"score"`
 }
 
 // vulnDetail is the response shape for /v1/vulns/{id}; we hydrate severity here.
@@ -403,20 +406,44 @@ func severityFromOSV(d vulnDetail) (scanner.Severity, float64) {
 	maxScore := 0.0
 	labelSev := scanner.SeverityInfo
 	for _, s := range d.Severity {
-		switch v := s.Score.(type) {
-		case string:
-			v = strings.TrimSpace(v)
-			if score, err := strconv.ParseFloat(v, 64); err == nil {
+		raw := strings.TrimSpace(string(s.Score))
+		if raw == "" || raw == "null" {
+			continue
+		}
+		if raw[0] != '"' {
+			// JSON number.
+			if score, ok := validScore(raw); ok {
 				maxScore = math.Max(maxScore, score)
-			} else if strings.HasPrefix(v, "CVSS:") {
-				if score, err := manifest.ScoreFromCVSSVector(v); err == nil {
-					maxScore = math.Max(maxScore, score)
-				}
-			} else if strings.EqualFold(s.Type, "Ubuntu") {
-				labelSev = manifest.MaxSeverity(labelSev, manifest.SeverityFromString(v))
+			} else {
+				log.Debug().Str("vuln_id", d.ID).Str("score", raw).Msg("osv: ignoring out-of-range numeric severity score")
 			}
-		case float64:
-			maxScore = math.Max(maxScore, v)
+			continue
+		}
+		var v string
+		if json.Unmarshal(s.Score, &v) != nil {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch {
+		case strings.HasPrefix(v, "CVSS:"):
+			if score, err := manifest.ScoreFromCVSSVector(v); err == nil {
+				maxScore = math.Max(maxScore, score)
+			} else {
+				log.Debug().Err(err).Str("vuln_id", d.ID).Str("type", s.Type).Msg("osv: ignoring unscorable CVSS vector")
+			}
+		case strings.EqualFold(s.Type, "Ubuntu"):
+			labelSev = manifest.MaxSeverity(labelSev, manifest.SeverityFromString(v))
+		default:
+			if _, err := strconv.ParseFloat(v, 64); err != nil && !errors.Is(err, strconv.ErrRange) {
+				// Not a number at all, e.g. a CVSS v2 vector: nothing to score.
+				log.Debug().Str("vuln_id", d.ID).Str("type", s.Type).Msg("osv: ignoring unsupported severity entry")
+				continue
+			}
+			if score, ok := validScore(v); ok {
+				maxScore = math.Max(maxScore, score)
+			} else {
+				log.Debug().Str("vuln_id", d.ID).Str("score", v).Msg("osv: ignoring out-of-range numeric severity score")
+			}
 		}
 	}
 	if len(d.DatabaseSpecific) > 0 {
@@ -429,4 +456,15 @@ func severityFromOSV(d vulnDetail) (scanner.Severity, float64) {
 		}
 	}
 	return manifest.MaxSeverity(manifest.SeverityFromCVSS(maxScore), labelSev), maxScore
+}
+
+// validScore parses a numeric CVSS score and accepts it only when it is finite
+// and within 0..10, so NaN, ±Inf and overflow ("1e999") can never poison the
+// maximum or reach JSON encoding of findings.
+func validScore(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 10 {
+		return 0, false
+	}
+	return f, true
 }
