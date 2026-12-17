@@ -332,7 +332,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEngine, artifactID, status)
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
@@ -395,7 +395,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEngine, artifactID, status)
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -416,7 +416,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	}
 
 	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
-	if adapter.RefuseHardQuarantine(w, a.db, artifactID) {
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 

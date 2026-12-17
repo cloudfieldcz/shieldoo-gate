@@ -339,6 +339,10 @@ auth:
 # ─── Alerts (v1.1) ────────────────────────────────────────────────
 # Real-time notifications for security events.
 # Each channel is independent — enable any combination.
+# BLOCKED alerts are debounced: at most one alert per (artifact, project,
+# reason) every 15 minutes per gate replica (adapter.BlockedAlertInterval), so
+# CI retries against a quarantined package do not page once per request. Every
+# refused request still writes its BLOCKED audit row.
 # Secrets are NEVER stored in config; use *_env fields to reference
 # environment variables that hold the actual secret value.
 alerts:

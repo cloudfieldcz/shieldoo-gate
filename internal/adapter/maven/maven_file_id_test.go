@@ -135,6 +135,22 @@ func TestMavenAdapter_LegacyGAVHardQuarantine_BlocksEveryFile(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, fetch(t, a, gavDir+jarFile).Code)
 	assert.Equal(t, http.StatusForbidden, fetch(t, a, gavDir+sourcesJar).Code)
 	assert.Equal(t, 0, hits(gavDir+jarFile)+hits(gavDir+sourcesJar), "blocked before any upstream download")
+
+	// The audit row names the requested file, not the GAV row.
+	type row struct {
+		ArtifactID string `db:"artifact_id"`
+		Reason     string `db:"reason"`
+		Metadata   string `db:"metadata_json"`
+	}
+	var rows []row
+	require.NoError(t, a.DB().Select(&rows, `SELECT artifact_id, reason, COALESCE(metadata_json, '') AS metadata_json
+		FROM audit_log WHERE event_type = ? ORDER BY id`, string(model.EventBlocked)))
+	require.Len(t, rows, 2)
+	for i, id := range []string{jarID, sourcesID} {
+		assert.Equal(t, id, rows[i].ArtifactID)
+		assert.Equal(t, adapter.GAVRefusalHardQuarantine, rows[i].Reason)
+		assert.JSONEq(t, `{"quarantined_artifact_id":"maven:org.example:lib:1.0.0"}`, rows[i].Metadata)
+	}
 }
 
 func TestMavenAdapter_LegacyGAVSoftQuarantine_DoesNotBlockFiles(t *testing.T) {

@@ -165,7 +165,9 @@ database**. It checks that the pending SQL and Go data migrations ran (rows,
 audit rows written by the migrations, 041 replication markers, 044 soft
 marking, rewritten artifact ids for 047–051), that overrides keep their
 per-project scope and quarantines keep blocking through the proxy (hard stays
-hard for every project), and that restarting the new gate changes nothing
+hard for every project; a legacy manual quarantine with a NULL reason is a hard
+quarantine: 403 plus a `BLOCKED` audit row per request, a 503 fails the run),
+and that restarting the new gate changes nothing
 (idempotent migrations).
 
     make test-e2e-upgrade                      # both backends
@@ -180,7 +182,8 @@ hard for every project), and that restarting the new gate changes nothing
 - No scanner bridge: the config registers no required scanner; the
   built-in typosquat check provides the blocks that overrides lift.
 - Output: one `PASS`/`FAIL` line per check, non-zero exit on any failure.
-  `KNOWN-DEFECT` lines are recorded product defects and do not fail the run.
+  A gate `401 {"error":"unauthorized"}` on a proxy fetch is a failure, not a
+  pass (same rule as `e2e_gate_outcome` in `tests/e2e-shell/helpers.sh`).
 - Old version: `UPG_OLD_VERSION` / `UPG_OLD_DIGEST` at the top of the script
   (currently `0.20.0`). Bump both after each release: the ghcr tag has no
   `v` prefix, and `docker buildx imagetools inspect
