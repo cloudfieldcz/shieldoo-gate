@@ -299,6 +299,24 @@ Expect after the upgrade:
   copied to both, and an ALLOW override on the shared name is revoked
   (`OVERRIDE_REVOKED`, `user_email = migration:051`): re-create it for the
   intended repository.
+- **A hard quarantine copied onto an innocent candidate** (integrity, manual,
+  threat feed, …) cannot be released. If the other repository of the
+  collision owned the quarantined content, delete the copy on the innocent
+  one (`DELETE /api/v1/artifacts/{id}`, the `docker:_pull_…` id); the next
+  pull fetches and scans it fresh. Find the copies with
+  `SELECT artifact_id, reason FROM audit_log WHERE user_email = 'migration:051' AND event_type = 'ARTIFACT_ID_MIGRATED' AND metadata_json LIKE '%"ambiguous":true%'`.
+- **Fake collisions.** Older gates created an upstream repository row on every
+  manifest request, also for a pull that failed (typo, 404). Such a row can
+  make a legacy name look shared by two repositories; the migration then
+  treats it as a collision and fails closed (quarantine copied, ALLOW
+  revoked). Resolve it as above.
+- **Unmapped DENY overrides.** A DENY on a legacy Docker name that matches no
+  known registry (or has more than 8 underscores to resolve) stays as it is
+  and **no longer blocks anything**. Each one is listed in an
+  `ARTIFACT_ID_MIGRATED` audit row
+  (`SELECT reason, project_id FROM audit_log WHERE user_email = 'migration:051' AND metadata_json LIKE '%deny_unmapped%'`).
+  Re-create the DENY with the image's `_pull_` name (the override API now
+  rejects legacy Docker names) and revoke the old one.
 - Docker overrides, allowlist entries and scripts that name a Docker artifact
   must use the new name (`docker:_pull_…`). Synthetic typosquat rows of the
   old form stay as history; the typosquat check re-evaluates the new name.

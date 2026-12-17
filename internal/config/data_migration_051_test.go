@@ -100,9 +100,21 @@ func seedMigration051(t *testing.T, db *GateDB) migration051Fixture {
 	art(typo, ns+"/typo", "*", "", "")
 	status(typo, "QUARANTINED", "typosquat")
 
+	// Repository row missing on a non-docker.io registry: the URL's host is
+	// the registry candidate.
+	ghcr := "docker:" + model.LegacyDockerUpstreamSafeName("ghcr.io", ns+"/tool") + ":v1"
+	exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES (?, 'docker', ?, 'v1', ?, 'fff', 1, ?, ?, '')`, ghcr, model.LegacyDockerUpstreamSafeName("ghcr.io", ns+"/tool"),
+		"https://ghcr.io/v2/"+ns+"/tool/manifests/v1", now, now)
+	status(ghcr, "QUARANTINED", "manual quarantine via API")
+
 	// Overrides on legacy names no repository has.
 	f.denyOrphan = override(ns+"/x_y", "", "package", "deny", project)
 	f.allowOrphan = override(ns+"/z", "", "package", "allow", project)
+	// A DENY on a legacy name with no candidate (unknown registry): left
+	// unchanged, but audited.
+	f.typoDeny = insertID(`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		VALUES ('docker', ?, '', 'package', 'deny', ?, 'r', 'test', ?, FALSE)`, "quay_io_"+ns+"_img", project, now)
 	return f
 }
 
@@ -170,6 +182,18 @@ func runMigration051Test(t *testing.T, db *GateDB) {
 	assert.Equal(t, "QUARANTINED", st)
 	assert.Equal(t, "INTEGRITY VIOLATION: x", reason)
 
+	// Non-docker.io registry without a repository row: resolved from the URL host.
+	st, reason = statusOf(t, db, "docker:"+model.DockerUpstreamSafeName("ghcr.io", ns+"/tool")+":v1")
+	assert.Equal(t, "QUARANTINED", st)
+	assert.Equal(t, "manual quarantine via API", reason)
+
+	// Unmappable DENY: still there, audited for the admin.
+	name, revoked = nameOf(f.typoDeny)
+	assert.Equal(t, "quay_io_"+ns+"_img", name)
+	assert.False(t, revoked)
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM audit_log WHERE user_email = 'migration:051' AND event_type = ? AND reason LIKE ?`,
+		string(model.EventArtifactIDMigrated), "%quay_io_"+ns+"_img%no longer applies%"))
+
 	// Unresolvable synthetic row stays.
 	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM artifacts WHERE id = ?`, m051Legacy(ns+"/typo", "*")))
 
@@ -181,11 +205,11 @@ func runMigration051Test(t *testing.T, db *GateDB) {
 	assert.True(t, revoked, "an orphan ALLOW is revoked")
 
 	// Audit rows (INSERT only, migration:051): artifact ids: solo 2, collision
-	// 2x2, orphan 1 = 7; overrides: renamed solo ALLOW + colliding DENY +
+	// 2x2, orphan 1, ghcr orphan 1 = 8, plus the unmappable DENY 1 = 9; overrides: renamed solo ALLOW + colliding DENY +
 	// orphan DENY = 3, created DENY copies 1 + 2 = 3, revoked 2.
 	auditQ := `SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND user_email = 'migration:051' AND reason LIKE ?`
 	want := map[model.EventType]int{
-		model.EventArtifactIDMigrated: 7,
+		model.EventArtifactIDMigrated: 9,
 		model.EventOverrideRenamed:    3,
 		model.EventOverrideCreated:    3,
 		model.EventOverrideRevoked:    2,
@@ -261,4 +285,13 @@ func TestM051RepoFromUpstream_ManifestURL_ReturnsRepository(t *testing.T) {
 	assert.False(t, ok, "the URL names another repository")
 	_, _, ok = m051RepoFromUpstream("docker_io_x", "", regs)
 	assert.False(t, ok)
+
+	// Unknown registry: the URL host is a candidate; Docker Hub hosts map to docker.io.
+	reg, path, ok = m051RepoFromUpstream("quay_io_org_img", "https://quay.io/v2/org/img/manifests/1", regs)
+	require.True(t, ok)
+	assert.Equal(t, "quay.io", reg)
+	assert.Equal(t, "org/img", path)
+	reg, _, ok = m051RepoFromUpstream("docker_io_library_nginx", "https://registry-1.docker.io/v2/library/nginx/manifests/1", map[string]bool{})
+	require.True(t, ok)
+	assert.Equal(t, "docker.io", reg)
 }

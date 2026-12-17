@@ -92,6 +92,7 @@ func migrateDockerUpstreamArtifactIDs(ctx context.Context, db *sqlx.DB) error {
 	for _, a := range arts {
 		if reg, path, ok := m051RepoFromUpstream(a.Name, a.UpstreamURL, registries); ok {
 			add(m050Repo{Registry: reg, Name: path})
+			registries[reg] = true
 		}
 	}
 
@@ -106,7 +107,10 @@ func migrateDockerUpstreamArtifactIDs(ctx context.Context, db *sqlx.DB) error {
 
 // m051RepoFromUpstream returns the repository whose manifest URL produced the
 // legacy-named artifact: the path from ".../v2/<path>/manifests/<ref>" and the
-// only known registry whose legacy form prefixes legacyName.
+// only registry whose legacy form prefixes legacyName. Candidates are the
+// known registries and the URL's host (Docker Hub hosts mapped to
+// "docker.io"), so a row on another registry whose repository row is missing
+// still resolves; a hard quarantine on it then follows it to the new id.
 func m051RepoFromUpstream(legacyName, upstreamURL string, registries map[string]bool) (string, string, bool) {
 	u, err := url.Parse(upstreamURL)
 	if err != nil {
@@ -119,8 +123,19 @@ func m051RepoFromUpstream(legacyName, upstreamURL string, registries map[string]
 		return "", "", false
 	}
 	path := p[i+len("/v2/") : j]
-	var found []string
+	candidates := make(map[string]bool, len(registries)+1)
 	for reg := range registries {
+		candidates[reg] = true
+	}
+	switch host := strings.ToLower(u.Host); host {
+	case "":
+	case "registry-1.docker.io", "index.docker.io", "registry.hub.docker.com":
+		candidates["docker.io"] = true
+	default:
+		candidates[host] = true
+	}
+	var found []string
+	for reg := range candidates {
 		if model.LegacyDockerUpstreamSafeName(reg, path) == legacyName {
 			found = append(found, reg)
 		}
@@ -218,7 +233,9 @@ func m051RewriteDigestHistory(ctx context.Context, db *sqlx.DB, groups map[strin
 // moved the others): a DENY is copied to every candidate repository name
 // (m051Candidates) so it keeps blocking whichever repository it meant; an
 // ALLOW is revoked (its target is unknown, so keeping it could over-grant).
-// A DENY without candidates stays unchanged and is logged.
+// A DENY without candidates stays unchanged (it no longer applies) and gets an
+// ARTIFACT_ID_MIGRATED audit row naming it, so the admin can re-create it
+// under the image's "_pull_" name (docs/deployment.md upgrade notes).
 func m051RewriteOrphanOverrides(ctx context.Context, db *sqlx.DB, groups map[string][]m050Repo, registries map[string]bool) error {
 	var all []struct {
 		ID        int64         `db:"id"`
@@ -240,7 +257,10 @@ func m051RewriteOrphanOverrides(ctx context.Context, db *sqlx.DB, groups map[str
 			cands, ok := m051Candidates(o.Name, registries)
 			if !ok || len(cands) == 0 {
 				log.Warn().Int64("override", o.ID).Str("name", o.Name).
-					Msg("migration 051: DENY on a legacy docker name with no candidate repository left unchanged")
+					Msg("migration 051: DENY on a legacy docker name with no candidate repository left unchanged; it no longer applies")
+				if err := m051AuditUnmappedDeny(ctx, db, o.ID, o.Name, o.ProjectID, ok); err != nil {
+					return fmt.Errorf("override %d: %w", o.ID, err)
+				}
 				continue
 			}
 			targets = cands
@@ -260,4 +280,38 @@ func m051RewriteOrphanOverrides(ctx context.Context, db *sqlx.DB, groups map[str
 		}
 	}
 	return nil
+}
+
+// m051AuditUnmappedDeny writes the audit row of a DENY override that 051
+// could not move (no candidate repository, or too many to enumerate). The
+// override is not changed; idempotent (one row per override).
+func m051AuditUnmappedDeny(ctx context.Context, db *sqlx.DB, id int64, name string, projectID sql.NullInt64, enumerable bool) error {
+	var n int
+	if err := db.GetContext(ctx, &n, db.Rebind(`SELECT COUNT(*) FROM audit_log
+		WHERE user_email = 'migration:051' AND event_type = ? AND reason LIKE ?`),
+		string(model.EventArtifactIDMigrated), fmt.Sprintf("migration 051: DENY override #%d %%", id)); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	why := "no known registry matches it"
+	if !enumerable {
+		why = fmt.Sprintf("it has more than %d underscores to resolve", m051MaxSplits)
+	}
+	var pid *int64
+	if projectID.Valid {
+		pid = &projectID.Int64
+	}
+	tx, err := db.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := dockerMigAudit(ctx, tx, m051Spec, string(model.EventArtifactIDMigrated), "",
+		fmt.Sprintf("migration 051: DENY override #%d on legacy docker name %s left unchanged (%s); it no longer applies, re-create it with the image's _pull_ name", id, name, why), pid,
+		map[string]any{"override_id": id, "name": name, "action": "deny_unmapped"}); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
