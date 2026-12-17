@@ -10,6 +10,8 @@ import (
 	"net/smtp"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 // DefaultSMTPTimeout bounds one SMTP transaction when the caller's context has no deadline.
@@ -111,7 +113,14 @@ func (t *SMTPTransport) Send(ctx context.Context, to []string, subject, body str
 	if err = w.Close(); err != nil {
 		return fmt.Errorf("smtp transport: close data: %w", err)
 	}
-	return client.Quit()
+	// w.Close succeeded, so the server confirmed the message (250 after DATA): it is
+	// delivered. A failed QUIT must not report a delivery error, or callers that retry
+	// on error (the CRITICAL notifier releases its claim) would send it twice. The
+	// deferred client.Close drops the connection either way.
+	if err = client.Quit(); err != nil {
+		log.Debug().Err(err).Str("smtp_host", t.cfg.Host).Msg("smtp transport: QUIT failed after message was accepted")
+	}
+	return nil
 }
 
 // headerSafe replaces CR/LF so a value cannot start a new header line.

@@ -21,6 +21,8 @@ type fakeSMTP struct {
 	rcpts []string
 	data  string
 	done  chan struct{}
+	// dropOnQuit closes the connection on QUIT without replying, after DATA was accepted.
+	dropOnQuit bool
 }
 
 func startFakeSMTP(t *testing.T) *fakeSMTP {
@@ -83,6 +85,12 @@ func (f *fakeSMTP) serve() {
 			f.mu.Unlock()
 			write("250 queued")
 		case upper == "QUIT":
+			f.mu.Lock()
+			drop := f.dropOnQuit
+			f.mu.Unlock()
+			if drop {
+				return
+			}
 			write("221 bye")
 			return
 		default:
@@ -110,6 +118,28 @@ func TestSMTPTransport_Send_DeliversToGivenRecipients(t *testing.T) {
 	assert.Contains(t, srv.data, "Subject: Hello\r\n")
 	assert.Contains(t, srv.data, "To: a@example.com, b@example.com\r\n")
 	assert.Contains(t, srv.data, "line one")
+}
+
+func TestSMTPTransport_Send_QuitFailsAfterDataAccepted_ReturnsNil(t *testing.T) {
+	srv := startFakeSMTP(t)
+	srv.mu.Lock()
+	srv.dropOnQuit = true
+	srv.mu.Unlock()
+	tr := NewSMTPTransport(SMTPConfig{Host: "127.0.0.1", Port: srv.port(), From: "gate@example.com"})
+
+	// The server accepted the message (250 after DATA); a dropped QUIT must not turn
+	// into a delivery error, or the caller would retry and mail it twice.
+	err := tr.Send(context.Background(), []string{"a@example.com"}, "Hello", "body\n")
+	require.NoError(t, err)
+
+	select {
+	case <-srv.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake SMTP server did not finish")
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	assert.Contains(t, srv.data, "Subject: Hello\r\n")
 }
 
 func TestSMTPTransport_Send_NoRecipients_ReturnsError(t *testing.T) {
