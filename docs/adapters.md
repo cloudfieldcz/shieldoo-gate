@@ -359,7 +359,9 @@ The Docker adapter supports pulling from **multiple upstream registries**. The f
 
 ### Push Support (Internal Images)
 
-When `push.enabled: true` is set in config, the Docker adapter supports `docker push` for **internal namespaces** (images whose first path segment does not contain a dot or colon). Push to upstream registry namespaces (e.g. `ghcr.io/...`) is always rejected.
+When `push.enabled: true` is set in config, the Docker adapter supports `docker push` for **internal namespaces** (images whose first path segment does not contain a dot or colon and is not `library`). Push to upstream registry namespaces (e.g. `ghcr.io/...`) and to any name a client resolves to a Docker Hub official image is always rejected (see *Internal namespace detection* below).
+
+**Push refusal.** A push to a name that is not an internal push target is refused at every push entry point — blob upload start (`POST /v2/{name}/blobs/uploads/`, including the monolithic `?digest=` and the cross-repository `?mount=` forms), chunk `PATCH`, upload completion `PUT` and manifest `PUT` — with `403` and the distribution-spec error code `DENIED` (`{"errors":[{"code":"DENIED",...}]}`), before any session, blob or repository row is created. No audit row is written (the refusal is a static name check, like the other push refusals). When push is disabled altogether, every write answers `403` (`push disabled`).
 
 **Push flow:**
 1. Client initiates blob upload (`POST /v2/{name}/blobs/uploads/`) and receives a session UUID. The session is bound to `{name}`: a `PATCH`/`PUT` of that UUID under another repository's URL answers `404`.
@@ -378,8 +380,10 @@ When `push.enabled: true` is set in config, the Docker adapter supports `docker 
 **Internal namespace detection:**
 - Images with a slash where the first segment has no dot/colon are internal (e.g. `myteam/myapp`).
 - **The internal namespace overlaps Docker Hub's `org/` namespace.** `grafana/x` is both a push-allowed internal name and the Docker Hub image `docker.io/grafana/x`. Until something is pushed there, pulls of `grafana/x` go to Docker Hub. Once anything is pushed to `grafana/x` (an upload or a tag), the internal repository **shadows** Docker Hub `grafana/x`: every tag of that name, including ones only Docker Hub has, is answered from the internal store (`404` when not pushed). Use a dedicated internal prefix (e.g. `myteam/...`) that is not a Docker Hub organisation you pull from.
-- Bare names without a slash (e.g. `nginx`) are NOT pushable (they resolve to Docker Hub).
-- Registry-prefixed names (e.g. `ghcr.io/user/app`) are NOT pushable.
+- Bare names without a slash (e.g. `nginx`) are NOT pushable (they resolve to Docker Hub `library/nginx`).
+- **The `library/` namespace is NOT pushable (#421)**, matched case-insensitively and at any depth (`library/nginx`, `Library/nginx`, `library/a/b`). `library/<x>` is Docker Hub's official image `<x>`, so an internal repository there would shadow the official image for every client that uses the explicit `library/<x>` form. A namespace that merely starts with `library` (e.g. `libraryteam/app`) is an ordinary internal namespace.
+- Registry-prefixed names (e.g. `ghcr.io/user/app`, and the Docker Hub aliases `docker.io/...`, `index.docker.io/...`, `registry-1.docker.io/...`) are NOT pushable.
+- **Existing internal `library/` repositories (upgrade, #421).** A gate before #421 accepted pushes to `library/<x>`. Those `docker_repositories`/`docker_tags`/`docker_blob_uploads` rows are kept (no data migration) but are no longer reachable from the proxy: the internal serve path (manifest `GET`/`HEAD`, blob `HEAD`/`GET`, `tags/list`) uses the same push-target check, so every request for `library/<x>` resolves to Docker Hub as a pull-through. The rows stay visible in the admin Docker repositories view as history; to remove them, delete their tags there (or drop the rows in the database), and re-push such images under an internal namespace (e.g. `myteam/<x>`).
 
 **Blob storage:** Pushed blobs and manifests are stored in the configured `cache.backend` (local / S3 / Azure Blob / GCS) under the `docker-push/` key namespace — **not `/tmp`**. Blobs are content-addressed at `docker-push/blobs/{algo}/{hex[:2]}/{hex}`, so the key is the content hash. Path traversal and non-hex digest values are rejected. See [ADR-009](adr/ADR-009-docker-push-durable-storage.md).
 
