@@ -78,7 +78,7 @@ RUN curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - && \
 ARG DOTNET_VERSION=10.0
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        "dotnet-sdk-${DOTNET_VERSION}=10.0.115-0ubuntu1~26.04.*" \
+        "dotnet-sdk-${DOTNET_VERSION}=10.0.116-0ubuntu1~26.04.*" \
     && rm -rf /var/lib/apt/lists/*
 
 # Disable .NET telemetry in test environment
