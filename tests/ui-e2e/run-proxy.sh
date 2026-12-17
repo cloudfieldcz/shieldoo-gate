@@ -8,13 +8,27 @@
 # token, runs only that spec in the pinned Playwright container with
 # SGW_UI_E2E_PROXY set, and tears the stack down (down -v) afterwards.
 #
-# Usage: tests/ui-e2e/run-proxy.sh
+# Usage: tests/ui-e2e/run-proxy.sh [--db sqlite|postgres]
+#   --db postgres layers docker-compose.ui-pg.yml (PostgreSQL instead of SQLite).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 COMPOSE=(--env-file "${SCRIPT_DIR}/gate.env" -f "${REPO_ROOT}/tests/e2e-shell/docker-compose.e2e.yml" -f "${SCRIPT_DIR}/docker-compose.ui.yml")
+DB=sqlite
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --db) DB="${2:-}"; shift 2 ;;
+    --db=*) DB="${1#--db=}"; shift ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+case "$DB" in
+  sqlite) ;;
+  postgres) COMPOSE+=(-f "${SCRIPT_DIR}/docker-compose.ui-pg.yml") ;;
+  *) echo "--db must be sqlite or postgres" >&2; exit 2 ;;
+esac
 GATE_INTERNAL_URL="http://shieldoo-gate:8080"
 GATE_HOST_HEALTH="http://localhost:18080/api/v1/health"
 # Same pinned image as run.sh (amd64 digest); bump both together.
@@ -33,7 +47,7 @@ trap cleanup EXIT
 sed -E 's/(ai-scanner|version-diff): "required"/\1: "best_effort"/' \
   "${REPO_ROOT}/tests/e2e-shell/config.e2e.yaml" > "${REPO_ROOT}/tests/e2e-shell/config.ui.yaml"
 
-echo "=== ui-e2e (proxy): starting a fresh gate with proxy auth ==="
+echo "=== ui-e2e (proxy): starting a fresh gate with proxy auth (db: ${DB}) ==="
 docker compose "${COMPOSE[@]}" down -v --remove-orphans 2>/dev/null || true
 docker compose "${COMPOSE[@]}" build shieldoo-gate
 docker compose "${COMPOSE[@]}" up -d shieldoo-gate

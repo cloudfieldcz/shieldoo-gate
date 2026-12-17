@@ -1,6 +1,6 @@
 # Makefile — Shieldoo Gate
 
-.PHONY: build build-gate build-shdg test test-e2e test-e2e-containerized test-ui test-ui-update test-ui-proxy lint lint-openapi clean proto dev-keycloak-up dev-keycloak-down
+.PHONY: build build-gate build-shdg test test-e2e test-e2e-containerized test-ui test-ui-update test-ui-proxy test-e2e-oidc test-e2e-upgrade lint lint-openapi clean proto dev-keycloak-up dev-keycloak-down
 
 BINARY := shieldoo-gate
 CMD_DIR := ./cmd/shieldoo-gate
@@ -93,8 +93,20 @@ test-ui-update:
 
 # Proxy-backed UI spec (per-project release flow) on its own throwaway gate
 # with proxy auth on; it creates data, so it cannot share test-ui's empty gate.
+# Runs on SQLite and on PostgreSQL (a release 503 only showed on PostgreSQL).
 test-ui-proxy:
-	bash tests/ui-e2e/run-proxy.sh
+	bash tests/ui-e2e/run-proxy.sh --db sqlite
+	bash tests/ui-e2e/run-proxy.sh --db postgres
+
+# Opt-in: OIDC admin session keep-alive (idle TTL) + absolute max lifetime (ADR-024).
+# Own compose project shieldoo-e2e-oidc, no host ports; ~2 min with a cached image.
+test-e2e-oidc:
+	./tests/e2e-shell/oidc/run_oidc.sh
+
+# Release-upgrade E2E (#403): previous release -> this branch on the same DB
+# (PostgreSQL + SQLite). Opt-in; needs docker, curl, jq and network access.
+test-e2e-upgrade:
+	tests/e2e-shell/upgrade/run_upgrade.sh
 
 lint: lint-openapi
 	go vet ./...

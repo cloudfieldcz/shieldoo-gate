@@ -1,0 +1,23 @@
+{
+  "interactiveLogin": false,
+  "httpServer": "NettyWrapper",
+  "tokenCallbacks": [
+    {
+      "issuerId": "default",
+      "tokenExpiry": 3600,
+      "requestMappings": [
+        {
+          "requestParam": "grant_type",
+          "match": "*",
+          "claims": {
+            "sub": "e2e-oidc-admin",
+            "email": "oidc-admin@e2e.test",
+            "email_verified": true,
+            "name": "E2E OIDC Admin",
+            "aud": ["shieldoo-gate"]
+          }
+        }
+      ]
+    }
+  ]
+}

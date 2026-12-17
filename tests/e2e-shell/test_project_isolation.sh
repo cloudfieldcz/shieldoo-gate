@@ -32,16 +32,15 @@
 
 # Typosquat lever: key|url|synthetic artifact id. The pre-scan runs before the
 # upstream fetch and consults the request project's overrides. NuGet ids are
-# case-insensitive: POST /overrides stores the lower-cased name and the
-# override lookup lower-cases the requested id, so the mixed-case
-# 'Newtonsoft.Jsin' request (synthetic row keeps the id as typed) must match
-# an override created from that row.
+# case-insensitive: the adapter canonicalises the id at its boundary (#406),
+# so the mixed-case 'Newtonsoft.Jsin' request writes the synthetic row under
+# the lower-case id and must match an override created from that row.
 _iso_typo_cases() {
     cat <<EOF
 pypi|${E2E_PYPI_URL}/packages/requestes/requestes-1.0.0.tar.gz|pypi:requestes:*
 npm|${E2E_NPM_URL}/lodsah|npm:lodsah:*
 nuget|${E2E_NUGET_URL}/v3/registration/newtonsoft.jsom/index.json|nuget:newtonsoft.jsom:*
-nuget-mixed|${E2E_NUGET_URL}/v3/registration/Newtonsoft.Jsin/index.json|nuget:Newtonsoft.Jsin:*
+nuget-mixed|${E2E_NUGET_URL}/v3/registration/Newtonsoft.Jsin/index.json|nuget:newtonsoft.jsin:*
 maven|${E2E_MAVEN_URL}/com/google/guava/guave/32.0.1-jre/guave-32.0.1-jre.jar|maven:com.google.guava:guave:*
 rubygems|${E2E_RUBYGEMS_URL}/gems/railz-7.1.3.gem|rubygems:railz:*
 gomod|${E2E_GOMOD_URL}/github.com/spf13/vipper/@v/v1.0.0.info|go:github.com/spf13/vipper:*
@@ -478,7 +477,7 @@ test_project_isolation_docker() {
         return
     fi
     local aid
-    aid=$(db_exec "SELECT id FROM artifacts WHERE ecosystem='docker' AND id LIKE 'docker:%distroless_static:${tag}' ORDER BY cached_at DESC LIMIT 1" || true)
+    aid=$(db_exec "SELECT id FROM artifacts WHERE ecosystem='docker' AND id = 'docker:_pull_gcr.io_sdistroless_sstatic:${tag}' ORDER BY cached_at DESC LIMIT 1" || true)
     if [ -z "$aid" ]; then
         log_fail "Docker A/B: no artifacts row for ${image}:${tag}"
         rm -f "$mf"

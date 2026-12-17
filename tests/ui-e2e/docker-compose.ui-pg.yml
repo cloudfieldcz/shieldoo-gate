@@ -1,0 +1,30 @@
+# docker-compose.ui-pg.yml — PostgreSQL overlay for the proxy-backed UI spec
+# (tests/ui-e2e/run-proxy.sh --db postgres, #403).
+#
+# Layered after docker-compose.ui.yml. The SQLite-only run missed a release
+# 503 that only PostgreSQL produced, so `make test-ui-proxy` runs the spec on
+# both backends. TEST-ONLY credentials for an ephemeral container.
+services:
+  postgres:
+    image: postgres:17.4-alpine
+    environment:
+      POSTGRES_DB: shieldoo_ui
+      POSTGRES_USER: shieldoo
+      POSTGRES_PASSWORD: shieldoo_ui_pass
+    # -h 127.0.0.1: the init-time server listens on the Unix socket only.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shieldoo -d shieldoo_ui"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks:
+      - internal-net
+    restart: "no"
+
+  shieldoo-gate:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SGW_DATABASE_BACKEND: "postgres"
+      SGW_DATABASE_POSTGRES_DSN: "postgres://shieldoo:shieldoo_ui_pass@postgres:5432/shieldoo_ui?sslmode=disable&connect_timeout=5"
