@@ -14,6 +14,8 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 )
 
 // Legacy artifact_status rows can carry a NULL quarantine_reason (migration
@@ -70,4 +72,33 @@ func TestGetArtifactStatus_NullReasonPostgres_ReturnsHardQuarantine(t *testing.T
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
 	runNullReasonStatusTest(t, db)
+}
+
+// TestGetArtifactStatus_NullReasonWithProjectAllow_Returns403 pins #418 with
+// an active project ALLOW override: a NULL reason is hard, so the ALLOW that
+// lifts a soft quarantine for project A does not lift it (invariant 1).
+func TestGetArtifactStatus_NullReasonWithProjectAllow_Returns403(t *testing.T) {
+	f := setupGateFixture(t, policy.OverrideKindAllow)
+	require.False(t, adapter.QuarantineBlocks(f.ctxA, f.db, f.eng, f.artifact, quarantined(softMalicious)),
+		"the ALLOW is active: it lifts a soft quarantine for A")
+
+	_, err := f.db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at)
+		VALUES (?, 'QUARANTINED', NULL, ?)`, f.artifact, time.Now().UTC())
+	require.NoError(t, err)
+	st, err := adapter.GetArtifactStatus(f.db, f.artifact)
+	require.NoError(t, err)
+	assert.True(t, adapter.QuarantineBlocks(f.ctxA, f.db, f.eng, f.artifact, st), "ALLOW does not lift a NULL-reason quarantine")
+
+	r := httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(f.ctxA)
+	w := httptest.NewRecorder()
+	adapter.RefuseCachedHit(w, r, f.db, f.eng, f.artifact, st)
+	assert.Equal(t, http.StatusForbidden, w.Code, "cache hit")
+	w = httptest.NewRecorder()
+	assert.True(t, adapter.RefuseHardQuarantine(w, r, f.db, f.artifact))
+	assert.Equal(t, http.StatusForbidden, w.Code, "cache miss")
+
+	var n int
+	require.NoError(t, f.db.Get(&n, `SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND artifact_id = ? AND project_id = ?`,
+		string(model.EventBlocked), f.artifact, project.FromContext(f.ctxA).ID))
+	assert.Equal(t, 2, n, "both refusals audited for project A")
 }

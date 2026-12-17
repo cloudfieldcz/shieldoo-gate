@@ -528,7 +528,7 @@ func WriteAuditLog(db *config.GateDB, entry model.AuditEntry) error {
 	if err != nil {
 		return fmt.Errorf("adapter: writing audit log: %w", err)
 	}
-	if a := globalAlerter.Load(); a != nil {
+	if a := globalAlerter.Load(); a != nil && allowAlert(entry) {
 		(*a).Dispatch(context.Background(), entry)
 	}
 	return nil

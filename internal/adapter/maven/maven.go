@@ -571,7 +571,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	// named in the row's upstream URL. Soft legacy verdicts are ignored; each
 	// file has its own verdict now.
 	legacyGAV := model.MavenID{Ecosystem: eco, GroupID: parsed.groupID, ArtifactID: parsed.artifactID, Version: parsed.version}.GAVID()
-	if adapter.RefuseHardQuarantine(w, r, a.db, legacyGAV) {
+	if adapter.RefuseGAVHardQuarantine(w, r, a.db, legacyGAV, artifactID) {
 		return
 	}
 

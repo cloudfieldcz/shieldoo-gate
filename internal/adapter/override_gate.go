@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -185,9 +186,25 @@ func RefuseCachedHit(w http.ResponseWriter, r *http.Request, db *config.GateDB, 
 // Cache-miss paths call it after the artifact lock and before the upstream
 // download, so a project override never serves a hard-quarantined artifact.
 func RefuseHardQuarantine(w http.ResponseWriter, r *http.Request, db *config.GateDB, artifactID string) bool {
-	status, err := GetArtifactStatus(db, artifactID)
+	return refuseHardQuarantine(w, r, db, artifactID, artifactID, UncachedRefusalHardQuarantine)
+}
+
+// GAVRefusalHardQuarantine is the BLOCKED audit reason of a Maven file
+// refused because its GAV row carries a hard quarantine.
+const GAVRefusalHardQuarantine = "hard quarantine (GAV)"
+
+// RefuseGAVHardQuarantine is RefuseHardQuarantine for a Maven file whose GAV
+// row (gavID) carries the quarantine: the BLOCKED audit row names the
+// requested file (fileID) with reason GAVRefusalHardQuarantine, so filtering
+// the audit log by the file id finds it. It runs on cache hits and misses.
+func RefuseGAVHardQuarantine(w http.ResponseWriter, r *http.Request, db *config.GateDB, gavID, fileID string) bool {
+	return refuseHardQuarantine(w, r, db, gavID, fileID, GAVRefusalHardQuarantine)
+}
+
+func refuseHardQuarantine(w http.ResponseWriter, r *http.Request, db *config.GateDB, statusID, auditID, auditReason string) bool {
+	status, err := GetArtifactStatus(db, statusID)
 	if err != nil {
-		log.Error().Err(err).Str("artifact", artifactID).Msg("failed to check artifact status, refusing to serve")
+		log.Error().Err(err).Str("artifact", statusID).Msg("failed to check artifact status, refusing to serve")
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return true
 	}
@@ -196,16 +213,22 @@ func RefuseHardQuarantine(w http.ResponseWriter, r *http.Request, db *config.Gat
 	}
 	WriteJSONError(w, http.StatusForbidden, ErrorResponse{
 		Error:    "quarantined",
-		Artifact: artifactID,
+		Artifact: statusID,
 		Reason:   status.QuarantineReason,
 	})
-	_ = WriteAuditLogCtx(r.Context(), db, model.AuditEntry{
+	entry := model.AuditEntry{
 		EventType:  model.EventBlocked,
-		ArtifactID: artifactID,
+		ArtifactID: auditID,
 		ClientIP:   r.RemoteAddr,
 		UserAgent:  r.UserAgent(),
-		Reason:     UncachedRefusalHardQuarantine,
-	})
+		Reason:     auditReason,
+	}
+	if auditID != statusID {
+		if b, err := json.Marshal(map[string]string{"quarantined_artifact_id": statusID}); err == nil {
+			entry.MetadataJSON = string(b)
+		}
+	}
+	_ = WriteAuditLogCtx(r.Context(), db, entry)
 	return true
 }
 
