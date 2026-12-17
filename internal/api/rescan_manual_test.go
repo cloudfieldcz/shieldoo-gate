@@ -140,3 +140,21 @@ func TestHandleManualRescan_NoPriorScan_Returns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Empty(t, scans.calls)
 }
+
+// A disabled project gets no scans (#417): 409, no run, no audit row.
+func TestHandleManualRescan_DisabledProject_Returns409(t *testing.T) {
+	scans := &replayScanService{ran: make(chan int64, 1)}
+	srv, db, componentID, _ := manualRescanServer(t, scans)
+	res, err := db.Exec(`INSERT INTO projects (label, created_at, created_via, enabled) VALUES ('off', CURRENT_TIMESTAMP, 'api', FALSE)`)
+	require.NoError(t, err)
+	pid, err := res.LastInsertId()
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE components SET project_id = ? WHERE id = ?`, pid, componentID)
+	require.NoError(t, err)
+
+	rec := postManualRescan(srv, componentID)
+
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Empty(t, scans.calls)
+	assert.Equal(t, 0, countAuditRows(t, db, "rescan_triggered"))
+}

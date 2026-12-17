@@ -2012,7 +2012,9 @@ paths:
             The component's last scan is no longer its newest: a scan is pending or
             running, or an SBOM upload was scanned after the last scan was read.
             Replaying the older SBOM would publish it over the newer scan, so no run
-            is created (#423). Retry once the in-flight scan has finished.
+            is created (#423). Retry once the in-flight scan has finished. Also
+            returned when the component's project is disabled (#417): a disabled
+            project gets no scans; re-enable it first.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }

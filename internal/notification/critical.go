@@ -136,6 +136,7 @@ func (n *CriticalNotifier) pendingRuns(ctx context.Context) ([]pendingRun, error
 		   JOIN components c ON c.id = sr.component_id
 		   JOIN projects p ON p.id = c.project_id
 		  WHERE sr.trigger = 'rescan' AND sr.status = 'done' AND sr.new_critical_count > 0
+		    AND p.enabled = TRUE
 		    AND sr.started_at > ?
 		    AND NOT EXISTS (SELECT 1 FROM scan_run_notifications n WHERE n.scan_run_id = sr.id)
 		  ORDER BY p.id, sr.id`,

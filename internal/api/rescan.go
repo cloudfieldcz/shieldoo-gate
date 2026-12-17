@@ -46,6 +46,16 @@ func (s *Server) handleManualRescan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no prior scan to rescan; upload an SBOM first")
 		return
 	}
+	// A disabled project gets no scans (#417), like SBOM upload.
+	var projectEnabled bool
+	if err := s.db.QueryRowContext(r.Context(), `SELECT enabled FROM projects WHERE id = ?`, comp.ProjectID).Scan(&projectEnabled); err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if !projectEnabled {
+		writeError(w, http.StatusConflict, "project is disabled: re-enable the project before rescanning its components")
+		return
+	}
 	user := auth.UserFromContext(r.Context())
 	byEmail := ""
 	if user != nil {

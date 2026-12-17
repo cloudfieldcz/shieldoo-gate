@@ -206,3 +206,26 @@ func TestManifestRescan_RunOnce_NothingToRescan_HookStillCalled(t *testing.T) {
 
 	assert.Equal(t, 1, calls, "the hook runs after every sweep, also when nothing was rescanned")
 }
+
+// A disabled project gets no exceptions and no scans: its components drop out
+// of the sweep.
+func TestManifestRescan_RunOnce_DisabledProject_ComponentSkipped(t *testing.T) {
+	db := reaperTestDB(t)
+	res, err := db.Exec(`INSERT INTO projects (label, created_at, created_via, enabled) VALUES ('off', CURRENT_TIMESTAMP, 'api', FALSE)`)
+	require.NoError(t, err)
+	offID, err := res.LastInsertId()
+	require.NoError(t, err)
+	on := seedReaperComponent(t, db, "on")
+	res, err = db.Exec(`INSERT INTO components (project_id, name, ecosystem, enabled, last_scan_id) VALUES (?, 'off', 'oci', 1, 1)`, offID)
+	require.NoError(t, err)
+	_, err = res.LastInsertId()
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE components SET last_scan_id = 1 WHERE id = ?`, on)
+	require.NoError(t, err)
+
+	var events []string
+	svc := &orderingScanService{events: &events}
+	scheduler.NewManifestRescanScheduler(scheduler.ManifestRescanConfig{}, db, nil, svc).RunOnce(context.Background())
+
+	assert.Equal(t, []string{"run"}, events, "only the enabled project's component is rescanned")
+}
