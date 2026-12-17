@@ -34,13 +34,13 @@ test_vuln_scan_pypi() {
     local upload_resp
     upload_resp=$(curl -sf -X POST "$upload_url" "${bearer[@]}" \
         -H "Content-Type: application/vnd.cyclonedx+json" \
-        --data-binary "@${fixture}")
+        --data-binary "@${fixture}") || true
     if [ -z "$upload_resp" ]; then
         log_fail "Vuln-scan pypi: upload failed (empty body)"
         return
     fi
     local scan_run_id
-    scan_run_id=$(echo "$upload_resp" | jq -r '.scan_run_id // empty')
+    scan_run_id=$(echo "$upload_resp" | jq -r '.scan_run_id // empty' 2>/dev/null) || scan_run_id=""
     if [ -z "$scan_run_id" ]; then
         log_fail "Vuln-scan pypi: no scan_run_id in response"
         return
@@ -53,7 +53,7 @@ test_vuln_scan_pypi() {
     for i in {1..30}; do
         sleep 1
         status=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${scan_run_id}" \
-            "${bearer[@]}" | jq -r '.status // "unknown"')
+            "${bearer[@]}" | jq -r '.status // "unknown"' 2>/dev/null) || status="unknown"
         case "$status" in
             done|failed) break ;;
         esac
@@ -67,8 +67,12 @@ test_vuln_scan_pypi() {
     # Findings should be non-empty for requests==2.10.0 (CVE-2018-18074 etc.).
     local findings
     findings=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${scan_run_id}/findings" \
-        "${bearer[@]}" | jq '.items | length')
-    if [ "${findings:-0}" -gt 0 ]; then
+        "${bearer[@]}" | jq '.items | length' 2>/dev/null) || findings=""
+    if [ -z "$findings" ]; then
+        log_fail "Vuln-scan pypi: findings list unreadable"
+        return
+    fi
+    if [ "$findings" -gt 0 ]; then
         log_pass "Vuln-scan pypi: ${findings} findings reported (>0 expected)"
     else
         # OSV cache outage / network blip — degrade to warn rather than fail.

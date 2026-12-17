@@ -12,6 +12,8 @@
 #   - once expires_at passes, every request gets 401 and the row is deleted
 #   - after created_at+max, refresh cannot revive the session
 #   - logout deletes the row server-side; the old cookie is dead
+#   - an operator session mints, uses and revokes PATs (api-keys routes need
+#     OIDC + proxy_auth); global-token use writes super_token_used audit rows
 #
 # Timing: TTL=10s, MAX=30s (config.oidc.yaml). Each "still alive" check runs at
 # least ~1.5s before the computed expiry, each "dead" check ~2s after it.
@@ -23,6 +25,8 @@ TTL=10
 MAX=30
 DB=/gate-data/gate.db
 ADMIN_READ="$GATE/api/v1/stats/summary"
+PROXY="http://gate:5000/simple/six/"
+GLOBAL_TOKEN="${SGW_PROXY_TOKEN:?SGW_PROXY_TOKEN must be set (docker-compose.oidc.yml)}"
 CSRF_H="X-Shieldoo-CSRF: 1"
 WORK=$(mktemp -d)
 
@@ -170,6 +174,60 @@ check_eq "session row deleted on logout" "0" "$(row_count "$SID3")"
 check_eq "old cookie after logout -> 401 (admin read)" "401" "$(api "$SID3")"
 check_eq "old cookie after logout -> 401 (refresh)" "401" "$(refresh "$SID3")"
 check_eq "old cookie after logout -> 401 (userinfo)" "401" "$(api "$SID3" "$GATE/auth/userinfo")"
+
+# ---------------------------------------------------------------------------
+section "4. PATs minted by an operator session (proxy_auth + OIDC)"
+# --max-time: a slow pypi.org must not eat the 10s idle TTL of the session below.
+code() { curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$@"; }
+super_count() { sql "SELECT COUNT(*) FROM audit_log WHERE event_type = 'super_token_used';"; }
+SID4=$(login s4)
+SU_PRE=$(super_count)
+if [ -n "$SID4" ]; then pass "operator login for the PAT flow"; else fail "operator login for the PAT flow"; fi
+check_eq "proxy without credentials -> 401" "401" "$(code "$PROXY")"
+check_eq "create PAT without CSRF header -> 403" "403" \
+    "$(code -X POST -H "Cookie: shieldoo_session=$SID4" -H 'Content-Type: application/json' \
+        -d '{"name":"e2e-no-csrf"}' "$GATE/api/v1/api-keys")"
+PAT_RESP=$(curl -sS -w '\n%{http_code}' -X POST -H "$CSRF_H" -H "Cookie: shieldoo_session=$SID4" \
+    -H 'Content-Type: application/json' -d '{"name":"e2e-oidc-pat"}' "$GATE/api/v1/api-keys")
+check_eq "operator session creates a PAT -> 201" "201" "$(echo "$PAT_RESP" | tail -1)"
+PAT=$(echo "$PAT_RESP" | sed '$d' | jq -r '.token // empty' 2>/dev/null)
+PAT_ID=$(echo "$PAT_RESP" | sed '$d' | jq -r '.id // empty' 2>/dev/null)
+check_eq "new PAT defaults to proxy:fetch and records the owner" "proxy:fetch|oidc-admin@e2e.test" \
+    "$(echo "$PAT_RESP" | sed '$d' | jq -r '(.scopes | join(",")) + "|" + .owner_email' 2>/dev/null)"
+if [ -n "$PAT" ]; then pass "create response carries the PAT"; else fail "create response carries the PAT"; fi
+PAT_SHA=$(printf %s "$PAT" | sha256sum | cut -d' ' -f1)
+check_eq "PAT row stores sha256(PAT)" "1" \
+    "$(sql "SELECT COUNT(*) FROM api_keys WHERE id = ${PAT_ID:-0} AND key_hash = '$PAT_SHA';")"
+check_eq "PAT row does not store the plaintext" "0" \
+    "$(sql "SELECT COUNT(*) FROM api_keys WHERE key_hash = '$PAT';")"
+check_eq "refresh the operator session before the upstream fetch -> 200" "200" "$(refresh "$SID4")"
+check_eq "PAT on the PyPI proxy -> 200" "200" "$(code -u "e2e:$PAT" "$PROXY")"
+check_eq "proxy:fetch PAT as Bearer on an admin read -> 403" "403" \
+    "$(code -H "Authorization: Bearer $PAT" "$ADMIN_READ")"
+check_eq "proxy:fetch PAT cannot mint keys -> 403" "403" \
+    "$(code -X POST -H "Authorization: Bearer $PAT" -H 'Content-Type: application/json' \
+        -d '{"name":"e2e-escalate"}' "$GATE/api/v1/api-keys")"
+# Slide the 10s idle TTL again after the upstream fetch.
+check_eq "refresh the operator session before the revoke -> 200" "200" "$(refresh "$SID4")"
+check_eq "PAT is listed for the operator" "1" \
+    "$(curl -sS -H "Cookie: shieldoo_session=$SID4" "$GATE/api/v1/api-keys" \
+        | jq "[.[] | select(.id == ${PAT_ID:-0})] | length" 2>/dev/null)"
+check_eq "operator revokes the PAT -> 204" "204" \
+    "$(code -X DELETE -H "$CSRF_H" -H "Cookie: shieldoo_session=$SID4" "$GATE/api/v1/api-keys/${PAT_ID:-0}")"
+check_eq "revoked PAT on the proxy -> 401" "401" "$(code -u "e2e:$PAT" "$PROXY")"
+check_eq "revoked PAT as Bearer on an admin read -> 401" "401" \
+    "$(code -H "Authorization: Bearer $PAT" "$ADMIN_READ")"
+
+# Security invariant 6: every global-token authentication writes super_token_used.
+SU0=$(super_count)
+check_eq "PAT and session use wrote no super_token_used row" "$SU_PRE" "$SU0"
+check_eq "global token on the PyPI proxy (Basic) -> 200" "200" "$(code -u "ci-bot:$GLOBAL_TOKEN" "$PROXY")"
+SU1=$(super_count)
+check_eq "Basic global-token use wrote one super_token_used row" "1" "$((SU1 - SU0))"
+check_eq "global token as Bearer on an admin read -> 200" "200" \
+    "$(code -H "Authorization: Bearer $GLOBAL_TOKEN" "$ADMIN_READ")"
+SU2=$(super_count)
+check_eq "Bearer global-token use wrote one super_token_used row" "1" "$((SU2 - SU1))"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
