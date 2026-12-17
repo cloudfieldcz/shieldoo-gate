@@ -167,7 +167,9 @@ not be overwritten by a later scan.
 
 A soft license quarantine is also served to a project whose own license policy allows the
 license. That is not an exception to the invariant: license policy is per project by
-design (ADR-008), and the global verdict is only the default.
+design (ADR-008), and the global verdict is only the default. This holds only when the
+artifact's license metadata was evaluated: without license metadata the soft license
+quarantine blocks every project that holds no ALLOW override.
 
 Why this is safe:
 
@@ -204,10 +206,11 @@ bind each API key to its allowed projects and reject other labels at the auth mi
   internal-manifest and pushed-layer serve paths run the same per-project gates as a
   pull-through cache hit (`QuarantineBlocks`, scan-pending refusal, DENY override, project
   license policy), on `HEAD` and `GET` (#397).
-- Quarantines written before ADR-023 carry no soft marker, so they count as hard: they
-  cannot be released and need a delete and a fresh fetch. The override-replication
-  migration (041) is the place to re-mark old scanner and license quarantines as soft if
-  needed.
+- Quarantines written before ADR-023 carry no soft marker. Migration
+  `044_mark_soft_quarantines` re-marks old scanner, license and typosquat quarantines as
+  soft. Integrity, tag mutability, sandbox, manual and threat-feed quarantines, and rows
+  with an empty or NULL reason, stay hard: they cannot be released and need a delete and
+  a fresh fetch (see [policy.md](../policy.md#upgrading-to-adr-023)).
 - The shared verdict and the request verdict share one scanner evaluation, but the
   license policy runs twice (global and project) on a fresh scan with a project.
 
