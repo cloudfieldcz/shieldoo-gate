@@ -129,7 +129,8 @@ func (s *Server) handleListOverrides(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	items := make([]overrideListRow, 0, perPage)
+	// No capacity hint from perPage: append grows to at most maxPerPage rows.
+	items := []overrideListRow{}
 	for rows.Next() {
 		var row overrideListRow
 		if err := rows.StructScan(&row); err != nil {
@@ -169,13 +170,29 @@ func overrideAuthor(r *http.Request) string {
 	return "api"
 }
 
+// maxOverrideBodyBytes caps the JSON body of the override endpoints. A real
+// body is well under 1 KiB; the cap keeps a huge reason string from being
+// read into memory.
+const maxOverrideBodyBytes = 64 << 10
+
+// writeOverrideBodyError answers a body decode error: 413 when the body is
+// over maxOverrideBodyBytes, 400 otherwise.
+func writeOverrideBodyError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid JSON body")
+}
+
 // handleCreateOverride handles POST /api/v1/overrides. The body must name a
 // project (ADR-023). The override applies only to that project and does not
 // change the shared artifact_status.
 func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	var req createOverrideRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxOverrideBodyBytes)).Decode(&req); err != nil {
+		writeOverrideBodyError(w, err)
 		return
 	}
 	if req.Kind == "" {
@@ -367,8 +384,8 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	// Decode whenever there is a body (a chunked request has ContentLength
 	// -1); an empty body is io.EOF and keeps the defaults.
 	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid JSON body")
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxOverrideBodyBytes)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeOverrideBodyError(w, err)
 			return
 		}
 	}

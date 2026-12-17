@@ -51,3 +51,9 @@ func TestIsUnknownSeverity_OSVPlaceholders_Recognised(t *testing.T) {
 		assert.True(t, isUnknownSeverity(&ScanFinding{Severity: "INFO", Summary: summary}), summary)
 	}
 }
+
+func TestUnionSorted_BothEmpty_ReturnsEmptyNonNil(t *testing.T) {
+	got := unionSorted(nil, nil)
+	assert.NotNil(t, got)
+	assert.Empty(t, got)
+}

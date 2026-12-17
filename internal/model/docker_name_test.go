@@ -79,3 +79,21 @@ func TestParseDockerSafeName_LegacyOrMalformed_NotOK(t *testing.T) {
 		assert.False(t, ok, s)
 	}
 }
+
+func TestDockerUnescape_HexOutsideUnicode_NotOK(t *testing.T) {
+	// "_h" + 6 hex digits can spell up to 0xffffff, past utf8.MaxRune; such
+	// values and surrogates are not runes and must be rejected outright, not
+	// decoded to U+FFFD.
+	for _, s := range []string{"_h110000", "_hffffff", "_h00d800", "_h00dfff", "_h+00041"} {
+		_, ok := dockerUnescape(s)
+		assert.False(t, ok, s)
+	}
+	got, ok := dockerUnescape("_h10ffff")
+	assert.True(t, ok)
+	assert.Equal(t, "\U0010ffff", got)
+}
+
+func TestParseDockerSafeName_HexAboveMaxRune_NotOK(t *testing.T) {
+	_, _, ok := ParseDockerSafeName("_push_a_hffffff")
+	assert.False(t, ok)
+}

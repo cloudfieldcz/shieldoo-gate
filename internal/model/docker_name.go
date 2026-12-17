@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // DockerInternalSafeNamePrefix starts the safe name of every internal (pushed)
@@ -81,8 +82,12 @@ func dockerUnescape(s string) (string, bool) {
 			if i+6 >= len(s) {
 				return "", false
 			}
-			r, err := strconv.ParseUint(s[i+1:i+7], 16, 32)
-			if err != nil {
+			// 6 hex digits reach 0xffffff, past utf8.MaxRune: parse into
+			// 24 bits (fits int32) and reject anything that is not a
+			// valid rune (above U+10FFFF or a surrogate) instead of
+			// letting WriteRune turn it into U+FFFD.
+			r, err := strconv.ParseUint(s[i+1:i+7], 16, 24)
+			if err != nil || !utf8.ValidRune(rune(r)) {
 				return "", false
 			}
 			b.WriteRune(rune(r))

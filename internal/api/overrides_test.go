@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,3 +122,52 @@ func TestHandleRevokeOverride_AlreadyRevoked_Returns409(t *testing.T) {
 
 // Ensure Server is exported (compile-time check).
 var _ = (*api.Server)(nil)
+
+func TestHandleListOverrides_PerPageAboveMax_ClampedToDefault(t *testing.T) {
+	srv, _ := newTestServer(t)
+	router := srv.Routes()
+	for _, pp := range []string{"201", "2147483648", "99999999999999999999"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/overrides?per_page="+pp, nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, pp)
+
+		var resp struct {
+			Data    []any `json:"data"`
+			PerPage int   `json:"per_page"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, 50, resp.PerPage, pp)
+		assert.NotNil(t, resp.Data, pp)
+	}
+}
+
+func TestHandleCreateOverride_OversizedBody_Returns413(t *testing.T) {
+	srv, db := newTestServer(t)
+	router := srv.Routes()
+	pid := insertProjectRow(t, db, "team-a")
+
+	reason := strings.Repeat("x", 2<<20)
+	body := fmt.Sprintf(`{"project_id":%d,"ecosystem":"pypi","name":"requests","version":"1","scope":"version","reason":%q}`, pid, reason)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/overrides", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+}
+
+func TestHandleCreateArtifactOverride_OversizedBody_Returns413(t *testing.T) {
+	srv, db := newTestServer(t)
+	router := srv.Routes()
+	pid := insertProjectRow(t, db, "team-a")
+
+	reason := strings.Repeat("x", 2<<20)
+	body := fmt.Sprintf(`{"project_id":%d,"reason":%q}`, pid, reason)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/pypi:requests:1/override", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+}

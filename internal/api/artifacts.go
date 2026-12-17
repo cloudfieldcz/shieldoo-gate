@@ -141,14 +141,19 @@ type paginatedResponse struct {
 	Total   int `json:"total"`
 }
 
+const (
+	defaultPerPage = 50
+	maxPerPage     = 200
+)
+
 func parsePagination(q url.Values) (page, perPage int) {
 	page, _ = strconv.Atoi(q.Get("page"))
 	if page < 1 {
 		page = 1
 	}
 	perPage, _ = strconv.Atoi(q.Get("per_page"))
-	if perPage < 1 || perPage > 200 {
-		perPage = 50
+	if perPage < 1 || perPage > maxPerPage {
+		perPage = defaultPerPage
 	}
 	return page, perPage
 }
@@ -273,7 +278,8 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	items := make([]artifactResponse, 0, perPage)
+	// No capacity hint from perPage: append grows to at most maxPerPage rows.
+	items := []artifactResponse{}
 	for rows.Next() {
 		var row artifactDBRow
 		if err := rows.StructScan(&row); err != nil {
