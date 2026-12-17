@@ -150,6 +150,15 @@ func TestCreateProjectOverride_ExpiredUnrevoked_Postgres_RevokesAndCreates(t *te
 	var revoked bool
 	require.NoError(t, db.QueryRow(`SELECT revoked FROM policy_overrides WHERE id = ?`, expiredID).Scan(&revoked))
 	assert.True(t, revoked)
+	assert.Contains(t, resp.Body.String(), `"created":true`)
+
+	// A repeat returns the existing row (created=false) on PostgreSQL too.
+	resp = doJSON(t, srv, http.MethodPost, "/api/v1/overrides", map[string]any{
+		"project_id": pid, "ecosystem": "nuget", "name": "Newtonsoft.Json", "version": "13.0.1", "scope": "version", "kind": "deny", "reason": "again",
+	})
+	require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+	assert.Contains(t, resp.Body.String(), `"created":false`)
+	assert.Contains(t, resp.Body.String(), `"reason":"renewed"`)
 }
 
 func TestHandleCreateOverride_ExpiredUnrevoked_CreatesFreshRow(t *testing.T) {
