@@ -74,6 +74,10 @@ is what makes the notifier idempotent:
   cycle. The error is logged at `ERROR`. This includes a send aborted by shutdown
   (`context.Canceled`): the release runs on a context detached from the cycle's
   cancellation (5 s timeout), so the claim does not outlive the aborted send.
+- If the claim itself fails (for example a shutdown cancels the `INSERT`), the release
+  also covers the run being claimed. The driver can report the cancellation after the
+  server has already committed the row, and an orphaned claim would mean the run is never
+  mailed. Deleting a row that does not exist is a no-op.
 - A message counts as sent once the SMTP server accepts it (the `250` reply after
   `DATA`). A failure of the closing `QUIT` is logged at `DEBUG` and ignored, so a dropped
   connection after acceptance does not release the claim and mail the same findings twice.

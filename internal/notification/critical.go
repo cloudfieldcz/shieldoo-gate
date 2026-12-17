@@ -62,6 +62,8 @@ type CriticalNotifier struct {
 	recipients *RecipientStore
 	mailer     Mailer
 	audit      AuditWriter
+	// claimFn replaces claim in notifyProject; nil means claim. Test seam only.
+	claimFn func(ctx context.Context, runID int64) (bool, error)
 }
 
 // NewCriticalNotifier constructs a CriticalNotifier.
@@ -153,11 +155,19 @@ func (n *CriticalNotifier) pendingRuns(ctx context.Context) ([]pendingRun, error
 func (n *CriticalNotifier) notifyProject(ctx context.Context, runs []pendingRun) error {
 	projectID, label := runs[0].ProjectID, runs[0].ProjectLabel
 
+	claim := n.claim
+	if n.claimFn != nil {
+		claim = n.claimFn
+	}
 	claimed := make([]pendingRun, 0, len(runs))
 	for _, r := range runs {
-		ok, err := n.claim(ctx, r.RunID)
+		ok, err := claim(ctx, r.RunID)
 		if err != nil {
-			n.release(ctx, claimed)
+			// The INSERT may have committed even though the call failed: lib/pq cancels
+			// asynchronously, so a cancellation can arrive after the server's commit.
+			// Release r too, or the run stays claimed and is never mailed. If the row is
+			// not there, the DELETE does nothing.
+			n.release(ctx, append(claimed, r))
 			return err
 		}
 		if ok {

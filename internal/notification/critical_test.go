@@ -472,3 +472,32 @@ func TestCriticalNotifier_RunCycle_DisabledProject_NotNotified(t *testing.T) {
 	require.NoError(t, h.n.RunCycle(context.Background()))
 	assert.Empty(t, h.mailer.sent)
 }
+
+func TestCriticalNotifier_RunCycle_ClaimFailsAfterCommit_ReleasesClaim(t *testing.T) {
+	h := newHarness(t)
+	p := seedProject(t, h.db, "shop")
+	h.setRecipients(t, p, "ops@example.com")
+	c := seedComponent(t, h.db, p, "api")
+	seedRun(t, h.db, c, "upload", 0)
+	seedRun(t, h.db, c, "rescan", 1, finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"})
+
+	// Shutdown lands during the claim INSERT: the row commits on the server, but the
+	// driver reports the cancellation to the caller.
+	ctx, cancel := context.WithCancel(context.Background())
+	h.n.claimFn = func(_ context.Context, runID int64) (bool, error) {
+		_, err := h.n.claim(context.Background(), runID)
+		require.NoError(t, err)
+		cancel()
+		return false, context.Canceled
+	}
+	require.ErrorIs(t, h.n.RunCycle(ctx), context.Canceled)
+	assert.Empty(t, h.mailer.sent)
+
+	var claims int
+	require.NoError(t, h.db.Get(&claims, `SELECT COUNT(*) FROM scan_run_notifications`))
+	assert.Zero(t, claims, "a claim whose INSERT may have committed must be released")
+
+	h.n.claimFn = nil
+	require.NoError(t, h.n.RunCycle(context.Background()))
+	assert.Len(t, h.mailer.sent, 1)
+}
