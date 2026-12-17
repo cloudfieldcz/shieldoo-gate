@@ -136,3 +136,23 @@ func TestDockerServe_LegacyInternalLibraryRepo_ResolvesUpstream(t *testing.T) {
 		assert.Equal(t, p.upstream, (*seen)[0].path)
 	}
 }
+
+// With push disabled every write answers the distribution-spec DENIED error,
+// so `docker push` shows a readable message.
+func TestDockerPush_PushDisabled_Denied(t *testing.T) {
+	a, _, seen := setupTagListAdapter(t, false, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	for _, c := range []struct{ method, path string }{
+		{http.MethodPost, "/v2/myteam/app/blobs/uploads/"},
+		{http.MethodPatch, "/v2/myteam/app/blobs/uploads/some-uuid"},
+		{http.MethodPut, "/v2/myteam/app/manifests/latest"},
+	} {
+		req := httptest.NewRequest(c.method, c.path, strings.NewReader("x"))
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, req)
+		assertDenied(t, w, c.method+" "+c.path)
+		assert.Contains(t, w.Body.String(), "push is not enabled", c.method+" "+c.path)
+	}
+	assert.Empty(t, *seen)
+}

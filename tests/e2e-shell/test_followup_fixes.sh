@@ -1045,19 +1045,29 @@ test_followup_docker_push_scope() {
     # gate): HEAD ${hw}:latest is Docker Hub's image.
     code=$(_fu_manifest "" HEAD "$hw" latest | cut -d'|' -f1)
     case "$code" in
-        000|502|504) log_skip "Docker push scope: HEAD ${hw}:latest returned ${code} (Docker Hub unreachable)" ;;
+        000|429|502|504) log_skip "Docker push scope: HEAD ${hw}:latest returned ${code} (Docker Hub unreachable or rate-limited)" ;;
         *) assert_eq "Docker push scope: HEAD ${hw}:latest is Docker Hub's image (200)" "200" "$code" ;;
     esac
 
     # Fall-through: a pushed internal repository whose name also exists on
-    # Docker Hub (docker/whalesay has a 'latest' tag upstream) answers every
-    # reference itself, so a 200 for 'latest' would be a fall-through. Pushing
-    # here shadows docker/whalesay for the rest of the pass (documented
+    # Docker Hub (docker/getting-started has a v2/OCI 'latest' upstream) answers
+    # every reference itself, so a 200 for 'latest' would be a fall-through.
+    # Precondition: before the push, HEAD latest MUST be 200 from Docker Hub,
+    # otherwise the 404 assertions below would pass vacuously. Pushing here
+    # shadows docker/getting-started for the rest of the pass (documented
     # org-namespace overlap); no other suite pulls it.
-    local fw="docker/whalesay" fwtag="fu-${run}" pr up
+    local fw="docker/getting-started" fwtag="fu-${run}" pr up
     up=$(_fu_manifest "" HEAD "$fw" latest | cut -d'|' -f1)
-    log_info "Docker push scope: HEAD ${fw}:latest before the push returned ${up} (200 = real upstream name)"
-    pr=$(_fu_push_image "$fw" "$fwtag" "${run}-whalesay")
+    case "$up" in
+        200) : ;;
+        000|429|502|504)
+            log_skip "Docker push scope: HEAD ${fw}:latest before the push returned ${up} (Docker Hub unreachable or rate-limited); fall-through case skipped"
+            return 0 ;;
+        *)
+            log_fail "Docker push scope: HEAD ${fw}:latest before the push returned ${up}, expected 200 from Docker Hub (precondition of the fall-through check)"
+            return 0 ;;
+    esac
+    pr=$(_fu_push_image "$fw" "$fwtag" "${run}-getting-started")
     if ! _fu_push_ok "Docker push scope: push to ${fw}" "${pr%% *}"; then
         return 0
     fi
