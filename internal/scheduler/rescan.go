@@ -154,6 +154,8 @@ const maxCycleBatches = 5
 // after the last ID of the previous batch: a row that stays PENDING_SCAN
 // after its attempt (scan error, cache miss, retry later) neither repeats
 // within the cycle nor hides the rows after it.
+// A cancelled ctx (Stop) ends the cycle before the next row and the next
+// batch; a cache read, scan or policy evaluation it cuts off writes nothing.
 func (s *RescanScheduler) runCycle(ctx context.Context) {
 	total := 0
 	afterID := ""
@@ -250,6 +252,12 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 			s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
 			return
 		}
+		// A remote backend (S3, Azure Blob, GCS) answers a cancelled read
+		// with the context error. A shutdown is not a storage outage.
+		if ctx.Err() != nil {
+			log.Info().Str("artifact", art.ID).Msg("rescan scheduler: cancelled during cache read, leaving the row pending")
+			return
+		}
 		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: cache get error, skipping")
 		s.auditFirstFailure(ctx, art, "cache", err)
 		s.recordFailure(art)
@@ -292,6 +300,15 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 		exclude = append(exclude, "ai-scanner")
 	}
 	scanReport, scanErr := s.scanEngine.ScanAll(ctx, scanArtifact, exclude...)
+	// A cancel (scheduler Stop) cuts the scan off: the scanners that did not
+	// finish report the context error, and a best-effort one would fail open
+	// to CLEAN. A shutdown is not a scanner outage and not a verdict, so
+	// write nothing: the row stays PENDING_SCAN with its attempt count, and
+	// the next cycle scans it again.
+	if ctx.Err() != nil {
+		log.Info().Str("artifact", art.ID).Msg("rescan scheduler: cancelled during scan, leaving the row pending")
+		return
+	}
 	if scanErr != nil {
 		log.Error().Err(scanErr).Str("artifact", art.ID).Msg("rescan scheduler: scan error, preserving current status")
 		s.auditFirstFailure(ctx, art, scanner.EngineScannerName, scanErr)
@@ -319,6 +336,13 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 
 	// 4. Policy evaluation (only when scan succeeded).
 	decision := s.policyEngine.EvaluateReport(ctx, scanArtifact, scanReport)
+	// A cancel during evaluation cuts off its ctx-bound lookups (overrides,
+	// license policy, AI triage), and a cut-off lookup maps to allow or
+	// quarantine. Write nothing; the next cycle evaluates the row again.
+	if ctx.Err() != nil {
+		log.Info().Str("artifact", art.ID).Msg("rescan scheduler: cancelled during policy evaluation, leaving the row pending")
+		return
+	}
 
 	log.Info().
 		Str("artifact", art.ID).

@@ -5,10 +5,12 @@
 test_version_diff() {
     log_section "Version Diff Analysis Tests"
 
-    # Without the AI bridge, version-diff (required in config.e2e.yaml) answers
-    # UNKNOWN for every artifact that has a cached earlier version, and the gate
-    # must fail closed (503). The Makefile enables AI only in pass 4; earlier
-    # suites (test_pypi) cache six 1.17.0, so six 1.16.0 has a baseline here.
+    # Without AI the bridge answers UNKNOWN for every artifact that has a
+    # cached earlier version. config-init (docker-compose.e2e.yml) then runs
+    # the gate with version-diff best_effort, so the scanner error fails open
+    # and the artifact is served. With AI on, version-diff is required as in
+    # PROD. Earlier suites (test_pypi) cache six 1.17.0, so six 1.16.0 has a
+    # baseline here.
     if [ "${AI_SCANNER_ENABLED:-false}" != "true" ]; then
         local cached_six wheel_path status
         cached_six=$(api_jq "/api/v1/artifacts?ecosystem=pypi&per_page=200" \
@@ -25,8 +27,8 @@ test_version_diff() {
         fi
         case "$wheel_path" in http*) ;; *) wheel_path="${E2E_PYPI_URL}${wheel_path}" ;; esac
         status=$(curl -s -o /dev/null -w "%{http_code}" "${E2E_CURL_AUTH[@]}" "$wheel_path")
-        assert_eq "VersionDiff: AI disabled, required version-diff with a baseline fails closed (HTTP 503)" \
-            "503" "$status"
+        assert_eq "VersionDiff: AI disabled, best_effort version-diff with a baseline fails open (HTTP 200)" \
+            "200" "$status"
         log_skip "VersionDiff: LLM diff path needs the AI scanner (AI_SCANNER_ENABLED=true, pass 4)"
         return
     fi

@@ -137,6 +137,9 @@ scanners:
     # unless tests/e2e-shell/.env enables it). A required scanner that is not
     # registered stops the gate at startup, so listing it here would make the
     # whole suite depend on Azure OpenAI credentials.
+    # version-diff is required with AI on (mirrors PROD). Without AI the
+    # config-init service (docker-compose.e2e.yml) mounts a copy with it
+    # downgraded to best_effort; see the version_diff block below.
     version-diff: "required"
     builtin-reputation: "required"
   guarddog:
@@ -179,13 +182,15 @@ scanners:
   # against the most recent CLEAN/SUSPICIOUS cached version through the Python
   # scanner-bridge. The bridge needs AI_SCANNER_ENABLED=true (pass 4 sets it
   # via tests/e2e-shell/.env). Without AI the bridge answers UNKNOWN ("AI
-  # scanner not enabled"), which is a scanner error, NOT fail-open: version-diff
-  # is `required` above, so any artifact that has an older cached version to
-  # diff against fails closed per policy.on_scan_error. A first version (no
-  # baseline) never reaches the bridge and is unaffected. Criticality is a
-  # map keyed by scanner name and cannot be overridden per pass from env, so
-  # it stays `required` in every pass. `mode: shadow` means a successful
-  # verdict never escalates to policy.
+  # scanner not enabled"), which is a scanner error. A required version-diff
+  # would then fail closed (503) on every artifact that has an older cached
+  # version to diff against, in suites that do not test version-diff at all.
+  # Criticality is a map keyed by scanner name and has no env override, so
+  # the config-init service in docker-compose.e2e.yml derives the gate config:
+  # this file unchanged when AI_SCANNER_ENABLED=true, else a copy with
+  # version-diff set to best_effort. A first version (no baseline) never
+  # reaches the bridge either way. `mode: shadow` means a successful verdict
+  # never escalates to policy.
   version_diff:
     enabled: true
     mode: "shadow"
