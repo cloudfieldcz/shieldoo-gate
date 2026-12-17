@@ -301,39 +301,40 @@ The order does not matter: if B pulls first, B gets 403, then A gets 200. Docker
   
   These stay hard: `INTEGRITY VIOLATION…`, `tag mutability detected…`, `sandbox behavioral analysis…`, `manual quarantine…`, `threat feed:…`, an empty or NULL reason (legacy manual quarantine), and any artifact with a MALICIOUS result from `builtin-threat-feed` or `hash-verifier`. An artifact whose latest `QUARANTINED` audit event is `manual quarantine via API` also stays hard, whatever its `quarantine_reason` says: before ADR-023 the manual quarantine endpoint kept the previous (scanner) reason in `artifact_status`. If a scanner or rescan quarantine event follows the manual one, the current reason belongs to that event and is marked as usual. Rows that already carry the marker are skipped, so the migration is safe to re-run.
 - **Global overrides.** Rows with `project_id IS NULL` stop matching; the override-replication migration copies them into every project.
-- **Check before upgrading.** Migration 041 copies every active ALLOW override (global or from any project) into every project (Variant A), and 044 marks scanner, license and typosquat quarantines soft. Together they mean: a `QUARANTINED` artifact with an active ALLOW override anywhere is served to **every** project after the upgrade, unless a project holds a DENY override or the quarantine stays hard (see the list above). Run this on the old release to list those artifacts and revoke the overrides you do not want spread:
-
-  SQLite:
-
-  ```sql
-  SELECT a.id AS artifact_id, s.quarantine_reason,
-         o.id AS override_id, o.project_id, o.scope, o.reason, o.created_by, o.expires_at
-    FROM artifact_status s
-    JOIN artifacts a        ON a.id = s.artifact_id
-    JOIN policy_overrides o ON o.ecosystem = a.ecosystem AND o.name = a.name
-   WHERE s.status = 'QUARANTINED'
-     AND o.kind = 'allow' AND o.revoked = 0
-     AND (o.expires_at IS NULL OR o.expires_at > CURRENT_TIMESTAMP)
-     AND (o.scope = 'package' OR (o.scope = 'version' AND o.version = a.version))
-   ORDER BY a.id, o.id;
-  ```
-
-  PostgreSQL:
+- **Dormant legacy overrides wake up (migration 025).** Older releases stored an override name as typed and compared it exactly. A PyPI override on `Foo_Bar` or `foo.bar` never matched the artifact `foo-bar` (artifact names are PEP 503 canonical since data migration 024). A NuGet override on `Newtonsoft.Json` never matched the lowercase request `newtonsoft.json`. Data migration `025_override_canonical_names` rewrites these names to the canonical form (PEP 503 for PyPI, lowercase for NuGet; also `pypi__<index>` and `nuget__<index>`). Lookups now canonicalise too. Such an override therefore **starts to apply** after the upgrade:
+  - a dormant ALLOW is also copied into every project by 041 (the SQL migrations run before the data migrations);
+  - a dormant DENY starts to block for its own project only (041 does not copy DENY rows).
+  
+  When 025 merges several rows into one key, it keeps one and revokes the others with an `OVERRIDE_REVOKED` audit row (`user_email = migration:025`).
+- **Check before upgrading.** Migration 041 copies every active ALLOW override (global or from any project) into every project (Variant A), and 044 marks scanner, license and typosquat quarantines soft. Together they mean: a `QUARANTINED` artifact with an active ALLOW override anywhere is served to **every** project after the upgrade, unless a project holds a DENY override or the quarantine stays hard (see the list above). Run this query on the old release. It lists those artifacts, and it also matches the dormant PyPI and NuGet overrides that 025 wakes up. The query runs on SQLite (3.23 or later) and PostgreSQL:
 
   ```sql
   SELECT a.id AS artifact_id, s.quarantine_reason,
-         o.id AS override_id, o.project_id, o.scope, o.reason, o.created_by, o.expires_at
+         o.id AS override_id, o.name AS override_name, o.project_id,
+         o.scope, o.reason, o.created_by, o.expires_at
     FROM artifact_status s
     JOIN artifacts a        ON a.id = s.artifact_id
-    JOIN policy_overrides o ON o.ecosystem = a.ecosystem AND o.name = a.name
+    JOIN policy_overrides o ON o.ecosystem = a.ecosystem
    WHERE s.status = 'QUARANTINED'
      AND o.kind = 'allow' AND o.revoked = FALSE
      AND (o.expires_at IS NULL OR o.expires_at > CURRENT_TIMESTAMP)
-     AND (o.scope = 'package' OR (o.scope = 'version' AND o.version = a.version))
+     AND (    o.name = a.name
+          OR ((a.ecosystem = 'pypi' OR SUBSTR(a.ecosystem, 1, 6) = 'pypi__')
+              AND LOWER(REPLACE(REPLACE(o.name, '_', '-'), '.', '-'))
+                = LOWER(REPLACE(REPLACE(a.name, '_', '-'), '.', '-')))
+          OR ((a.ecosystem = 'nuget' OR SUBSTR(a.ecosystem, 1, 7) = 'nuget__')
+              AND LOWER(o.name) = LOWER(a.name)))
+     AND (    o.scope = 'package'
+          OR (o.scope = 'version'
+              AND (    o.version = a.version
+                   OR ((a.ecosystem = 'nuget' OR SUBSTR(a.ecosystem, 1, 7) = 'nuget__')
+                       AND LOWER(o.version) = LOWER(a.version)))))
    ORDER BY a.id, o.id;
   ```
 
-  `project_id` NULL marks a global override. Revoke an unwanted override with `DELETE /api/v1/overrides/{id}` before the upgrade, so 041 does not copy it.
+  `project_id` NULL marks a global override. An `override_name` that differs from the artifact name marks a dormant override that 025 wakes up. The query does not collapse runs of separators (`foo__bar`); check such PyPI names by hand. Revoke an unwanted override with `DELETE /api/v1/overrides/{id}` before the upgrade, so 041 does not copy it and 025 does not wake it up.
+  
+  To find dormant DENY overrides, run the same query with `o.kind = 'deny'` and without the `s.status` condition.
 - **Releases** now need `project_id` (API and UI).
 
 ### Override Lifecycle
@@ -460,10 +461,16 @@ Result: HTTP 403, status QUARANTINED, audit event QUARANTINED
 
 ```
 Artifact: pypi:internal-tool:1.0.0
+Request project: acme (holds an ALLOW override for pypi:internal-tool, scope=package)
 Scanner: builtin-obfuscation → SUSPICIOUS (confidence: 0.75)
-Policy step 1: DB override exists for pypi:internal-tool (scope=package) → ALLOW
-Result: Artifact served, status CLEAN, audit event SERVED
+Shared verdict: SUSPICIOUS matches quarantine_if_verdict → QUARANTINE (soft)
+Policy step 1: acme's ALLOW override matches → ALLOW for acme
+Result for acme: HTTP 200, artifact served and cached, audit event SERVED_UNDER_OVERRIDE
+Shared status: QUARANTINED, reason "soft quarantine: …"
+Result for a project without the override: HTTP 403 (cache hit, quarantine gate)
 ```
+
+The override applies to its own project only. A hard verdict (for example a threat-feed hit) is not lifted by any override. See [Shared status and the quarantine gate](#shared-status-and-the-quarantine-gate).
 
 ### Low confidence result filtered
 

@@ -23,6 +23,7 @@ Shieldoo Gate is a transparent caching proxy that scans every artifact before se
   - [Authentication](configuration.md) — OIDC admin API authentication (v1.1) — see the `auth:` block in the config reference
   - [Alerts](configuration.md) — webhook, Slack, and email notification channels — see the `alerts:` block in the config reference
 - [Deployment](deployment.md) — Docker Compose, Kubernetes (Helm), local development, client configuration, testing, [Prometheus metrics](deployment.md#prometheus-metrics)
+- [Upgrading to this release](deployment.md#upgrading-to-this-release) — upgrade checklist for per-project overrides (epic #382): before and after the upgrade, behaviour changes
 - [Continuous Integration & Security Scanning](development/ci.md) — the `ci.yml` (build/lint/test) and `codeql.yml` (CodeQL + govulncheck) workflows, plus UI ESLint config
 - [E2E Testing](development/e2e-testing.md) — the E2E shell suite: stack architecture, the test harness, full test inventory, and an in-depth guide to how **multi-upstream-index** behaviour is tested (the scan+cache release gate)
 - [UI Test Suite](development/ui-e2e.md) — the standalone Playwright suite for the admin UI: visual-regression baselines + interaction flows, run against a dedicated deterministic gate in a pinned browser container (`make test-ui`)
