@@ -144,7 +144,7 @@ func decodeScopedPath(next http.Handler) http.Handler {
 // URLs so that downloads are routed through the proxy's scan pipeline.
 func (a *NPMAdapter) handlePackageMetadata(w http.ResponseWriter, r *http.Request) {
 	pkg := chi.URLParam(r, "package")
-	if err := adapter.ValidatePackageName(pkg); err != nil {
+	if err := validateUnscopedName(pkg); err != nil {
 		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{
 			Error:  "invalid package name",
 			Reason: err.Error(),
@@ -162,7 +162,7 @@ func (a *NPMAdapter) handlePackageMetadata(w http.ResponseWriter, r *http.Reques
 func (a *NPMAdapter) handleVersionMetadata(w http.ResponseWriter, r *http.Request) {
 	pkg := chi.URLParam(r, "package")
 	version := chi.URLParam(r, "version")
-	if err := adapter.ValidatePackageName(pkg); err != nil {
+	if err := validateUnscopedName(pkg); err != nil {
 		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{Error: "invalid package name"})
 		return
 	}
@@ -176,9 +176,60 @@ func (a *NPMAdapter) handleVersionMetadata(w http.ResponseWriter, r *http.Reques
 func (a *NPMAdapter) handleTarballDownload(w http.ResponseWriter, r *http.Request) {
 	pkg := chi.URLParam(r, "package")
 	tarball := chi.URLParam(r, "tarball")
+	if err := validateUnscopedName(pkg); err != nil {
+		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{Error: "invalid package name"})
+		return
+	}
 	idx := a.firstIndexFor(pkg)
 	upstreamURL := strings.TrimRight(idx.URL, "/") + "/" + pkg + "/-/" + tarball
 	a.downloadScanServe(w, r, upstreamURL, pkg, tarball, idx)
+}
+
+// validateUnscopedName checks an unscoped package path segment: the generic
+// charset rule plus the npm artifact-ID rule that unscoped names must not
+// start with '_' or '.' — the leading '_' is reserved for encoded scoped names
+// (scanner.EncodeNPMArtifactName), so an unscoped request may never address a
+// scoped package's artifact ID, verdict or cache entry (issue #412).
+func validateUnscopedName(pkg string) error {
+	if err := adapter.ValidatePackageName(pkg); err != nil {
+		return err
+	}
+	_, err := scanner.EncodeNPMArtifactName(pkg)
+	return err
+}
+
+// cachedWithRow is cache.Get that treats a blob without an artifacts row, or
+// whose row has an empty sha256, as a miss. An empty sha256 marks a row that
+// does not vouch for any bytes: a typosquat synthetic row, or a migration-048
+// legacy quarantine stub whose cached blob may still be the scoped package's
+// tarball — serving it under a project ALLOW would hand @foo/bar's bytes to a
+// foo_bar client. The miss path still enforces RefuseHardQuarantine before any
+// download, VerifyUpstreamIntegrity treats the empty hash as a first download,
+// and the fresh bytes are scanned and persisted with their real SHA-256. Such an orphan (e.g. a scoped package's bytes left under its legacy
+// pre-#412 ID by data migration 048, or a Put whose row write failed) has no
+// status or recorded SHA-256, so the cache-hit integrity check would refuse it
+// with a 403 forever; as a miss it goes through the normal fetch-scan-persist
+// path. artifact_status references artifacts(id), so a missing row also means
+// no quarantine is being bypassed. deleteOrphan removes the blob and must
+// only be set while holding the per-artifact lock (Put and the row write run
+// under it, so an in-flight download is never mistaken for an orphan). A DB
+// error returns the hit unchanged; the status check that follows fails closed.
+func (a *NPMAdapter) cachedWithRow(ctx context.Context, artifactID string, deleteOrphan bool) (string, error) {
+	path, err := a.cache.Get(ctx, artifactID)
+	if err != nil {
+		return "", err
+	}
+	var n int
+	if err := a.db.Get(&n, `SELECT COUNT(*) FROM artifacts WHERE id = ? AND sha256 <> ''`, artifactID); err != nil || n > 0 {
+		return path, nil
+	}
+	if deleteOrphan {
+		log.Warn().Str("artifact", artifactID).Msg("npm: cached blob has no artifact row with a recorded SHA-256, discarding orphan")
+		if err := a.cache.Delete(ctx, artifactID); err != nil {
+			log.Warn().Err(err).Str("artifact", artifactID).Msg("npm: deleting orphan cache blob failed")
+		}
+	}
+	return "", cache.ErrNotFound
 }
 
 // firstIndexFor recovers the serving index for a download by re-resolving the
@@ -259,14 +310,19 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	// Extract version from tarball name: pkgname-1.2.3.tgz
 	version := extractNPMVersion(pkgName, tarball)
 
-	// Sanitize package name for use as artifact ID component.
-	safeNamePart := strings.NewReplacer("/", "_", "@", "").Replace(pkgName)
+	// Collision-free artifact-ID name segment (#412): @scope/name and an
+	// unscoped look-alike never share an ID, verdict or cache entry.
+	safeNamePart, err := scanner.EncodeNPMArtifactName(pkgName)
+	if err != nil {
+		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{Error: "invalid package name", Reason: err.Error()})
+		return
+	}
 	eco := adapter.NamespacedEcosystem(string(scanner.EcosystemNPM), idx.Name)
 	artifactID := fmt.Sprintf("%s:%s:%s", eco, safeNamePart, version)
 	authHeader := a.resolver.AuthHeader(idx)
 
 	// 1. Check cache.
-	cachedPath, cacheErr := a.cache.Get(ctx, artifactID)
+	cachedPath, cacheErr := a.cachedWithRow(ctx, artifactID, false)
 	if cacheErr == nil {
 		// Fail closed: refuse to serve if we cannot verify artifact status.
 		status, err := adapter.GetArtifactStatus(a.db, artifactID)
@@ -275,17 +331,15 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
-		// SHA256 integrity verification — FAIL-CLOSED.
-		if err := adapter.VerifyCacheIntegrity(a.db, artifactID, cachedPath); err != nil {
-			log.Error().Err(err).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
+		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
+		// a mismatch is re-checked under the artifact lock (#416).
+		var integrityErr error
+		if cachedPath, integrityErr = adapter.VerifyCacheHitIntegrity(ctx, a.db, a.cache, artifactID, cachedPath); integrityErr != nil {
+			log.Error().Err(integrityErr).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "integrity_violation",
 				Artifact: artifactID,
@@ -333,19 +387,15 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 	defer pcancel()
 
 	// Re-check cache after acquiring lock.
-	if cachedPath, err := a.cache.Get(pctx, artifactID); err == nil {
+	if cachedPath, err := a.cachedWithRow(pctx, artifactID, true); err == nil {
 		status, err := adapter.GetArtifactStatus(a.db, artifactID)
 		if err != nil {
 			log.Error().Err(err).Str("artifact", artifactID).Msg("failed to check artifact status, refusing to serve")
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -362,6 +412,11 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 			return
 		}
 		http.ServeFile(w, r, cachedPath)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 
@@ -406,6 +461,9 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 
 	// 5. Policy.
 	policyResult := a.policyEngine.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -417,8 +475,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -434,8 +491,7 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -451,8 +507,10 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+		if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+			log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("npm: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -463,12 +521,15 @@ func (a *NPMAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request, u
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 	}
 
 	// 7. Allow.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
-	_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+	if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+		log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("npm: cache put failed; artifact will be re-fetched and re-scanned on next request")
+	}
+	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 	adapter.ApplyPolicyWarnings(w, r.Context(), a.db, artifactID, policyResult.Warnings)
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 		EventType:  model.EventServed,
@@ -582,7 +643,7 @@ func (a *NPMAdapter) serveMetadataFanOut(w http.ResponseWriter, r *http.Request,
 		a.resolver.ObserveScopedMiss()
 		eco := adapter.NamespacedEcosystem(string(scanner.EcosystemNPM), claimants[0])
 		md, _ := json.Marshal(map[string]any{"claiming_indexes": claimants})
-		safe := strings.NewReplacer("/", "_", "@", "").Replace(pkg)
+		safe := scanner.ArtifactIDNameSegment(scanner.EcosystemNPM, pkg)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:    model.EventBlocked,
 			ArtifactID:   fmt.Sprintf("%s:%s:*", eco, safe),
@@ -765,12 +826,19 @@ func (a *NPMAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, pk
 	// Sanitization mirrors downloadScanServe so a later cache fetch lines up.
 	// Synthetic typosquat rows always carry version="*" — override scope is
 	// package-wide because typosquat detection is name-based.
-	safeNamePart := strings.NewReplacer("/", "_", "@", "").Replace(pkgName)
+	// The ID lands in artifact_status, so an unencodable name is refused rather
+	// than written under a raw (possibly colliding) segment. Callers validate
+	// names first; this is defence in depth.
+	safeNamePart, err := scanner.EncodeNPMArtifactName(pkgName)
+	if err != nil {
+		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{Error: "invalid package name", Reason: err.Error()})
+		return true
+	}
 	artifactID := fmt.Sprintf("%s:%s:%s", string(scanner.EcosystemNPM), safeNamePart, adapter.TyposquatPlaceholderVersion)
 
 	// Detached audit context — the request may be canceled (slow client) but
 	// audit-log writes must still land. Mirrors policy.hasDBOverride rationale.
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	// Active policy override allows the request through.

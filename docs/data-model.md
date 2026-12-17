@@ -48,19 +48,52 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 - `037_docker_blob_refs.sql` — Maps a pushed blob digest → referencing manifest artifact so blob serving is gated against manifest quarantine status (not an enforced FK on `artifact_id`)
 - `038_sessions.sql` — Server-side admin UI `sessions` table (opaque session ID, not raw ID token; ADR-011)
 - `039_sessions_id_token.sql` — Adds `id_token` to `sessions` for RP-initiated logout `id_token_hint` (ADR-016); table-recreation pattern for idempotency
+- `040_cve_ignores_preserve_per_package_scope.sql` — Nulls `cve_ignores.package_version` so pre-ADR-021 ignores keep their per-package scope
+- `041_replicate_overrides_to_projects.sql` — Data migration: copies active ALLOW overrides into every project, restores migration-036 authors, revokes global rows (see [Overrides become per project (migration 041)](#overrides-become-per-project-migration-041))
+- `042_project_notification_recipients.sql` — Per-project e-mail recipients (`project_notification_recipients`) and the notifier's idempotency marker `scan_run_notifications`; backfills existing runs with new criticals as handled (see [New-CRITICAL notifications](vuln-notifications.md))
+- `043_component_packages.sql` — Vuln-scan `component_packages` inventory (packages of each component's latest SBOM) for the artifact list Components column/filter
+- `044_mark_soft_quarantines.sql` — Data-only: adds the `soft quarantine: ` marker to legacy `QUARANTINED` reasons from scanner verdicts, license policy (mapped to `soft quarantine: license policy:`), typosquat and scanner outages; leaves hard sources (integrity, tag mutability, sandbox, manual, empty/NULL reason, threat feed / hash verifier MALICIOUS, and any artifact whose latest `QUARANTINED` audit event is a manual quarantine, even with a stale scanner reason) unchanged; idempotent (ADR-023)
+- `045_docker_blob_uploads.sql` — `docker_blob_uploads`: which internal repository a pushed blob (layer, config, manifest) was uploaded to; scopes blob `HEAD` and manifest references to the repository (#414). Backfilled from `docker_blob_refs`; idempotent
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
 
+**Placeholders.** Application queries are written once with `?` placeholders. `config.GateDB` and the transaction wrapper `config.GateTx` (returned by `GateDB.Beginx` / `BeginTxx`) rebind them to the backend's syntax (`$1, $2, …` on PostgreSQL) in every query and exec method: `Exec*`, `Query*`, `QueryRow*`, `Queryx*`, `QueryRowx*`, `Get*`, `Select*`. Rebinding is idempotent, so a query already passed through `Rebind` is safe. Named queries (`Named*`) and prepared statements (`Prepare*`) are **not** wrapped and must not be used with `?`. SQLite accepts a literal `?`, so a method that skipped the rebind only shows up on PostgreSQL: the regression test is `TestGateTx_QueryMethods_Postgres_RebindPlaceholders` (runs when `SGW_TEST_POSTGRES_DSN` is set, see [CI](development/ci.md)).
+
 In addition to SQL migrations, a separate **`data_migrations`** table tracks Go-level data backfills (see [`data_migrations`](#data_migrations) below). These run after schema migrations and use independent numbering. Current entries:
 - `024_pypi_canonical_names` — rewrites every PyPI artifact to use PEP 503 canonical names. Runs inside `runDataMigrations` (db-only).
+- `025_override_canonical_names` — rewrites `policy_overrides.name` to the canonical form for PyPI and NuGet, including extra-index ecosystems (`pypi__<index>`, `nuget__<index>`); active rows that collapse onto the same unique key are revoked (reason suffix names the kept row), never deleted. Runs inside `runDataMigrations` (db-only). See [Override Names](policy.md#override-names).
+- `045_override_unique_index_canonical_name` — drops `idx_policy_overrides_unique_active`, re-runs the `025` canonicalisation (idempotent; catches rows written since), revokes any remaining group of active rows that collides on the index key — found with `GROUP BY` on the index's own SQL expressions, because PostgreSQL `LOWER` also folds non-ASCII letters while the Go canonical form folds ASCII only, so `Ÿ.lib` and `ÿ.lib` would otherwise fail `CREATE UNIQUE INDEX` and crash-loop startup — and recreates the index with case-insensitive NuGet name and version expressions. A Go data migration rather than an SQL file because SQL migrations run before data migrations, and the new index would fail on a legacy NuGet `Foo` + `foo` pair that `025` has not yet merged. Runs inside `runDataMigrations` (db-only).
+- `046_cve_ignore_expiry_utc` — rewrites `cve_ignores.expires_at` to UTC on SQLite (same instant; older rows kept the client's RFC3339 offset, which broke the lexical expiry comparison). No-op on PostgreSQL. Idempotent. See [Ignore expiry](vulnerability-scan.md#ignore-expiry).
+- `047_maven_artifact_file_ids` — copies every legacy Maven GAV artifact row (`maven[__<index>]:{groupId}:{artifactId}:{version}`) and its `artifact_status` to the per-file ID of the file named in its `upstream_url` (main jar when unusable), so quarantines and the SHA-256 pin keep applying. Inserts only: legacy rows, their scan results and audit rows are kept, an existing per-file row is never overwritten, typosquat placeholders are skipped. Each copy that inherits a `QUARANTINED` status gets a `QUARANTINED` audit row in the same transaction (`user_email` `migration:047`, no alert). Idempotent. See [Maven artifact ID](adapters.md#maven-artifact-id-format).
+- `048_npm_scoped_artifact_ids` — rewrites scoped npm artifact IDs from the colliding legacy segment (`npm:foo_bar:1.0.0` for `@foo/bar`) to the collision-free encoding (`npm:_3_foo_bar:1.0.0`). Quarantined legacy IDs stay blocked (stub renamed to the legacy segment). Legacy overrides named after the segment are renamed to the scoped name or revoked if ambiguous, with audit rows. `audit_log` is not rewritten. See [npm scoped artifact IDs (migration 048)](#npm-scoped-artifact-ids-migration-048).
+- `049_nuget_canonical_artifact_ids` — moves every NuGet artifact (also `nuget__<index>`) to its canonical ID, name and version (`scanner.CanonicalArtifactID`: lowercase ASCII id and version, see [NuGet Adapter](adapters.md#nuget-adapter)). Before, the adapter keyed artifacts on the request spelling, so a manual or threat-feed quarantine on `nuget:Foo:1.0.0` did not block `nuget:foo:1.0.0`. One transaction, idempotent. Per canonical ID:
+  - **`artifacts`** — the row already stored under the canonical ID survives; otherwise a copy of the most recently cached legacy row is inserted under the canonical ID. Its `sha256` is what later cache hits are verified against.
+  - **`artifact_status`** — the most restrictive row of the merged spellings survives and moves to the canonical ID: hard quarantine (also a `PENDING_SCAN` rescan that still carries a hard reason, which `QuarantineBlocks` refuses for every project) > soft quarantine > blocking `PENDING_SCAN` > `SUSPICIOUS` > non-blocking `PENDING_SCAN` > `CLEAN` (an unknown status ranks above `CLEAN`). A hard quarantine is never downgraded.
+  - **Children** — `scan_results` are repointed (history of both spellings kept); `version_diff_results` (`artifact_id` and `previous_artifact`) are repointed, rows that would duplicate `uq_version_diff_pair` dropped; `artifact_project_usage` rows of the same project are merged (earliest first use, latest last use, summed count); `sbom_metadata` keeps one row (canonical, then the surviving artifact row, then lowest ID). Docker-only tables are not involved.
+  - **`tag_digest_history`** — NuGet `name` / `tag_or_version` canonicalised, duplicate `(ecosystem, name, tag_or_version, digest)` rows dropped.
+  - **`policy_overrides`** — NuGet versions canonicalised with the `025` keep / revoke rules, then the unique index is rebuilt exactly as in `045` (now with the version expression, also on databases where `045` already ran).
+  - **No rolling deploys** — an old replica still running next to the migrated database looks up the deleted legacy spelling: a cached file then fails the cache-integrity check (403 for a clean package), and an uncached one is re-downloaded and scanned as new, without the quarantine that now sits on the canonical ID. Stop every old replica before the first new one starts (see [Upgrading to this release](deployment.md#no-rolling-upgrade-stop-every-old-replica-first)). Legacy rows with a non-normalised version (`1.0`, `1.0.0.0`) are canonicalised for case only and stay orphaned: the adapter now refuses such versions.
+  - **`audit_log` is never rewritten.** Each legacy ID that disappears gets one `ARTIFACT_DELETED` row (`user_email = migration:049`, `metadata_json = {"migration", "canonical_artifact_id", "status_kept_from", "artifact_row_kept"}`) so its history stays traceable.
+  - **Cache objects** stored under a legacy ID are left as orphans (evicted by the normal cache cleanup). A request for the canonical ID either misses (re-download, re-scan, `VerifyUpstreamIntegrity` against the kept `sha256`) or — on a case-insensitive file system — hits the legacy file, which is served only after `VerifyCacheIntegrity` matches it against the canonical row's `sha256` (a mismatch is a hard `INTEGRITY VIOLATION` quarantine). SBOM blobs of dropped `sbom_metadata` rows are orphaned the same way.
+- `050_docker_internal_artifact_ids` — rewrites internal (pushed) Docker artifact ids from the legacy, non-injective safe name (`_internal_` + name with `/` → `_`, so `team_a/app` and `team/a_app` shared one id and one `artifact_status` row) to the injective `_push_` scheme (#414; see [Docker artifact ids](adapters.md#docker-artifact-ids)). A single owning repository (the only one with that legacy name, else the only one whose `docker_tags` point at the id) gets the artifact row and every dependent row (`scan_results`, `artifact_status`, `version_diff_results`, `artifact_project_usage`, `sbom_metadata`, `docker_manifest_meta`, `docker_tags`, `docker_blob_refs`) under the new id; the legacy row is deleted. An ambiguous id (tagged in several colliding repositories, or in none) is copied to every colliding repository with its `artifact_status` row and its `artifact_project_usage` rows (projects keep seeing the image under every candidate id), so a quarantine stays on all of them; tags and blob refs move per repository and the legacy row stays as history. Statuses are copied verbatim (a hard quarantine is never downgraded). Before the rewrite it deletes content-less internal repository rows (no tag, upload, blob ref, or untagged artifact under the repository's legacy or new name); pre-#414 gates created such rows on every manifest `GET` of a push-allowed name, and they would block pull-through now and make legacy ids look ambiguous. Active Docker overrides on a legacy name: renamed for a single repository (`OVERRIDE_RENAMED`); for a colliding name a DENY is renamed for the first and copied to every other colliding repository (`OVERRIDE_CREATED`), while an ALLOW goes only to the sole tag-based owner (the only colliding repository with a tag — with the override's tag for a version-scoped override) and is otherwise revoked (`OVERRIDE_REVOKED`), so the collision's over-grant is not carried over. `audit_log` is not rewritten; each rewritten id and deleted phantom row writes one `ARTIFACT_ID_MIGRATED` row, each override change its `OVERRIDE_*` row (`user_email = migration:050`). Idempotent.
+- `051_docker_upstream_artifact_ids` — rewrites pull-through Docker artifact ids from the legacy, non-injective safe name (registry with `.`/`:` → `_`, path with `/` → `_`, so `docker.io/team_a/app` and `docker.io/team/a_app` shared one id, one `artifact_status` row and one cache key) to the injective `_pull_` scheme (#415; see [Docker artifact ids](adapters.md#docker-artifact-ids)). Same rules and helpers as 050: the repositories of a legacy name are the upstream `docker_repositories` rows with that name plus the repository an artifact's `upstream_url` names (`…/v2/<path>/manifests/<ref>`, registry matched by its legacy prefix among the known registries and the URL's host, Docker Hub hosts mapped to `docker.io`), so an artifact whose repository row is missing still moves. A single repository gets the row and every dependent row; a collision copies the row, its `artifact_status` and its `artifact_project_usage` rows to every candidate unless the tags name a single owner (a quarantine stays on all of them, never downgraded; the legacy row stays as history). `tag_digest_history` rows follow the name (copied for a collision). Overrides as in 050; an active override on a legacy name no known repository has: a DENY is copied to every repository name it can stand for (each `_` of the path read as `/` or `_`, known registries only, valid Docker paths, at most 2^8 candidates), an ALLOW is revoked. A DENY with no candidate (unknown registry, or more than 8 underscores) stays unchanged and no longer applies; it gets an `ARTIFACT_ID_MIGRATED` row (`metadata_json.action = deny_unmapped`) so the admin can re-create it (see [Upgrade notes](deployment.md#docker-pull-through-artifact-ids-415)). **sha256 of tag refs:** cached manifests are not moved (the cache key derives from the id), so the first pull under the new id re-fetches and compares the manifest with the row's `sha256` (`VerifyUpstreamIntegrity`). A tag that moved upstream since it was cached would end in a hard `INTEGRITY VIOLATION` quarantine, so the new row of a tag ref gets `sha256 = ''` (the re-fetch is a first download, scanned in full); a digest ref (`sha256:…`) keeps it. Statuses are untouched, so a hard quarantine still refuses the pull before any fetch. Rows with no determinable repository (no repository row, no usable `upstream_url`, e.g. synthetic typosquat rows `docker:…:*`) stay under the legacy id; the typosquat pre-scan re-evaluates the new name on each request. `audit_log` is not rewritten; every change writes an `ARTIFACT_ID_MIGRATED` / `OVERRIDE_*` row with `user_email = migration:051`. Idempotent.
 - `028_docker_manifest_meta_backfill` — parses cached manifest bodies and populates `docker_manifest_meta` for every existing docker artifact. Runs once after cache initialization in `cmd/shieldoo-gate/main.go` (needs both DB and cache wired up). Idempotent + tracked in `data_migrations`. Pivots to lazy-on-read when the pending count exceeds 50k to avoid stalling startup.
 
-SQLite PRAGMAs applied at startup:
+SQLite PRAGMAs applied to **every pooled connection**:
 ```sql
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 ```
+
+`foreign_keys` and `busy_timeout` are per-connection settings. `database/sql` keeps a pool of connections, so running them once at startup would configure only one connection. `initSQLite` therefore opens the database through its own driver name, `sqlite3_gate`. That driver is `mattn/go-sqlite3` with a `ConnectHook` that runs the three PRAGMAs on each new connection.
+
+- The hook works with any `database.sqlite.path` form: a plain path, a `file:` URI with query parameters, or `:memory:`.
+- The hook runs after the driver's DSN parameters, so `?_foreign_keys=off` cannot turn enforcement off.
+- `journal_mode=WAL` persists in the database file. Repeating it per connection is a no-op.
+- The `audit_log` extension columns stay without foreign keys (see [`audit_log` (vuln-scan extensions)](#audit_log-vuln-scan-extensions)).
+- Regression tests: `internal/config/db_sqlite_pragmas_test.go`.
+- Upgrading an existing SQLite deployment: see [Upgrade notes](deployment.md#upgrade-notes).
 
 ## Entity Relationship Diagram
 
@@ -251,6 +284,8 @@ Severity levels: `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL`
 
 Denormalized current status for each artifact. Enables fast lookups without joining scan_results. One row per artifact (1:1 with `artifacts`).
 
+The status is shared by all projects. Writers use the **shared policy verdict**: no override, no project, global license policy ([ADR-023](adr/ADR-023-per-project-override-precedence.md)). A `QUARANTINED` row is **soft** only when `quarantine_reason` starts with `soft quarantine: ` (`model.IsHardQuarantine`); every other reason, including an empty one, is **hard**. A hard quarantine blocks every project, and the upsert in `adapter.InsertArtifact` never overwrites it (`ON CONFLICT ... DO UPDATE ... WHERE`). A soft quarantine is served to a project that holds an active ALLOW override; a soft license quarantine (`soft quarantine: license policy:`) is also served to a project whose own license policy allows the license. A retryable required-scanner outage writes `PENDING_SCAN` with reason `scan pending: required scanner unavailable` and `rescan_due_at`.
+
 | Column | Type | Description |
 |---|---|---|
 | `artifact_id` | TEXT PK FK | References `artifacts.id` |
@@ -263,12 +298,12 @@ Denormalized current status for each artifact. Enables fast lookups without join
 
 **Go struct:** `model.ArtifactStatus` (`internal/model/artifact.go`)
 
-Key method: `IsServable() bool` — returns `true` if status is not `QUARANTINED`. This is the final gate that prevents serving quarantined artifacts.
+Key method: `IsServable() bool` — returns `true` if status is not `QUARANTINED`. Adapters use `adapter.QuarantineBlocks`, which adds the per-project exception for soft quarantines ([ADR-023](adr/ADR-023-per-project-override-precedence.md)).
 
 **Status transitions:**
 
 ```
-                    ┌─── rescan/release ───┐
+                    ┌─────── rescan ───────┐
                     ▼                      │
 PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
                     │            ▲
@@ -279,7 +314,7 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 - `PENDING_SCAN` → set on manual rescan request
 - `CLEAN` → default after scan returns no actionable findings
 - `SUSPICIOUS` → scan found concerning patterns below block threshold
-- `QUARANTINED` → scan returned MALICIOUS or manual quarantine by admin
+- `QUARANTINED` → scan returned MALICIOUS or manual quarantine by admin. A release does not change the status; it creates a project ALLOW override.
 
 **Indexes:**
 - `idx_artifact_status_status ON (status)` — for "list all quarantined" / "list all pending scan" admin queries
@@ -314,14 +349,39 @@ PENDING_SCAN ──▶ CLEAN ──▶ QUARANTINED ───┘
 | `SCANNED` | Scan completed for an artifact |
 | `OVERRIDE_CREATED` | Policy override created via API |
 | `OVERRIDE_REVOKED` | Policy override revoked via API |
+| `OVERRIDE_RENAMED` | Policy override name rewritten in place by a data migration (`048_npm_scoped_artifact_ids`; `user_email` `migration:048`) |
 | `TAG_MUTATED` | Upstream tag/version digest changed (tag mutability detection) |
 | `RESCAN_QUEUED` | Manual rescan triggered via API |
 | `ALLOWED_WITH_WARNING` | Artifact served but a non-blocking warning was attached (e.g. license warn) |
-| `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy |
+| `SERVED_UNDER_OVERRIDE` | Soft-quarantined or unscanned artifact served to a project through its ALLOW override; reason holds `override_id` and the shared reason, `project_id` is set. Cache hits write it at most once per hour per (artifact, project, override); fresh-scan serves always write it ([ADR-023](adr/ADR-023-per-project-override-precedence.md)) |
+| `ARTIFACT_ID_MIGRATED` | A data migration rewrote an artifact id or the name of an override keyed on it; `artifact_id` is the new id, `metadata_json` holds `migration`, `old_artifact_id` and `repo_id` (or `deleted_repo_id` / `repo_name` for a deleted content-less internal repository row); `user_email` is `migration:<n>`. Written by data migrations 050 (internal Docker images, #414) and 051 (pull-through Docker images, #415); their override changes use `OVERRIDE_RENAMED` / `OVERRIDE_CREATED` / `OVERRIDE_REVOKED`. 051 also writes one for a DENY override it could not move (`metadata_json.action = deny_unmapped`, empty `artifact_id`): the override stays unchanged but no longer applies |
+| `LICENSE_BLOCKED` | Artifact blocked by SPDX license policy, including missing license data under a strict (allowlist / `unknown_action: block`) policy. The cache-hit gate writes it at most once per minute per (artifact, project), so a refused docker pull (manifest HEAD + GET) leaves one row |
 | `LICENSE_WARNED` | Artifact served with a license-policy warning |
 | `LICENSE_CHECK_SKIPPED` | License evaluation skipped (disabled, or SBOM unavailable per `on_sbom_error`) |
 | `PROJECT_NOT_FOUND` | Strict-mode request referenced an unknown project label |
+| `PROJECT_DISABLED` | Proxy request refused (403) because its Basic-auth user names a disabled project; `project_id` is the disabled project, `user_email` the API key owner (or the user name for the global token) (#417). Written at most once per minute per (project, credential) on each replica (`auth.DisabledProjectAuditInterval`); every request is still refused |
 | `SBOM_GENERATED` | Per-project CycloneDX 1.5 SBOM exported via `GET /api/v1/projects/{id}/sbom` (`metadata_json`: `project_label`, `size_bytes`, `format`) |
+| `INTEGRITY_VIOLATION` | Cached or upstream artifact bytes no longer match the recorded SHA-256 |
+| `ARTIFACT_DELETED` | Artifact removed from cache and store via the admin API |
+| `SCANNER_VERDICT_DOWNGRADED` | version-diff downgraded a scanner verdict (`metadata_json`: scanner, original/downgraded verdict, AI confidence) |
+| `sbom_uploaded` | SBOM uploaded for a project |
+| `scan_run_failed` | A vulnerability scan run failed |
+| `scan_run_reaped` | Stale-run reaper aged out a scan run stuck in `pending`/`running` (janitorial, not a failure) |
+| `rescan_triggered` | Vulnerability rescan triggered |
+| `ignore_created` / `ignore_revoked` / `ignore_expired` | Vulnerability ignore rule lifecycle |
+| `ai_draft_called` / `ai_draft_accepted` | AI-drafted ignore justification requested / accepted |
+| `anomaly_acknowledged` | Scan anomaly acknowledged by an admin |
+| `api_key_scope_changed` | API key scopes edited (`metadata_json`: old/new scopes, added/removed) |
+| `api_key_renamed` | API key renamed (no scope change) |
+| `api_key_regenerated` | API key got a new secret; the old one stopped working |
+| `super_token_used` | Global super-token authenticated a request |
+| `repo_url_changed` | Project repository URL edited |
+| `sbom_integrity_violation` | Stored SBOM SHA-256 mismatch detected on read |
+| `vuln_notification_sent` | Per-project e-mail about new CRITICAL findings sent (recipient addresses are not stored) |
+| `notification_recipients_changed` | Project notification recipient list edited |
+| `scan.new_critical` / `scan.new_high` / `scan.anomaly_detected` / `ignore.expired` | Vulnerability scan alert events consumed by the alerter (opt-in) |
+
+The `event_type` enums in `docs/api/openapi.yaml` (`AuditEntry` and the `listAudit` filter) must list every `model.EventType` constant; `TestAuditEventTypes_OpenAPIEnums_ContainEveryConstant` in `internal/model` fails when one is missing.
 
 **Go struct:** `model.AuditEntry` (`internal/model/audit.go`)
 
@@ -353,7 +413,7 @@ Entries are upserted by the `threatfeed.Client` during periodic refresh with `IN
 
 ### `policy_overrides`
 
-User-created exceptions that allow artifacts through the policy engine despite scanner findings. Supports both version-specific and package-wide overrides with optional expiration.
+User-created per-project exceptions that allow (or deny) artifacts in the policy engine regardless of scanner findings. Supports both version-specific and package-wide overrides with optional expiration.
 
 | Column | Type | Description |
 |---|---|---|
@@ -368,27 +428,46 @@ User-created exceptions that allow artifacts through the policy engine despite s
 | `expires_at` | DATETIME | Optional expiration (null = never expires) |
 | `revoked` | BOOLEAN NOT NULL DEFAULT 0 | Soft-delete flag |
 | `revoked_at` | DATETIME | When the override was revoked |
-| `project_id` | INTEGER FK ON DELETE CASCADE | References `projects.id` — NULL means a global (cross-project) override; non-NULL is project-scoped (added by migration 026) |
+| `project_id` | INTEGER FK ON DELETE CASCADE | References `projects.id` (added by migration 026). An override applies only to requests from this project. Since [ADR-023](adr/ADR-023-per-project-override-precedence.md) every API endpoint writes a non-NULL value; a legacy row with NULL never matches. |
 | `kind` | TEXT NOT NULL DEFAULT 'allow' | `allow` (whitelist) or `deny` (blacklist) — enforced by `CHECK (kind IN ('allow', 'deny'))` (added by migration 026) |
 
 **Go struct:** `model.PolicyOverride` (`internal/model/override.go`)
 
-Key method: `Matches(ecosystem, name, version string) bool` — checks if the override applies to a given artifact, accounting for scope, revocation, and expiration. Note: the policy engine uses a direct SQL query for override matching (`engine.go:hasDBOverride()`), not this Go method.
+Key method: `Matches(ecosystem, name, version string) bool` — checks if the override applies to a given artifact, accounting for scope, revocation, and expiration. Note: the policy engine uses a direct SQL query for override matching (`engine.go:lookupOverride()` / `queryOverride()`), not this Go method.
 
 **Indexes:**
 - `idx_policy_overrides_lookup ON (ecosystem, name, version, revoked)` — fast override lookup
-- `idx_policy_overrides_unique_active ON (ecosystem, name, version, scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. The `COALESCE(project_id, 0)` lets `NULL` (global override) coexist with project-scoped overrides on the same package. Replaces the pre-026 unique index, which did not include `project_id` or `kind`.
+- `idx_policy_overrides_unique_active ON (ecosystem, (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(name) ELSE name END), (CASE WHEN ecosystem = 'nuget' OR SUBSTR(ecosystem, 1, 7) = 'nuget__' THEN LOWER(version) ELSE version END), scope, COALESCE(project_id, 0), kind) WHERE revoked = FALSE` — partial unique index preventing duplicate active overrides for the same (artifact, scope, project, kind) tuple. NuGet names and versions (also `nuget__<index>`) are compared case-insensitively; every other ecosystem compares the stored name and version exactly. The `COALESCE(project_id, 0)` lets a legacy `NULL` row coexist with project-scoped overrides on the same package. The index filters on `revoked` only, so an expired but never revoked row still holds the slot; the override create paths revoke such a row (with an `OVERRIDE_REVOKED` audit row) in the same transaction before inserting the new one (#422). Created by migration 026 with a case-exact `name`; rebuilt in its current form by data migrations `045_override_unique_index_canonical_name` and `049_nuget_canonical_artifact_ids`. The canonical definition is the `overrideUniqueActiveIndexSQL` constant in `internal/config/data_migrations.go` (the 026 SQL files are kept as applied, with a pointer comment).
 - `idx_policy_overrides_project_lookup ON (project_id, ecosystem, name, version, revoked)` — fast per-project override lookup (added by migration 026)
 
 #### License-block releases live per-project (migration 036)
 
 License-policy decisions are project-scoped: project A may block GPL-3.0 while project B allows it. Releasing a license-blocked artifact via a global override would have the wrong blast radius — every project would silently inherit the waiver. Migration **036_license_overrides_per_project.sql** therefore makes `policy_overrides.project_id != NULL` (`kind='allow'`) the canonical home for license releases — see [ADR-008](adr/ADR-008-license-overrides-per-project.md) for the architectural rationale:
 
-- **Backfill.** For every existing project, the migration mirrors active global `manual release` rows into per-project allow rows (`created_by='migration:036'`). Globals stay (revoked=FALSE) so the lookup still falls through to global if a per-project allow is later revoked. The migration is idempotent (`NOT EXISTS` guard + `ON CONFLICT DO NOTHING`) and safe to re-run.
-- **Runtime guard.** `POST /api/v1/artifacts/{id}/release` now refuses license-flavoured quarantines with **HTTP 409** and a `next_action` hint pointing the operator at `POST /api/v1/projects/{id}/overrides`. The predicate is `internal/api/license_predicate.go:isLicenseQuarantineReason`, which reuses `licenseQuarantineReasonPrefix = "license policy:"` from `internal/api/license_reevaluation.go` (single source of truth).
-- **UI.** The Project Detail page renders a "Project license overrides" panel listing active per-project allow/deny rows with a per-row Revoke. The global Artifact Detail panel swaps its Release button for an info banner when the artifact is license-quarantined.
+- **Backfill.** For every existing project, the migration mirrors active global `manual release` rows into per-project allow rows (`created_by='migration:036'`). Globals stay (revoked=FALSE). Since ADR-023 the engine ignores them. The migration is idempotent (`NOT EXISTS` guard + `ON CONFLICT DO NOTHING`) and safe to re-run.
+- **Runtime guard (removed by ADR-023).** `POST /api/v1/artifacts/{id}/release` used to refuse license-flavoured quarantines with HTTP 409. Since [ADR-023](adr/ADR-023-per-project-override-precedence.md) the endpoint requires `project_id` and always writes a per-project allow row, so the guard and `internal/api/license_predicate.go` are gone. The endpoint now returns 409 `hard_quarantine` only for a hard quarantine.
+- **UI.** The Project Detail **Overrides** tab lists active per-project allow/deny rows with a per-row Revoke (it replaced the former "Project license overrides" panel, #387). The global Artifact Detail panel swaps its Release button for an info banner when the artifact is license-quarantined.
 
-Other quarantine reasons (typosquat, scanner verdicts, integrity violations) keep the global Release flow unchanged.
+Since ADR-023 every quarantine reason uses the same per-project release flow. Hard quarantines (integrity violations, tag mutability, sandbox, manual) cannot be released.
+
+#### Overrides become per project (migration 041)
+
+Epic #382 makes override resolution strictly per project: a project only consults rows whose `project_id` is its own, and global rows (`project_id IS NULL`) no longer match anything. Before that change a project resolved `own DENY > own ALLOW > global ALLOW`; global DENY rows and rows of other projects never applied. Migration **041_replicate_overrides_to_projects.sql** (SQLite and PostgreSQL twins, identical semantics, ANSI SQL) carries the existing exceptions over so no build breaks on the first run after the upgrade. It runs four steps:
+
+1. **Restore migration-036 authors.** Migration 036 copied global `manual release` rows into every project with `created_by='migration:036'` and the source's `created_at`, and never revoked the source. For each such copy whose global source still exists (same `ecosystem, name, version, scope`, `reason='manual release'`, same `created_at`), the migration sets `created_by` to the source's author and `reason` to `manual release (auto-added to this project by migration 041)`. Copies with no matching source (the global row was purged) keep `created_by='migration:036'` and their old reason.
+2. **Make room for longer copies.** Revoked rows keep their history and get a reason suffix saying why.
+   - An expired but never revoked own ALLOW row still occupies the `idx_policy_overrides_unique_active` slot (the index filters on `revoked` only). Where a copy is about to land on the same tuple, that row is revoked (`revoked=TRUE`, `revoked_at=CURRENT_TIMESTAMP`, reason suffix ` (revoked by migration 041: expired, replaced by copy)`); otherwise the copy would hit `ON CONFLICT DO NOTHING` and the project would lose the exception.
+   - An active own ALLOW row that expires before some source does (source `expires_at` NULL or later) is revoked the same way, reason suffix ` (revoked by migration 041: expires before the copied override)`. Before the upgrade the project fell back to the global ALLOW when its own row expired; with globals revoked that fallback is gone. Revoking and copying (rather than extending the own row's `expires_at`) leaves the owner's row exactly as its author wrote it, and the active row then names the author of the longer exception. An own row with no expiry, or one that outlasts every source, is kept untouched.
+3. **Copy ALLOW rows into every project.** Source: every active (`revoked=FALSE`, `expires_at` NULL or in the future) **ALLOW** row, global or from another project. Target: every existing project that does not already hold an active ALLOW row on the same `(ecosystem, name, version, scope)`. Copies keep the source's `created_by`, `created_at` and `expires_at`; `reason` gets the suffix ` (auto-added to this project by migration 041)` (not appended twice). When several sources share a tuple, the longest window wins (no expiry, then the latest `expires_at`), then the global row, then the newest `created_at`, then the highest `id`, so the copy is deterministic and never shorter than the best exception the project could resolve.
+4. **Revoke globals.** Every remaining active global row (ALLOW and DENY) is revoked, never deleted: `revoked=TRUE`, `revoked_at=CURRENT_TIMESTAMP`, and `reason` gets the suffix ` (revoked by migration 041: overrides are per project now)`. The table has no `revoked_by` column, so that suffix is the migration's signature.
+
+**DENY rows are not copied.** A global DENY was never consulted, and another project's DENY never applied to this project, so copying either would newly block packages. A project's own DENY stays and still beats the copied ALLOW, exactly as it beat the global ALLOW before.
+
+**Effect per project.** For every project and every package, the per-project-only resolution after the migration equals the global-aware resolution before it, with one deliberate exception (Variant A, decided 2026-12-16): a package that a project did not resolve at all but that another project allowed is now allowed in this project too. Owners review and revoke those extra rows. `TestMigration041_EveryProject_ResolvesSameAsBefore` (`internal/config/migration_041_test.go`) pins this.
+
+**Finding the copies.** Every copied row has a `reason` ending in `(auto-added to this project by migration 041)`. `GET /api/v1/projects/{id}/overrides?auto_added=true` returns only those rows (constant `api.AutoAddedOverrideReasonMarker`). In SQL: `WHERE reason LIKE '%(auto-added to this project by migration 041)'`.
+
+**Idempotency.** Each step only touches rows its predicates still select (`created_by='migration:036'`, `revoked=FALSE`, `NOT EXISTS` an equal active row), and the insert ends with `ON CONFLICT DO NOTHING` against the unique partial index. Re-running the body changes nothing. Projects created after the upgrade start empty.
 
 ### `docker_repositories`
 
@@ -484,9 +563,9 @@ Server-side admin UI sessions (migration 038, extended by 039). The session cook
 | `id_token` | TEXT NOT NULL DEFAULT '' | Raw OIDC ID token, used as `id_token_hint` for RP-initiated logout (migration 039; `''` degrades to local-only logout) |
 | `created_at` | DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP | Session creation time |
 | `last_seen_at` | DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP | Last request time |
-| `expires_at` | DATETIME NOT NULL | Hard expiry (enforced server-side; default `auth.session_ttl`) |
+| `expires_at` | DATETIME NOT NULL | Expiry enforced server-side: `auth.session_ttl` after login or the last refresh, never past `created_at + auth.session_max_lifetime` (see ADR-024). The cap is re-applied on every read, so a row whose stored `expires_at` is later than `created_at + auth.session_max_lifetime` (written before the cap existed or before the setting was lowered) is treated as expired at the cap |
 
-**Indexes:** `idx_sessions_expires_at ON (expires_at)` — for the expiry sweep.
+**Indexes:** `idx_sessions_expires_at ON (expires_at)` — for the expiry sweep. The janitor deletes rows with `expires_at <= now` **or** `created_at <= now - session_max_lifetime`; the `created_at` branch has no index, which is fine for the small `sessions` table.
 
 ### `triage_cache`
 
@@ -599,7 +678,7 @@ Logical project / namespace used to scope artifact usage, license policy, and po
 | `description` | TEXT | Optional description |
 | `created_at` | TIMESTAMPTZ NOT NULL | Creation timestamp |
 | `created_via` | TEXT NOT NULL DEFAULT 'lazy' | One of `lazy` (auto-created on request), `api` (explicit admin call), `seed` (the bootstrap row) |
-| `enabled` | BOOLEAN NOT NULL DEFAULT TRUE | Disabled projects reject requests |
+| `enabled` | BOOLEAN NOT NULL DEFAULT TRUE | `FALSE` = disabled (#417): proxy requests naming the label get 403 `project_disabled` and a `PROJECT_DISABLED` audit row (no fallback to `default` or another project, no lazy re-creation; disabling `default` refuses empty-username requests), its ALLOW overrides do not apply, and override creation, CVE-ignore creation on its components and SBOM upload answer 409. Other replicas see the change within `projects.cache_ttl`. With `proxy_auth` off requests carry no project at all, so disabling `default` has no effect there |
 
 **Go struct:** `model.Project` (`internal/model/project.go`)
 
@@ -665,7 +744,7 @@ Sidecar table that holds parsed Docker/OCI manifest metadata 1:1 with `artifacts
 
 ### `docker_blob_refs`
 
-Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's quarantine status with one indexed lookup. Populated at manifest-allow time. `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
+Maps a pushed blob digest to the manifest (artifact) that references it (migration 037), so blob serving can be gated against the manifest's serve gates (status, project overrides, project license policy) with one indexed lookup. Populated at manifest-allow time; a manifest artifact's refs are **replaced** (delete + insert in one transaction) each time it is recorded, so moving a tag to a new manifest drops the previous manifest's layers (#414). `manifest_artifact_id` is **not** an enforced FK on `artifacts.id` — same append-only reasoning as the `audit_log` extension columns (a cascade would silently rewrite history).
 
 | Column | Type | Description |
 |---|---|---|
@@ -676,6 +755,19 @@ Maps a pushed blob digest to the manifest (artifact) that references it (migrati
 | `created_at` | DATETIME NOT NULL | When the reference was recorded |
 
 **Indexes:** `idx_docker_blob_refs_lookup ON (repo_id, blob_digest)`; UNIQUE `idx_docker_blob_refs_uniq ON (repo_id, blob_digest, manifest_artifact_id)`.
+
+### `docker_blob_uploads`
+
+Records which internal repository a pushed blob was uploaded to (migration 045, #414). Written on blob upload completion and when a manifest is stored. Blob `HEAD` answers `200` and a manifest PUT may reference a blob only when a row exists for `(repo_id, blob_digest)`; otherwise `404` / `MANIFEST_BLOB_UNKNOWN`. The migration backfills a row for every `(repo_id, blob_digest)` already in `docker_blob_refs`.
+
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK AUTOINCREMENT (SERIAL on PostgreSQL) | Row ID |
+| `repo_id` | INTEGER NOT NULL REFERENCES docker_repositories(id) | Repository the blob was uploaded to |
+| `blob_digest` | TEXT NOT NULL | The blob's `sha256:...` digest |
+| `created_at` | DATETIME NOT NULL | First upload time |
+
+**Indexes:** UNIQUE `idx_docker_blob_uploads_uniq ON (repo_id, blob_digest)`.
 
 ### `project_license_policy`
 
@@ -705,7 +797,7 @@ Singleton row (CHECK constraint `id = 1`) holding the global license policy used
 | `warned_json` | TEXT | JSON array of SPDX IDs to warn on |
 | `allowed_json` | TEXT | JSON array of SPDX IDs to explicitly allow |
 | `unknown_action` | TEXT | Action for SPDX IDs not in any list: `allow`, `warn`, or `block` |
-| `on_sbom_error` | TEXT | Action when SBOM generation fails: `allow`, `warn`, or `block` |
+| `on_sbom_error` | TEXT | Action when an artifact has no license data: `allow`, `warn`, or `block`. Not consulted for a strict policy (non-empty allowlist or `unknown_action: block`), which always blocks missing license data ([policy.md](policy.md#artifacts-without-license-data)) |
 | `or_semantics` | TEXT | How to evaluate `OR` license expressions: `any_allowed` (permissive — pass if any operand allowed) or `all_allowed` (strict — pass only if all operands allowed) |
 | `updated_at` | TIMESTAMPTZ NOT NULL | Last update timestamp |
 | `updated_by` | TEXT | User who last updated the policy |
@@ -754,7 +846,7 @@ Screen 1 list queries run as a single SELECT per component.
 | `finished_at` | TIMESTAMPTZ | Run completion |
 | `scanner_status` | TEXT NOT NULL DEFAULT '' | JSON object `{scannerName: status}` |
 | `critical_count` / `high_count` / `medium_count` / `low_count` | INTEGER | Severity tallies post-suppression |
-| `new_critical_count` / `new_high_count` | INTEGER | Δ vs the previous successful run |
+| `new_critical_count` / `new_high_count` | INTEGER | Δ vs the previous successful run (unsuppressed only); on a component's first run it equals `critical_count` / `high_count` |
 | `component_count` | INTEGER NOT NULL DEFAULT 0 | Number of CycloneDX components in the SBOM |
 | `error_message` | TEXT NOT NULL DEFAULT '' | Populated when `status='failed'` |
 | `integrity_violated` | BOOLEAN NOT NULL DEFAULT FALSE | True when SBOM SHA-256 mismatches blob on read |
@@ -783,6 +875,28 @@ in 100-row VALUES batches.
 
 **Indexes:** `(scan_run_id)`, `(component_id, cve_id, package_name)`.
 
+### `component_packages` (vuln-scan)
+
+Package inventory of each component's latest successful SBOM scan. Converged
+by `ScanService.Run` (after `last_scan_id` moves) from the already
+SHA-256-verified SBOM body, so readers never touch SBOM blobs. Only the run that
+is still `components.last_scan_id` writes it (an older run finishing late is
+skipped), and the diff is applied in short transactions of at most 500 rows.
+The write is not atomic: after a failed chunk, or a superseding run that never
+writes, the inventory stays partly updated until the component's next
+successful scan. Informational
+only — see [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping).
+
+| Column | Type | Description |
+|---|---|---|
+| `component_id` | INTEGER NOT NULL REFERENCES components(id) ON DELETE CASCADE | Owning component |
+| `ecosystem` | TEXT NOT NULL | Gate ecosystem id (`pypi`, `npm`, `maven`, `nuget`, `rubygems`, `go`) |
+| `name` | TEXT NOT NULL | Lowercased match key in `artifacts.name` shape (PEP 503 for pypi, `group:artifact` for maven, `@scope/name` for npm) |
+| `version` | TEXT NOT NULL | Version from the purl; NuGet versions are lowercased (`scanner.CanonicalVersion`) to match `artifacts.version`. Rows stored before that keep their spelling until the component's next SBOM upload replaces the inventory |
+
+**Keys:** PK `(component_id, ecosystem, name, version)` (component filter probe);
+index `(name, ecosystem, version)` (page batch lookup).
+
 ### `cve_ignores` (vuln-scan)
 
 Per-component CVE suppression with optional expiry and AI-draft acceptance flag. The
@@ -797,11 +911,11 @@ matching scope is per-package or per-version depending on `package_version` — 
 | `package_version` | TEXT (nullable) | **Selects the matching scope.** NULL or `''` → per-package (every version of the package, the historical behaviour). Non-empty → per-version: only findings at exactly that version are suppressed |
 | `reason` | TEXT NOT NULL | Operator-supplied explanation |
 | `ai_draft_accepted` | BOOLEAN NOT NULL DEFAULT FALSE | True when reason came verbatim from the AI drafter |
-| `expires_at` | TIMESTAMPTZ | Optional expiry; the ignore-expiry watcher revokes after this time |
+| `expires_at` | TIMESTAMPTZ | Optional expiry. Active means `revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now)`, so an expired ignore stops suppressing new scans and notifications at once; the ignore-expiry watcher revokes it within the hour. Always stored in UTC (data migration `046_cve_ignore_expiry_utc` normalised older SQLite rows); see [Ignore expiry](vulnerability-scan.md#ignore-expiry) |
 | `created_against_run_id` | INTEGER | The scan run that surfaced the CVE |
 | `created_by_email` | TEXT NOT NULL | Operator email (from OIDC or PAT owner) |
 | `created_at` | TIMESTAMPTZ NOT NULL | Creation timestamp |
-| `revoked_at` / `revoked_by_email` | TIMESTAMPTZ / TEXT | Set on manual revoke or expiry |
+| `revoked_at` / `revoked_by_email` | TIMESTAMPTZ / TEXT | Set on manual revoke or expiry (`revoked_by_email = system:ignore-expiry`) |
 
 **Indexes:** UNIQUE `(component_id, cve_id, package_name) WHERE revoked_at IS NULL` (partial — many revoked rows are allowed).
 
@@ -829,6 +943,31 @@ independently.
 
 PRIMARY KEY `(anomaly_id, user_email)` keeps acknowledgements idempotent.
 
+### `project_notification_recipients` + `scan_run_notifications` (vuln-scan)
+
+Per-project recipients for [new-CRITICAL notifications](vuln-notifications.md) and the
+marker that makes the notifier send at most one message per scan run.
+
+| `project_notification_recipients` column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Row ID |
+| `project_id` | INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE | Owning project |
+| `email` | TEXT NOT NULL | Validated, lower-cased address |
+| `created_at` | TIMESTAMPTZ NOT NULL | When the address was added |
+| `created_by` | TEXT NOT NULL | Editor e-mail (empty in no-auth mode) |
+
+**Indexes:** UNIQUE `(project_id, email)`.
+
+| `scan_run_notifications` column | Type | Description |
+|---|---|---|
+| `scan_run_id` | INTEGER PK REFERENCES scan_runs(id) ON DELETE CASCADE | Run whose new CRITICAL findings were handled |
+| `handled_at` | TIMESTAMPTZ NOT NULL | Claim time (mailed, or skipped for lack of recipients) |
+
+A separate table rather than a `scan_runs` column: SQLite has no `ADD COLUMN IF NOT
+EXISTS`, and rebuilding `scan_runs` would cascade-delete `scan_findings`. A failed SMTP
+send (also one aborted by shutdown) deletes the claim so the next cycle retries; a failed
+`QUIT` after the server accepted the message is not a failed send.
+
 ### `audit_log` (vuln-scan extensions)
 
 Migration 035 adds four nullable columns — `component_id`, `scan_run_id`,
@@ -853,6 +992,8 @@ The new event types written by the vuln-scan pipeline:
 | `super_token_used` | Global-token usage (both PAT and Basic-auth paths) |
 | `repo_url_changed` | PATCH on component metadata |
 | `sbom_integrity_violation` | SBOM SHA-256 mismatch on read |
+| `vuln_notification_sent` | A per-project new-CRITICAL e-mail was sent. `project_id` is set; `metadata_json` holds `recipient_count`, `finding_count`, `scan_run_ids`, `component_ids` — never the addresses |
+| `notification_recipients_changed` | A project's notification recipient list changed. `metadata_json` holds `added`, `removed`, `total` counts |
 | `scan.new_critical` / `scan.new_high` / `scan.anomaly_detected` / `ignore.expired` | Alert events (audit-only today; channel dispatch is a follow-up) |
 
 ### `schema_migrations`
@@ -866,7 +1007,13 @@ Tracks which SQL migrations have been applied. Prevents re-running migrations.
 
 ### `data_migrations`
 
-Tracks Go-level data backfills run after SQL migrations (see `internal/config/data_migrations.go`). Used when the rewrite logic is more natural in Go than in cross-dialect SQL — for example reusing existing canonicalization helpers. Numbering is independent of `schema_migrations`.
+Tracks Go-level data backfills run after SQL migrations (see `internal/config/data_migrations.go`). Used when the rewrite logic is more natural in Go than in cross-dialect SQL — for example reusing existing canonicalization helpers. Rows are keyed by **name**, independently of `schema_migrations`. A new data migration takes the next number after the latest SQL migration file at the time it is written, but that number is only part of the name: execution order is the order of the `dataMigrations` slice (e.g. `045_…` must stay after `025_…`).
+
+**Newer database refused.** Before it applies anything, `runDataMigrations` lists the applied names and fails startup when one is unknown to the binary (`checkNoNewerDataMigrations`; the known names are the `dataMigrations` slice, the `retiredDataMigrations` list, and `028_docker_manifest_meta_backfill`, which runs outside the slice). The error says `database was migrated by a newer release`. Data migrations rewrite artifact IDs, so an older binary on a migrated database refuses clean cached artifacts and can miss quarantines stored under the new IDs. This catches a rollback without restoring the pre-upgrade backup and an old replica that restarts after the upgrade. It cannot stop releases older than this check, so an upgrade from them still needs every old replica stopped first (see [Upgrading to this release](deployment.md#no-rolling-upgrade-stop-every-old-replica-first)). Because of this check a data migration name must **never be removed or renamed** once a build has shipped it: every database that ran it would refuse to start. To retire a migration, move its name to `retiredDataMigrations` (it already holds `026_cve_ignore_expiry_utc`, the pre-release name of `046_cve_ignore_expiry_utc` that only development databases carry).
+
+**Concurrent replicas.** On PostgreSQL, `initPostgres` wraps both `runMigrations` and `runDataMigrations` in `withPostgresMigrationLock`: a session advisory lock (key `0x7367772d6d6967`, ASCII "sgw-mig") taken with a `pg_try_advisory_lock` poll on a dedicated connection outside the application pool (dial timeout 30 s). Replicas that start together therefore migrate one after another instead of racing on the `schema_migrations` / `data_migrations` primary keys. A waiting replica logs the holder pid every 30 s and fails startup after 15 minutes. The wait is bounded even on a half-open lock connection: the polling queries carry the overall deadline as their context and the lock socket carries it as a read/write deadline until the lock is acquired (lib/pq only sends a cancel request on context expiry and keeps waiting for the server); the socket deadline is then cleared so long migrations keep the lock. The socket is wrapped so that any deadline lib/pq sets on it (it sets one for `connect_timeout` / `PGCONNECT_TIMEOUT` and resets it to none after the startup handshake) is clamped to the lock deadline until the lock is held. Requires a direct connection or a session-mode pooler — see [Deployment → HA Setup](deployment.md#ha-setup-with-postgresql--s3). SQLite is single-node and takes no lock.
+
+**Audit.** A data migration that revokes an override (`025_override_canonical_names`, `045_override_unique_index_canonical_name`, `049_nuget_canonical_artifact_ids`) writes one `OVERRIDE_REVOKED` audit row per revoked override in the same transaction (`user_email = migration:<n>`, `project_id` of the override, `metadata_json = {"override_id", "kept_override_id", "migration"}`); `audit_log` stays INSERT-only. These rows are written with a plain INSERT inside the migration transaction, not through `adapter.WriteAuditLog`, so they **do not trigger alerts** (webhook / Slack / email). Filter them by `user_email LIKE 'migration:%'`. The ids of renamed and revoked rows are also logged.
 
 | Column | Type | Description |
 |---|---|---|
@@ -879,18 +1026,63 @@ Throughout the system, artifacts are identified by the composite string `"{ecosy
 
 - `pypi:requests:2.32.3`
 - `npm:chalk:5.3.0`
-- `nuget:Newtonsoft.Json:13.0.3`
-- `docker:docker_io_library_postgres:18.2-alpine` — see Docker note below
-- `maven:org.apache.commons:commons-lang3:3.14.0` (4-part: `ecosystem:groupId:artifactId:version`)
+- `npm:_7_angular_core:17.0.0` — scoped `@angular/core`; see npm note below
+- `nuget:newtonsoft.json:13.0.3` (NuGet id and version are lowercased — `scanner.CanonicalArtifactID`)
+- `docker:_pull_docker.io_slibrary_spostgres:18.2-alpine` — see Docker note below
+- `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar` (5-part: `ecosystem:groupId:artifactId:version:filename`, one ID per repository file; legacy rows written before #411 use the 4-part GAV form, see [Maven artifact ID](adapters.md#maven-artifact-id-format))
 - `rubygems:rake:13.2.1`
 - `go:golang.org/x/text:v0.14.0`
 
-**Docker:** the `name` segment is **not** the original `registry/path` — `internal/adapter/docker.MakeSafeName(registry, imagePath)` slug-encodes registry + path into a filesystem-safe identifier (slashes/dots become underscores). Examples:
+**Docker:** the `name` segment is **not** the original `registry/path` — `internal/adapter/docker.MakeSafeName(registry, imagePath)` escapes registry + path injectively into a filesystem-safe identifier (`_pull_` + escaped `registry/path` for upstream images, `_push_` + escaped name for pushed ones; `/` → `_s`, `_` → `_u`, see [Docker artifact ids](adapters.md#docker-artifact-ids)). Examples:
 
-- `docker:docker_io_library_postgres:18.2-alpine` (a tag pull)
-- `docker:docker_io_library_postgres:sha256:1b13c640...` (a manifest-digest pull — version is the full `sha256:...` digest)
-- `docker:docker_io_pgvector_pgvector:sha256:b48c110f...`
+- `docker:_pull_docker.io_slibrary_spostgres:18.2-alpine` (a tag pull)
+- `docker:_pull_docker.io_slibrary_spostgres:sha256:1b13c640...` (a manifest-digest pull — version is the full `sha256:...` digest)
+- `docker:_pull_docker.io_spgvector_spgvector:sha256:b48c110f...`
+
+Rows written before #415 use the legacy form (`docker:docker_io_library_postgres:…`) until data migration `051_docker_upstream_artifact_ids` rewrites them.
 
 The same image can therefore appear as multiple rows: one per tag pull and one per manifest digest accessed by clients. The Docker UI groups these by repository name (see `docker_repositories`), and the resolved tag→digest mapping lives in `docker_tags`.
+
+**npm:** scoped packages encode the name segment as `_<len(scope)>_<scope>_<name>` (`@foo/bar` → `_3_foo_bar`); unscoped names are verbatim. npm forbids unscoped names starting with `_`, so the two never collide. `artifacts.name` keeps the real name (`@foo/bar`). Helpers: `scanner.EncodeNPMArtifactName` / `DecodeNPMArtifactName`. See [npm Artifact ID Format](adapters.md#npm-artifact-id-format).
+
+#### npm scoped artifact IDs (migration 048)
+
+Before issue #412 the npm ID dropped `@` and mapped `/` to `_`, so `@foo/bar` and the unscoped `foo_bar` shared one ID: one `artifact_status`, one quarantine, one cache entry. Data migration `048_npm_scoped_artifact_ids` (`internal/config/data_migration_npm_ids.go`) runs once at startup. For every `artifacts` row in `npm` or `npm__<index>` whose `name` starts with `@` and whose ID still has the legacy segment, it does the following in one transaction:
+
+1. Copies the `artifacts` row under the new ID (every column, so later columns are kept).
+2. Repoints `scan_results`, `artifact_status`, `version_diff_results` (`artifact_id` and `previous_artifact`), `artifact_project_usage` and `sbom_metadata` to the new ID.
+3. Does **not** rewrite `audit_log` (append-only). Historical rows keep the legacy ID.
+4. If the legacy status was `QUARANTINED` (hard or soft), keeps the legacy `artifacts` row as a stub and re-inserts a copy of the status under the legacy ID (`last_scan_id` NULL). The stub's `name` becomes the legacy segment (`foo_bar`): the legacy ID is what the unscoped look-alike now requests, so the stub doesn't show up as a second `@foo/bar` artifact. Its `sha256` is cleared (`''`). The scoped package's hash must not pin the look-alike, which would raise a false integrity quarantine on its first fetch. It must also not validate the `@foo/bar` blob that may still be cached under the legacy key: with a project ALLOW on the stub, a `foo_bar` client would otherwise get `@foo/bar`'s bytes. The database cannot tell whether the scoped package or the look-alike caused the quarantine, so both IDs stay blocked. A hard quarantine is never downgraded. A soft-quarantined legacy ID can be released per project with an override as usual. Otherwise the legacy `artifacts` row is deleted, and an unscoped look-alike gets a fresh scan on its next fetch.
+
+Rows whose new ID already exists, or whose ID does not have the legacy shape, are left untouched and logged. The migration is idempotent.
+
+**Legacy overrides.** Before #412, `POST /api/v1/artifacts/{id}/override` took the override name from the ID, so an override for `@foo/bar` was stored as `foo_bar`. It never applied to `@foo/bar`, but with collision-free IDs it would apply to the unscoped package `foo_bar`. Someone could then publish `foo_bar@<v>` and get past a soft quarantine on the admin's ALLOW. Before moving any artifact, the migration checks every active ALLOW override whose `(ecosystem, name)` equals the legacy segment of a scoped artifact in the same ecosystem (`npm` or `npm__<index>`):
+
+- It renames the override to the scoped name (`@foo/bar`), which keeps the admin's intent, and writes an `OVERRIDE_RENAMED` audit row.
+- It revokes the override instead (never deletes it) and writes an `OVERRIDE_REVOKED` audit row in any of these cases:
+  - A real unscoped artifact with that name exists, so the name is ambiguous.
+  - Two scoped names share the segment.
+  - An active override on the scoped name with the same version, scope, project and kind already exists.
+
+  The reason gets the suffix `(revoked by migration 048: …)`.
+
+Audit rows are plain INSERTs in the same transaction, with `user_email = 'migration:048'` and `metadata_json` `{"override_id":N,…,"migration":"048"}`. Revoked overrides stay as history and are not touched. A hand-typed ALLOW on `foo_bar` with no `foo_bar` artifact row, while `@foo/bar` exists, is also renamed to `@foo/bar`. The migration cannot tell it apart from the buggy endpoint's rows, so admins should review the `OVERRIDE_RENAMED` audit rows after the upgrade. DENY overrides are left as they are: the old endpoint only ever wrote ALLOWs, so a DENY on `foo_bar` was typed for the unscoped package. If a scoped artifact's row was already deleted before the upgrade, the migration can't detect a legacy override for it, and that override stays under the legacy name.
+
+**Cache blobs** are not moved. The first fetch under the new ID is a cache miss, which re-downloads, re-verifies the recorded SHA-256 and rescans. The old blob stays under the legacy path. The npm adapter treats a cached blob as a miss when it has no `artifacts` row or the row's `sha256` is empty (a legacy stub), and deletes it under the per-artifact lock. A leftover blob therefore cannot trip the cache-hit integrity check (`403 integrity_violation`) for the unscoped look-alike that now owns the legacy ID.
+
+**What happens to a legacy stub on the next fetch.** The next `foo_bar@<v>` request goes through the first-download path:
+
+- A hard stub is refused before any download (`RefuseHardQuarantine`).
+- A soft stub is fetched from upstream, treated as a first download by `VerifyUpstreamIntegrity` (empty stored hash), scanned, and persisted with the real SHA-256. The fresh verdict and project overrides then decide as usual.
+
+Nothing has to be done by hand. If a project should keep `foo_bar` blocked regardless of the new scan, add a project DENY override for it.
+
+**Recovering a collision-only integrity quarantine.** If the legacy ID was hard-quarantined by an integrity check, the scoped ID inherits a hard quarantine, which can't be released. Integrity quarantines start with `integrity:` and record a `cached file SHA256 mismatch` or upstream mutation in `audit_log`. If the cause was only the old collision (the scoped and unscoped tarballs replaced each other under one ID), an admin can recover:
+
+1. Confirm the expected/actual SHA-256 in the `INTEGRITY_VIOLATION` audit row matches the two twin tarballs.
+2. Delete the artifact with `DELETE /api/v1/artifacts/{id}` for the new ID. This removes the cache blob, `scan_results` and the status, and writes `ARTIFACT_DELETED`.
+3. Let the next client fetch re-download, scan and persist a fresh row.
+
+Do the same for the legacy stub ID if the unscoped package is legitimate. Do not do this for an integrity quarantine you cannot attribute to the collision.
 
 This ID is used as the primary key in the `artifacts` table and as the `artifact_id` foreign key in related tables. It is computed by `model.Artifact.ID()` and URL-encoded/decoded when used in API paths.

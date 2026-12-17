@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -271,10 +272,29 @@ func (s *SyncService) syncTag(ctx context.Context, repo DockerRepository, tag Do
 			Reason:     policyResult.Reason,
 		})
 		return
+	}
+
+	// The artifact row (sha256), the tag and the cached manifest change
+	// together under the artifact lock. An unlocked cache hit that sees the
+	// new sha256 with the old manifest re-checks under this lock
+	// (adapter.VerifyCacheHitIntegrity) instead of quarantining (#416).
+	unlock := adapter.ArtifactLocker.Lock(artifactID)
+	defer unlock()
+
+	switch policyResult.Action {
 	case policy.ActionQuarantine:
 		now := time.Now().UTC()
+		_, sharedReason := policyResult.SharedAction()
 		_ = s.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes,
-			model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+			model.StatusQuarantined, sharedReason, &now, scanResults)
+		// The cached manifest is the previous digest's: drop it, so the row's
+		// new sha256 never meets it (a release would otherwise end in an
+		// integrity quarantine). The next pull re-fetches.
+		if s.cache != nil {
+			if err := s.cache.Delete(ctx, artifactID); err != nil && !errors.Is(err, cache.ErrNotFound) {
+				log.Warn().Err(err).Str("artifact", artifactID).Msg("docker sync: dropping the previous cached manifest failed")
+			}
+		}
 		_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -304,6 +324,15 @@ func (s *SyncService) syncTag(ctx context.Context, repo DockerRepository, tag Do
 		}
 
 		if s.cache != nil {
+			// Drop the previous manifest first: the row already holds the new
+			// sha256, so if the write below fails the entry must be a miss
+			// (re-fetch), never the old manifest (an integrity quarantine on
+			// the next cache hit). Object stores keep one object per content
+			// sha256, so without this the old object could also stay next
+			// to the new one (#416).
+			if err := s.cache.Delete(ctx, artifactID); err != nil && !errors.Is(err, cache.ErrNotFound) {
+				log.Warn().Err(err).Str("artifact", artifactID).Msg("docker sync: dropping the previous cached manifest failed")
+			}
 			cacheTmp, err := writeManifestToTemp(manifestBytes)
 			if err == nil {
 				defer os.Remove(cacheTmp)
@@ -316,7 +345,9 @@ func (s *SyncService) syncTag(ctx context.Context, repo DockerRepository, tag Do
 					SHA256:    manifestSHA,
 					SizeBytes: int64(len(manifestBytes)),
 				}
-				_ = s.cache.Put(ctx, cacheArtifact, cacheTmp)
+				if err := s.cache.Put(ctx, cacheArtifact, cacheTmp); err != nil {
+					log.Warn().Err(err).Str("artifact", cacheArtifact.ID).Msg("docker: cache put failed; artifact will be re-fetched and re-scanned on next request")
+				}
 			}
 		}
 	}

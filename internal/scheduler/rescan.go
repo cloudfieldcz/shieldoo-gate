@@ -192,8 +192,16 @@ func (s *RescanScheduler) selectArtifacts(ctx context.Context) ([]artifactRow, e
 // rescanArtifact performs the rescan pipeline for a single artifact:
 // cache check -> scan -> policy evaluate -> update status + audit log.
 func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
-	// 1. Verify artifact still exists in cache.
+	// 1. Verify artifact still exists in cache. A row with an empty sha256
+	// (typosquat synthetic row, migration-048 legacy stub) vouches for no
+	// bytes, so a blob under its id is treated as a miss, like the npm serve
+	// path does; the integrity check would otherwise write an unreleasable
+	// hard INTEGRITY quarantine.
 	localPath, err := s.cache.Get(ctx, art.ID)
+	if err == nil && art.SHA256 == "" {
+		log.Warn().Str("artifact", art.ID).Msg("rescan scheduler: artifact row has no SHA-256, treating as cache miss")
+		err = cache.ErrNotFound
+	}
 	if err != nil {
 		if err == cache.ErrNotFound {
 			// Artifact evicted from cache. Clear rescan_due_at, skip.
@@ -206,8 +214,10 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	}
 
 	// 2. SHA256 integrity verification — FAIL-CLOSED.
-	// If the cached file has been tampered with, quarantine immediately.
-	if err := adapter.VerifyCacheIntegrity(s.db, art.ID, localPath); err != nil {
+	// If the cached file has been tampered with, quarantine immediately. The
+	// scheduler does not hold the artifact lock: a mismatch is re-checked
+	// under it, so a concurrent Docker tag sync is not mistaken for tampering (#416).
+	if localPath, err = adapter.VerifyCacheHitIntegrity(ctx, s.db, s.cache, art.ID, localPath); err != nil {
 		log.Error().Err(err).Str("artifact", art.ID).Msg("SECURITY: rescan integrity violation — cached file tampered")
 		// VerifyCacheIntegrity already quarantined the artifact and wrote audit log.
 		return
@@ -267,7 +277,9 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	if len(decision.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(ctx, s.db, decision, art.ID, "rescan", "", "")
 	}
-	if decision.Action == policy.ActionRetryLater {
+	// The stored status comes from the shared verdict (ADR-023).
+	sharedAction, sharedReason := decision.SharedAction()
+	if sharedAction == policy.ActionRetryLater {
 		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
 		return
 	}
@@ -293,12 +305,14 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	switch decision.Action {
+	// Each UPDATE matches only a PENDING_SCAN row, so a hard quarantine
+	// written during the rescan is never overwritten.
+	switch sharedAction {
 	case policy.ActionQuarantine, policy.ActionBlock:
 		// Reclassify as quarantined.
 		_, err = tx.Exec(
-			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ?, rescan_due_at = NULL WHERE artifact_id = ?`,
-			string(model.StatusQuarantined), decision.Reason, now, art.ID,
+			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ?, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
+			string(model.StatusQuarantined), sharedReason, now, art.ID,
 		)
 		if err != nil {
 			log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to update status to quarantined")
@@ -317,13 +331,13 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 		_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: art.ID,
-			Reason:     fmt.Sprintf("reclassified during scheduled rescan: %s", decision.Reason),
+			Reason:     fmt.Sprintf("reclassified during scheduled rescan: %s", sharedReason),
 		})
 
 	case policy.ActionAllowWithWarning:
 		// Artifact is servable but has warnings — update status to CLEAN with explicit audit trail.
 		_, err = tx.Exec(
-			`UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ?`,
+			`UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
 			string(model.StatusClean), art.ID,
 		)
 		if err != nil {
@@ -349,7 +363,7 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	default:
 		// ActionAllow: update status to CLEAN (no automatic next rescan).
 		_, err = tx.Exec(
-			`UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ?`,
+			`UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
 			string(model.StatusClean), art.ID,
 		)
 		if err != nil {

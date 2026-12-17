@@ -135,7 +135,8 @@ func ApplyPolicyWarnings(w http.ResponseWriter, ctx context.Context, db *config.
 // should return immediately. Returns false if the artifact may be served.
 //
 // When the license is blocked, a 403 JSON error is written with a
-// LICENSE_BLOCKED audit event. When the license triggers a warning, the
+// LICENSE_BLOCKED audit event, at most once per (artifact, project) and
+// LicenseBlockedAuditInterval. When the license triggers a warning, the
 // X-Shieldoo-Warning header is set and serving continues.
 func CheckCacheHitLicensePolicy(
 	w http.ResponseWriter,
@@ -150,11 +151,21 @@ func CheckCacheHitLicensePolicy(
 	result := policyEngine.EvaluateLicensesOnly(ctx, artifactID)
 
 	if result.Action == policy.ActionBlock {
-		_ = WriteAuditLogCtx(ctx, db, model.AuditEntry{
-			EventType:  model.EventLicenseBlocked,
-			ArtifactID: artifactID,
-			Reason:     result.Reason,
-		})
+		// Debounced per (artifact, project): a docker pull's manifest HEAD
+		// and GET both reach this gate. The request is refused either way.
+		key := auditKey{artifactID: artifactID}
+		if p := project.FromContext(ctx); p != nil {
+			key.projectID = p.ID
+		}
+		if licenseBlockedAudit.allow(key) {
+			if err := WriteAuditLogCtx(ctx, db, model.AuditEntry{
+				EventType:  model.EventLicenseBlocked,
+				ArtifactID: artifactID,
+				Reason:     result.Reason,
+			}); err != nil {
+				licenseBlockedAudit.forget(key)
+			}
+		}
 		WriteJSONError(w, http.StatusForbidden, ErrorResponse{
 			Error:    "blocked by license policy",
 			Artifact: artifactID,
@@ -259,9 +270,9 @@ func TriggerAsyncScan(ctx context.Context, artifact scanner.Artifact, localPath 
 	s := *ptr
 	s.ScanAsync(ctx, artifact, localPath, func(result scanner.ScanResult) {
 		if result.Verdict == scanner.VerdictMalicious {
-			description := "sandbox behavioral analysis detected malicious behavior"
+			description := model.HardQuarantinePrefixSandbox + " detected malicious behavior"
 			if len(result.Findings) > 0 {
-				description = "sandbox behavioral analysis: " + result.Findings[0].Description
+				description = model.HardQuarantinePrefixSandbox + ": " + result.Findings[0].Description
 			}
 			_, _ = db.Exec(
 				"UPDATE artifact_status SET status = 'QUARANTINED', quarantine_reason = ?, quarantined_at = CURRENT_TIMESTAMP WHERE artifact_id = ?",
@@ -474,6 +485,16 @@ func WriteAuditLogCtx(ctx context.Context, db *config.GateDB, entry model.AuditE
 	return WriteAuditLog(db, entry)
 }
 
+// DetachedAuditContext returns a context for writing audit rows after the
+// response may already have been sent: it is NOT cancelled when parent is
+// (client disconnects must not drop audit rows) but keeps every request-scoped
+// value of parent — most importantly the resolved project, so
+// WriteAuditLogCtx still stamps project_id. The returned context has its own
+// timeout; callers must call the returned cancel func.
+func DetachedAuditContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), timeout)
+}
+
 // isLicenseReason returns true when the reason string came from the license
 // policy evaluator (e.g. `license "GPL-3.0-only" blocked by …`). Kept as a
 // prefix match — the evaluator emits a stable shape, no need for regex.
@@ -507,7 +528,7 @@ func WriteAuditLog(db *config.GateDB, entry model.AuditEntry) error {
 	if err != nil {
 		return fmt.Errorf("adapter: writing audit log: %w", err)
 	}
-	if a := globalAlerter.Load(); a != nil {
+	if a := globalAlerter.Load(); a != nil && allowAlert(entry) {
 		(*a).Dispatch(context.Background(), entry)
 	}
 	return nil
@@ -527,11 +548,13 @@ func UpdateLastAccessedAt(db *config.GateDB, artifactID string) {
 }
 
 // GetArtifactStatus retrieves the current status of an artifact by ID.
-// Returns (nil, nil) when no row is found.
+// Returns (nil, nil) when no row is found. A NULL quarantine_reason (legacy
+// rows) reads as empty: on a QUARANTINED row that is a hard quarantine
+// (security invariant 1), refused with 403 rather than a read error (#418).
 func GetArtifactStatus(db *config.GateDB, artifactID string) (*model.ArtifactStatus, error) {
 	var status model.ArtifactStatus
 	err := db.Get(&status,
-		`SELECT artifact_id, status, quarantine_reason, quarantined_at, released_at, rescan_due_at, last_scan_id
+		`SELECT artifact_id, status, COALESCE(quarantine_reason, '') AS quarantine_reason, quarantined_at, released_at, rescan_due_at, last_scan_id
 		 FROM artifact_status WHERE artifact_id = ?`, artifactID)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -609,19 +632,28 @@ func InsertArtifact(db *config.GateDB, artifactID string, artifact model.Artifac
 		return fmt.Errorf("adapter: inserting artifact %s: %w", artifactID, err)
 	}
 
+	// A hard quarantine is never overwritten (ADR-023): the upsert skips it.
+	// A PENDING_SCAN row gets a rescan time, so the scheduler retries it.
+	rescanDueAt := status.RescanDueAt
+	if status.Status == model.StatusPendingScan && rescanDueAt == nil {
+		due := time.Now().UTC()
+		rescanDueAt = &due
+	}
 	_, err = tx.Exec(
 		`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at, released_at, rescan_due_at, last_scan_id)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (artifact_id) DO UPDATE SET
 		     status = EXCLUDED.status, quarantine_reason = EXCLUDED.quarantine_reason,
 		     quarantined_at = EXCLUDED.quarantined_at, released_at = EXCLUDED.released_at,
-		     rescan_due_at = EXCLUDED.rescan_due_at, last_scan_id = EXCLUDED.last_scan_id`,
+		     rescan_due_at = EXCLUDED.rescan_due_at, last_scan_id = EXCLUDED.last_scan_id
+		 WHERE NOT (artifact_status.status = 'QUARANTINED'
+		            AND (artifact_status.quarantine_reason IS NULL OR NOT (`+model.SQLIsSoftQuarantine("artifact_status.quarantine_reason")+`)))`,
 		artifactID,
 		status.Status,
 		status.QuarantineReason,
 		status.QuarantinedAt,
 		status.ReleasedAt,
-		status.RescanDueAt,
+		rescanDueAt,
 		status.LastScanID,
 	)
 	if err != nil {
@@ -761,6 +793,7 @@ func PersistTyposquatBlock(db *config.GateDB, artifactID string, ecosystem scann
 	if len(result.Findings) > 0 {
 		reason = "typosquat: " + result.Findings[0].Description
 	}
+	reason = model.SoftReason(reason)
 
 	quarantinedAt := now
 	status := model.ArtifactStatus{
@@ -793,11 +826,50 @@ func ComputeSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// CacheReader is the read side of cache.CacheStore, used to re-read a cache
+// entry under the artifact lock.
+type CacheReader interface {
+	Get(ctx context.Context, artifactID string) (localPath string, err error)
+}
+
+// VerifyCacheHitIntegrity verifies a cache entry read WITHOUT holding
+// ArtifactLocker (the unlocked fast path of a cache hit). A writer that
+// replaces an existing artifact id (Docker tag sync) updates artifacts.sha256
+// and the cache under ArtifactLocker, so an unlocked reader can see the new
+// sha256 with the old file (#416). On a mismatch it therefore takes the lock,
+// re-reads the cache entry and the DB sha256 and calls VerifyCacheIntegrity,
+// which quarantines only if the mismatch persists. It returns the path to
+// serve: localPath, or the re-read entry. A cache miss on the re-read is an
+// error without a quarantine (the writer removed the entry). FAIL-CLOSED.
+//
+// The caller MUST NOT hold ArtifactLocker for artifactID (the lock is not
+// reentrant); a caller that holds it calls VerifyCacheIntegrity directly.
+func VerifyCacheHitIntegrity(ctx context.Context, db *config.GateDB, store CacheReader, artifactID, localPath string) (string, error) {
+	var dbSHA256 string
+	if err := db.Get(&dbSHA256, `SELECT sha256 FROM artifacts WHERE id = ?`, artifactID); err == nil {
+		if fileSHA256, err := ComputeSHA256(localPath); err == nil && fileSHA256 == dbSHA256 {
+			return localPath, nil
+		}
+	}
+	unlock := ArtifactLocker.Lock(artifactID)
+	defer unlock()
+	fresh, err := store.Get(ctx, artifactID)
+	if err != nil {
+		return "", fmt.Errorf("integrity: re-reading cache entry of %s: %w", artifactID, err)
+	}
+	if err := VerifyCacheIntegrity(db, artifactID, fresh); err != nil {
+		return "", err
+	}
+	return fresh, nil
+}
+
 // VerifyCacheIntegrity verifies that the cached file at localPath matches
 // the SHA256 stored in the artifacts table. FAIL-CLOSED: returns error on
 // any failure (DB error, IO error, mismatch). On SHA256 mismatch, the
 // artifact is automatically quarantined and an INTEGRITY_VIOLATION audit
-// event is written.
+// event is written. The caller must hold ArtifactLocker for artifactID (or
+// otherwise exclude a concurrent writer of the id); an unlocked cache hit
+// uses VerifyCacheHitIntegrity.
 func VerifyCacheIntegrity(db *config.GateDB, artifactID, localPath string) error {
 	var dbSHA256 string
 	err := db.Get(&dbSHA256, `SELECT sha256 FROM artifacts WHERE id = ?`, artifactID)
@@ -811,7 +883,7 @@ func VerifyCacheIntegrity(db *config.GateDB, artifactID, localPath string) error
 	}
 
 	if dbSHA256 != fileSHA256 {
-		reason := fmt.Sprintf("INTEGRITY VIOLATION: cached file SHA256 mismatch (expected=%s, got=%s)", dbSHA256, fileSHA256)
+		reason := fmt.Sprintf(model.HardQuarantinePrefixIntegrity+": cached file SHA256 mismatch (expected=%s, got=%s)", dbSHA256, fileSHA256)
 		now := time.Now().UTC()
 		if _, qErr := db.Exec(
 			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ? WHERE artifact_id = ?`,
@@ -857,7 +929,7 @@ func VerifyUpstreamIntegrity(db *config.GateDB, artifactID, newSHA256 string) er
 	}
 
 	if existingSHA256 != newSHA256 {
-		reason := fmt.Sprintf("INTEGRITY VIOLATION: upstream content changed (known=%s, downloaded=%s)", existingSHA256, newSHA256)
+		reason := fmt.Sprintf(model.HardQuarantinePrefixIntegrity+": upstream content changed (known=%s, downloaded=%s)", existingSHA256, newSHA256)
 		now := time.Now().UTC()
 		if _, qErr := db.Exec(
 			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ? WHERE artifact_id = ?`,

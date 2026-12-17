@@ -41,6 +41,10 @@ expiry server-side. The `OIDCMiddleware` validates only the session cookie — I
 presented on `Authorization` are **no longer accepted**; API clients use PATs. A janitor
 goroutine sweeps expired sessions.
 
+> Amended by [ADR-024](ADR-024-admin-session-lifetime.md): the UI refreshes the session on
+> user activity, and every refresh is capped at `auth.session_max_lifetime` (default 12h)
+> from login.
+
 ### 3. Identity trust (HIGH) — single-tenant IdP
 
 `email_verified` is now honored: a token whose email is explicitly unverified is rejected

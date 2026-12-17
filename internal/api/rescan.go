@@ -46,9 +46,14 @@ func (s *Server) handleManualRescan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no prior scan to rescan; upload an SBOM first")
 		return
 	}
-	body, err := s.vulnDeps.ScanService.GetSBOM(r.Context(), *comp.LastScanID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	// A disabled project gets no scans (#417), like SBOM upload.
+	var projectEnabled bool
+	if err := s.db.QueryRowContext(r.Context(), `SELECT enabled FROM projects WHERE id = ?`, comp.ProjectID).Scan(&projectEnabled); err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if !projectEnabled {
+		writeError(w, http.StatusConflict, "project is disabled: re-enable the project before rescanning its components")
 		return
 	}
 	user := auth.UserFromContext(r.Context())
@@ -56,8 +61,16 @@ func (s *Server) handleManualRescan(w http.ResponseWriter, r *http.Request) {
 	if user != nil {
 		byEmail = user.Email
 	}
-	run, err := s.vulnDeps.ScanService.Submit(r.Context(), comp.ID, bytesReader(body), int64(len(body)),
-		"application/vnd.cyclonedx+json", component.TriggerManual, byEmail)
+	// Replay re-verifies the SBOM's SHA-256 and creates the run only while
+	// LastScanID is still the component's newest scan (#423). Between the Get
+	// above and the insert an SBOM upload may have landed or a scan may be in
+	// flight; replaying the old SBOM then would publish it over the newer scan.
+	run, err := s.vulnDeps.ScanService.Replay(r.Context(), comp.ID, *comp.LastScanID, component.TriggerManual, byEmail)
+	if errors.Is(err, component.ErrReplaySuperseded) {
+		writeError(w, http.StatusConflict,
+			"a scan of this component is in progress or a newer SBOM was scanned since its last scan; retry once it has finished")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -75,20 +88,3 @@ func (s *Server) handleManualRescan(w http.ResponseWriter, r *http.Request) {
 	s.runScanInBackground(run.ID)
 	writeJSON(w, http.StatusAccepted, map[string]any{"scan_run_id": run.ID})
 }
-
-// bytesReader wraps a []byte as io.Reader without importing bytes.
-type byteSliceReader struct {
-	data []byte
-	pos  int
-}
-
-func (b *byteSliceReader) Read(p []byte) (int, error) {
-	if b.pos >= len(b.data) {
-		return 0, ioEOF()
-	}
-	n := copy(p, b.data[b.pos:])
-	b.pos += n
-	return n, nil
-}
-
-func bytesReader(b []byte) *byteSliceReader { return &byteSliceReader{data: b} }

@@ -26,6 +26,7 @@ All adapters (except Docker, see below) follow this pattern when a client reques
 4. Check artifact_status in DB:
    │
    ├── QUARANTINED → return 403 with JSON error
+   ├── PENDING_SCAN, scanner unavailable → return 503 + Retry-After
    ├── CLEAN (cached) → serve from local cache
    └── Not found → continue to step 5
    │
@@ -54,6 +55,10 @@ When an artifact is blocked or quarantined, the adapter returns HTTP 403 with:
 ```
 
 The `error` field is `"blocked"` when the policy action is BLOCK, or `"quarantined"` when the action is QUARANTINE.
+
+### Scan-Unavailable Response
+
+A request that cannot get a verdict because a **required** scanner is unavailable is not a block: the adapter answers **`503 Service Unavailable`** with a `Retry-After` header (`policy.retry_after`, default 30s, plus up to 20% jitter) and an `"error": "scanner unavailable"` JSON body. This applies to the fresh pipeline (`policy.on_scan_error: quarantine`, retryable error) and to a **cached** artifact whose shared status is `PENDING_SCAN` with reason `scan pending: required scanner unavailable` (for example, another project pulled it through an ALLOW override during the outage), on every serve path: cache hit, post-lock cache hit, and the Docker manifest `HEAD`. `adapter.WriteQuarantineRefusal` picks the status after `adapter.QuarantineBlocks` refused the request, so the status code never turns a block into a serve. The cached row gets 503 only when all of these hold (`adapter.ScanPendingRefusal`): the row is scan pending, `policy.on_scan_error` is `quarantine` (under `block` the fresh pull answers 403, and so does the cache hit), and the project holds no DENY override (a DENY is a block). Every other refusal, and policy blocks in general, keep `403`, Go modules included. Every adapter writes exactly one `BLOCKED` audit row for each refused cache hit, on the pre-lock cache hit and on the post-lock re-check (`adapter.RefuseCachedHit`; Docker manifest `HEAD` probes are not audited); it says `scan pending (cached)` for a 503 refusal and `quarantined (cached)` otherwise. A hard quarantine refused on a cache miss (`adapter.RefuseHardQuarantine`, before any upstream download) writes a `BLOCKED` row with reason `hard quarantine (cache miss)`. A Maven file refused because its GAV row carries a hard quarantine (legacy GAV row or version-scoped manual quarantine, checked before the per-file lookup and again under the artifact lock, before the download) writes a `BLOCKED` row for the **requested file id** with reason `hard quarantine (GAV)` and `metadata_json` `{"quarantined_artifact_id": "<GAV id>"}`. A `QUARANTINED` row with a NULL or empty `quarantine_reason` (legacy manual quarantine) is a hard quarantine on every path, also for a project with an active ALLOW override: a refusal plus the audit row, never a 503 status read error. Exception: the Docker manifest `HEAD` probe answers 403 without an audit row (the follow-up GET writes it). BLOCKED rows are always written; their Slack/webhook/email alerts are debounced per (artifact, project, reason) and 15 minutes (see [Configuration](configuration.md)). See [Scanner Failure Policy](policy.md#scanner-failure-policy).
 
 ### Upstream Metadata Proxy Size Limit
 
@@ -100,7 +105,7 @@ Shieldoo Gate stores every PyPI artifact under its **PEP 503 canonical name**. T
 
 The allowlist parser and the override-creation API canonicalize their input, so an admin may write `pypi:strawberry-graphql:==0.263.0` or `pypi:strawberry_graphql:==0.263.0` interchangeably; both round-trip to the canonical form. See [ADR-003](adr/ADR-003-pypi-canonical-package-names.md) for the full rationale.
 
-### Multi-Upstream Indexes
+### PyPI Multi-Upstream Indexes
 
 `upstreams.pypi` accepts the structured `{ default, extra_indexes }` form (a bare
 string is equivalent to `{ default }`). PyPI is the **reference adapter** for the
@@ -187,7 +192,30 @@ Scoped packages are registered as the three explicit `/@{scope}/...` routes abov
 
 3. Scoped packages (`@org/package`) are supported via the dedicated `/@{scope}/...` routes plus `%2f`-decoding middleware.
 
-### Multi-Upstream Indexes
+### npm Artifact ID Format
+
+npm artifact IDs are `npm:<name-segment>:<version>` (`npm__<index>:...` for an extra index). The name segment is built by `scanner.EncodeNPMArtifactName` and is collision-free (issue #412):
+
+| Package | Artifact ID |
+|---|---|
+| `lodash` | `npm:lodash:4.17.21` |
+| `foo_bar` | `npm:foo_bar:1.0.0` |
+| `@foo/bar` | `npm:_3_foo_bar:1.0.0` |
+| `@angular/core` | `npm:_7_angular_core:17.0.0` |
+
+- Unscoped names are used verbatim.
+- Scoped names become `_<len(scope)>_<scope>_<name>`. The decimal scope length keeps the boundary unambiguous when the scope or name contains `_` (`@a_b/c` → `_3_a_b_c`, `@a/b_c` → `_1_a_b_c`).
+- npm forbids package names starting with `_` or `.`, and the adapter rejects such unscoped names with `400` on every unscoped route. An unscoped request therefore can never address a scoped package's ID, verdict, override or cache entry.
+  - **Known limitation:** a private `npm__<index>` registry that accepts unscoped names starting with `_` or `.` (outside npm's naming rules) cannot serve them through the gate. Those requests get `400`.
+- The segment contains no `:` or `/` and stays within the cache backends' `[a-zA-Z0-9._-]` charset. Cache keys derive from the artifact ID (`cache.ArtifactKeySegments`), so a scoped tarball gets its own cache entry.
+- `artifacts.name` keeps the real package name (`@foo/bar`). Overrides, policy and the UI use that name. `scanner.ArtifactIDPackageName` decodes the segment where only an ID is available (artifact override endpoint, project blocked-attempts fallback).
+
+- A cached blob with no `artifacts` row (for example a leftover under a legacy ID) counts as a cache miss. It is re-fetched, scanned and persisted, not refused with `403 integrity_violation`.
+- The typosquat pre-scan writes its synthetic `npm:<segment>:*` row only for an encodable name, and refuses otherwise.
+
+Before this encoding, `@foo/bar` and `foo_bar` shared `npm:foo_bar:<v>`. Data migration `048_npm_scoped_artifact_ids` rewrites existing scoped rows; see [data model](data-model.md#npm-scoped-artifact-ids-migration-048).
+
+### npm Multi-Upstream Indexes
 
 `upstreams.npm` accepts the structured `{ default, extra_indexes }` form (a bare
 string is equivalent to `{ default }`). See [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)
@@ -241,9 +269,9 @@ npm config set registry http://shieldoo-gate:4873/
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/v3/index.json` | Service index — lists available API resources |
-| `GET` | `/v3/registration/{id}/index.json` | Package metadata — registration index, multi-index fan-out entry point (see [Multi-Upstream Indexes](#multi-upstream-indexes-2)) |
+| `GET` | `/v3/registration/{id}/index.json` | Package metadata — registration index, multi-index fan-out entry point (see [NuGet Multi-Upstream Indexes](#nuget-multi-upstream-indexes)) |
 | `GET` | `/v3/registration*/…` (any other registration path, e.g. `/v3/registration5-gz-semver2/{id}/index.json`, `…/{id}/page/{lower}/{upper}.json`, `…/{id}/{version}.json`) | Package metadata under the default upstream's own registration hives — index, pages and leaves, upstream URLs rewritten to the proxy |
-| `GET` | `/v3-flatcontainer/{id}/{version}/{filename}` | **Download .nupkg** — triggers scan if not cached |
+| `GET` | `/v3-flatcontainer/{id}/{version}/{filename}` | **Download .nupkg** — triggers scan if not cached; 404 unless `filename` is `{id}.{version}.nupkg` and `version` is NuGet-normalised |
 | `GET` | `/v3/vulnerabilities/index.json` | Vulnerability index (`VulnerabilityInfo`) — data page URLs rewritten to the proxy |
 | `GET` | `/v3/*`, `/v3-index/*`, `/v3-vulnerabilities/*`, `/v3-flatcontainer/*` (paths other than the routes above) | Passthrough for ancillary resources (repository signatures, vulnerability data pages, the flat-container version list `/v3-flatcontainer/{id}/index.json`) — relayed verbatim and unscanned, never a `.nupkg` |
 
@@ -255,12 +283,18 @@ npm config set registry http://shieldoo-gate:4873/
 
 3. **Package downloads** (`/v3-flatcontainer/...`) trigger scanning. The adapter extracts the package ID, version, and filename, downloads the `.nupkg` file, scans it, and either serves or blocks it.
 
+   **Canonical artifact IDs.** NuGet package ids and versions are case-insensitive, so the adapter canonicalises both at the boundary before anything else runs: the id with `scanner.CanonicalPackageName`, the version with `scanner.CanonicalVersion` (lowercase ASCII `A`–`Z` only, also for `nuget__<index>`). `/v3-flatcontainer/Foo.Bar/2.0.0-RC1/Foo.Bar.2.0.0-RC1.nupkg` and the lowercase form therefore share one artifact ID (`nuget:foo.bar:2.0.0-rc1`), one `artifacts` row, one `artifact_status` (so a manual, threat-feed or any other quarantine blocks every spelling), one cache entry and one set of version-scoped overrides. The upstream request uses the canonical flat-container path (`{id}/{version}/{id}.{version}.nupkg`, lowercase, as the NuGet V3 spec defines it), the typosquat pre-scan and its block rows use the canonical id, and `/v3/registration/{id}/index.json` is fetched with the lowercase id.
+
+   The route is strict about what it accepts (fail closed, both answer **404** before any upstream call):
+   - **Filename** — only `{id}.{version}.nupkg` (compared case-insensitively). A `.nuspec`, `.snupkg` or a filename naming another id or version is refused instead of being answered with the `.nupkg` bytes.
+   - **Normalised version** — `1.0`, `1.0.0.0`, `01.0.0` name the same package as `1.0.0` but would get separate artifact IDs, so a manual quarantine or a version-scoped DENY on `1.0.0` would miss them on an upstream that accepts non-normalised paths (BaGet, Nexus). The version must already be in NuGet normalised form: 3 or 4 numeric parts without leading zeros, a 4th part only when it is not `0`, an optional pre-release label, no build metadata (`+…` is rejected with 400 by the generic version check). NuGet clients always request this form. The `049_nuget_canonical_artifact_ids` data migration (see [Data Model](data-model.md#data_migrations)) folds the case of rows written before this change. It does not rewrite non-normalised versions: such rows keep their legacy ID as history, and the route answers 404 for that version.
+
 4. **Vulnerability audit data** (`NuGetAudit`, enabled by default since .NET 8) also flows through the proxy. The client reads `/v3/vulnerabilities/index.json`, which lists the absolute URLs of the `vulnerability.base.json` / `vulnerability.update.json` data pages. The adapter rewrites those URLs to the proxy origin (same rule as the service index) and relays the pages themselves through the `/v3-vulnerabilities/` passthrough. A build host therefore needs network access to the proxy only — without the rewrite, the client tries to reach `api.nuget.org` directly, so `dotnet restore` in an egress-restricted environment emits warning `NU1900` (*Error occurred while getting package vulnerability data*) and skips the vulnerability audit. `NU1900` is a warning by default: the restore itself still succeeds and fails only when the project treats warnings as errors (`TreatWarningsAsErrors` / `WarningsAsErrors`), so a passing restore does not prove the audit ran.
 
-### Multi-Upstream Indexes
+### NuGet Multi-Upstream Indexes
 
 `upstreams.nuget` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **Resolution.** Per-package **registration** (`/v3/registration/{id}/index.json`)
   fans out across indexes with ordered fallback + `packages` glob scoping; a
@@ -325,27 +359,40 @@ The Docker adapter supports pulling from **multiple upstream registries**. The f
 
 ### Push Support (Internal Images)
 
-When `push.enabled: true` is set in config, the Docker adapter supports `docker push` for **internal namespaces** (images whose first path segment does not contain a dot or colon). Push to upstream registry namespaces (e.g. `ghcr.io/...`) is always rejected.
+When `push.enabled: true` is set in config, the Docker adapter supports `docker push` for **internal namespaces** (images whose first path segment does not contain a dot or colon and is not `library`). Push to upstream registry namespaces (e.g. `ghcr.io/...`) and to any name a client resolves to a Docker Hub official image is always rejected (see *Internal namespace detection* below).
+
+**Push refusal.** A push to a name that is not an internal push target is refused at every push entry point — blob upload start (`POST /v2/{name}/blobs/uploads/`, including the monolithic `?digest=` and the cross-repository `?mount=` forms), chunk `PATCH`, upload completion `PUT` and manifest `PUT` — with `403` and the distribution-spec error code `DENIED` (`{"errors":[{"code":"DENIED",...}]}`), before any session, blob or repository row is created. No audit row is written (the refusal is a static name check, like the other push refusals). When push is disabled altogether, every write (`POST`/`PATCH`/`PUT` under `/v2/`) answers the same `403 DENIED` (detail `push is not enabled on this proxy`).
 
 **Push flow:**
-1. Client initiates blob upload (`POST /v2/{name}/blobs/uploads/`) and receives a session UUID.
-2. Client uploads blob data with digest (`PUT /v2/{name}/blobs/uploads/{uuid}?digest=sha256:...`). The adapter verifies the digest matches the uploaded content.
-3. Client pushes the manifest (`PUT /v2/{name}/manifests/{ref}`). The adapter **scans the manifest before returning success** (Security Invariant #2).
+1. Client initiates blob upload (`POST /v2/{name}/blobs/uploads/`) and receives a session UUID. The session is bound to `{name}`: a `PATCH`/`PUT` of that UUID under another repository's URL answers `404`.
+2. Client uploads blob data with digest (`PUT /v2/{name}/blobs/uploads/{uuid}?digest=sha256:...`). The adapter verifies the digest matches the uploaded content and records that the blob was uploaded to this repository (`docker_blob_uploads`).
+3. Client pushes the manifest (`PUT /v2/{name}/manifests/{ref}`). Every blob the manifest references (config, layers, child manifests of a manifest list) must have been uploaded to **this** repository; otherwise the push is rejected with `400` and the distribution-spec error code `MANIFEST_BLOB_UNKNOWN` (detail: the first missing digest). A manifest may reference at most 1000 blobs (`400 MANIFEST_INVALID` above that). A `PUT` by digest (`/manifests/sha256:...`) must carry content with exactly that digest (`400 DIGEST_INVALID` otherwise). The adapter then **scans the manifest before returning success** (Security Invariant #2). An allowed manifest is committed in a fail-closed order: with a clean verdict on an existing tag, layer refs → tag → status (until the status is written, the new manifest sits under the previous, possibly blocking, status); for a new tag, refs → status → tag; with a non-clean verdict (pushed through an ALLOW override), status → refs → tag. If any step fails the push answers `500`; a failed tag move leaves the tag on the previous manifest.
+   A manifest `PUT` that is rejected (unknown blobs, too many refs, digest mismatch) creates no repository row.
 4. If the scan passes policy evaluation, the manifest is stored, the tag is recorded in `docker_tags`, and `201 Created` is returned.
 5. If the scan fails, the push is rejected with `403 Forbidden`.
 
+**Repository scope (#414).** The blob store is global and content-addressed, but blob visibility is per repository: blob `HEAD`, manifest references and layer `GET` only see blobs uploaded to (or referenced by a manifest in) the same repository. A digest learned from another team's image cannot be mounted by reference into a different repository. Cross-repository mount (`POST .../blobs/uploads/?mount=...&from=...`) is not implemented: the gate opens a normal upload session, so the client uploads the bytes. Uploading the same bytes again into the target repository makes the layer available there. **Known internal repository.** An internal repository row (`docker_repositories.registry = ''`) is *known* only when it holds content: at least one tag (`docker_tags`), one upload (`docker_blob_uploads`) or one blob ref (`docker_blob_refs`) (`GetKnownInternalRepository`). For a known internal repository, manifest `GET`/`HEAD` and layer `GET` are answered from the internal store and never fall through to the upstream registry: an unknown tag or digest answers `404 MANIFEST_UNKNOWN` (`HEAD`: `404`), an unreferenced blob `404`. For any other push-allowed name — no row, or a row without content — manifest and layer requests resolve upstream as a pull-through. Gates before #414 created an internal row on every manifest `GET` of a push-allowed name; such content-less rows do not count, and data migration `050_docker_internal_artifact_ids` deletes them. Blob `HEAD` on a push-allowed name is always answered internally (`200` only for a blob uploaded to this repository, else `404`), so the push client never skips an upload because the layer exists upstream.
+
+**Upgrade note (#414).** Migration `045_docker_blob_uploads` backfills `docker_blob_uploads` from the existing `docker_blob_refs`: every blob already referenced by a manifest in a repository counts as uploaded there. The backfill trusts those refs; a layer that was mounted into a repository by reference before the upgrade (the pre-#414 hole) stays usable in that repository. To audit, look for blobs whose `docker_blob_uploads` rows exist in several repositories and compare with the pushers you expect; deleting the repository or the row removes it.
+
+**License policy on pushed images.** A push scans only the manifest JSON; no SBOM is produced, so a pushed image carries no license metadata. A project with an allowlist (strict) license policy, or `unknown_action: block`, is therefore refused every pushed image on manifest `HEAD`/`GET` and layer `GET` (`403` / `404`). Use a project ALLOW override for internal images such a project needs.
+
 **Internal namespace detection:**
 - Images with a slash where the first segment has no dot/colon are internal (e.g. `myteam/myapp`).
-- Bare names without a slash (e.g. `nginx`) are NOT pushable (they resolve to Docker Hub).
-- Registry-prefixed names (e.g. `ghcr.io/user/app`) are NOT pushable.
+- **The internal namespace overlaps Docker Hub's `org/` namespace.** `grafana/x` is both a push-allowed internal name and the Docker Hub image `docker.io/grafana/x`. Until something is pushed there, pulls of `grafana/x` go to Docker Hub. Once anything is pushed to `grafana/x` (an upload or a tag), the internal repository **shadows** Docker Hub `grafana/x`: every tag of that name, including ones only Docker Hub has, is answered from the internal store (`404` when not pushed). Use a dedicated internal prefix (e.g. `myteam/...`) that is not a Docker Hub organisation you pull from.
+- Bare names without a slash (e.g. `nginx`) are NOT pushable (they resolve to Docker Hub `library/nginx`).
+- **The `library/` namespace is NOT pushable (#421)**, matched case-insensitively as the first path segment, including nested names (`library/nginx`, `Library/nginx`, `library/a/b`); `myteam/library/x` is an ordinary internal name. `library/<x>` is Docker Hub's official image `<x>`, so an internal repository there would shadow the official image for every client that uses the explicit `library/<x>` form. A namespace that merely starts with `library` (e.g. `libraryteam/app`) is an ordinary internal namespace.
+- Registry-prefixed names (e.g. `ghcr.io/user/app`, and the Docker Hub aliases `docker.io/...`, `index.docker.io/...`, `registry-1.docker.io/...`) are NOT pushable.
+- **Existing internal `library/` repositories (upgrade, #421).** A gate before #421 accepted pushes to `library/<x>`. Those `docker_repositories`/`docker_tags`/`docker_blob_uploads` rows are kept (no data migration) but are no longer reachable from the proxy: the internal serve path (manifest `GET`/`HEAD`, blob `HEAD`/`GET`, `tags/list`) uses the same push-target check, so every request for `library/<x>` resolves to Docker Hub as a pull-through. The rows stay visible in the admin Docker repositories view as history; to remove them, delete their tags there (or drop the rows in the database), and re-push such images under an internal namespace (e.g. `myteam/<x>`).
 
 **Blob storage:** Pushed blobs and manifests are stored in the configured `cache.backend` (local / S3 / Azure Blob / GCS) under the `docker-push/` key namespace — **not `/tmp`**. Blobs are content-addressed at `docker-push/blobs/{algo}/{hex[:2]}/{hex}`, so the key is the content hash. Path traversal and non-hex digest values are rejected. See [ADR-009](adr/ADR-009-docker-push-durable-storage.md).
 
 - **Enabling push requires a durable backend.** With the `local` backend, `cache.local.path` must be a persistent directory (not `/tmp`); the gate **fails fast at startup** otherwise. Remote backends (S3/Azure/GCS) are always durable.
 - **Pushed images survive restarts.** Blob HEAD uses `StatBlob` (size, no download) and layer serving streams via `GetBlobStream` to avoid buffering whole layers in memory.
-- **Quarantine gate:** a pushed layer is servable by digest only if referenced by a non-quarantined manifest (`docker_blob_refs`). Layers of a quarantined image are not servable. On a backend/transport error for a known internal repo the serve path **fails closed** (`503`/`404`) and never falls through to the upstream registry.
+- **Serve gates (same as pull-through):** every pushed-image manifest `HEAD`/`GET` (by tag or digest) runs the pull-through cache-hit gates for the requesting project: `adapter.QuarantineBlocks` (a hard quarantine blocks every project; a soft quarantine or a `PENDING_SCAN` row waiting for a required scanner blocks unless the project holds an ALLOW override), answered by `WriteQuarantineRefusal` (`403`, or `503` + `Retry-After` for a scanner outage under `on_scan_error: quarantine`), then `CheckCacheHitLicensePolicy` (project DENY override and the project license policy, `403`). A refused manifest `GET` writes a `BLOCKED` audit row.
+- **Layer gate:** a pushed layer is servable by digest (`GET`) only if referenced (`docker_blob_refs`) by at least one manifest in this repository that passes the same gates for the requesting project; otherwise `404`. Layers of a quarantined, scan-pending, DENY'd or license-blocked image are not served. The refs of a tag are replaced when the tag moves to a new manifest, so the previous manifest's layers are not served through the new manifest's status. Blob `HEAD` is an existence probe **within the repository** (no bytes delivered): it answers `200` only for a blob uploaded to this repository (`docker_blob_uploads`), else `404`. It does not apply the project serve gates — the push client stats every blob right after uploading it, before any manifest references it, and a re-push of a fixed image must be able to skip a base layer shared with a quarantined sibling. The image name is validated (`validateDockerName`) before the push-allowed branch. On a backend/transport error for a known internal repo the serve path **fails closed** (`503`/`404`) and never falls through to the upstream registry.
 - **Manifest `HEAD` is served from the internal store** for push-allowed names (mirrors `GET`): the docker push/pull client issues a manifest `HEAD` existence probe, so an already-pushed image is answered locally and never proxied upstream. For a push-allowed name that misses the internal store (a fresh push target, or a pull-through the gate cannot authenticate to), an upstream `401`/`403` is mapped to **`404`** — the gate never forwards client credentials upstream, so "cannot verify upstream" means "not present here", and the push client proceeds to `PUT`. Genuine upstream `200`/`404` pass through unchanged. (Without this, the manifest `HEAD` leaked an upstream `401` that aborted `docker push`.)
-- **Internal manifests resolve by digest as well as by tag** (`HEAD` and `GET`). `docker pull` resolves a tag and then re-fetches/verifies the manifest by digest; the digest path looks the manifest up via `docker_tags.manifest_digest` (a digest is treated as quarantined if any tag pointing at it is quarantined) and serves the content-addressed body from the durable store. Without by-digest resolution the pull of a pushed image fell through to upstream and failed.
+- **Internal manifests resolve by digest as well as by tag** (`HEAD` and `GET`). `docker pull` resolves a tag and then re-fetches/verifies the manifest by digest; the digest path looks the manifest up via `docker_tags.manifest_digest` (a digest is refused if any tag pointing at it is refused by the serve gates) and serves the content-addressed body from the durable store. Without by-digest resolution the pull of a pushed image fell through to upstream and failed.
 
 ### Migrating existing push blobs (one-time, on upgrade)
 
@@ -450,7 +497,7 @@ explicitly in config would be the fix, and needs an ADR (it changes the pull pat
 |---|---|---|
 | `GET` | `/v2/` | Version check — responds locally with `Docker-Distribution-API-Version: registry/2.0` |
 | `GET` | `/v2/{name}/manifests/{reference}` | Pull manifest (by tag or digest) — triggers scan pipeline |
-| `HEAD` | `/v2/{name}/manifests/{reference}` | Manifest discovery — required by docker daemon before GET. Cached: returns derived headers (digest, content-type, length) with no body; uncached: proxies HEAD upstream. The follow-up GET runs the scan pipeline. Honors quarantine. |
+| `HEAD` | `/v2/{name}/manifests/{reference}` | Manifest discovery — required by docker daemon before GET. Cached: returns derived headers (digest, content-type, length) with no body; uncached: proxies HEAD upstream. The follow-up GET runs the scan pipeline. Honors quarantine, a project DENY override and, on a cache hit, the project license policy (same 403 as GET). |
 | `GET` | `/v2/{name}/blobs/{digest}` | Pull layer blob — proxied to resolved upstream |
 | `GET` | `/v2/{name}/tags/list` | List a repository's tags — names only, no manifest or blob is served. Internally-pushed namespaces answer from `docker_tags`; every other name is proxied to the resolved upstream. Supports `?n=`/`?last=` paging. |
 | `POST` | `/v2/{name}/blobs/uploads/` | Initiate blob upload (push) — returns 202 with Location header |
@@ -479,7 +526,14 @@ The `X-Shieldoo-Scanned: true` response header is set on all scanned manifest re
 
 ### Artifact ID Format
 
-Artifact IDs use safe names: `docker:{safe_name}:{ref}` where `safe_name` replaces dots and slashes with underscores. For example, `ghcr.io/org/image:latest` becomes `docker:ghcr_io_org_image:latest`.
+<a id="docker-artifact-ids"></a>Artifact IDs use safe names: `docker:{safe_name}:{ref}` (`docker.MakeSafeName`). Both schemes use one injective escaping: characters `[a-z0-9.-]` are kept, every other character is escaped with `_` and a code (`_` → `_u`, `/` → `_s`, `:` → `_c`, `@` → `_a`, uppercase `X` → `_xx`, anything else → `_h` + 6 hex digits). The output matches `^[a-z0-9._-]+$`, so it is a safe cache key on case-insensitive file systems too.
+
+- **Upstream (pull-through) images** (`model.DockerUpstreamSafeName`, #415): prefix `_pull_` + escaped `registry/path`. `ghcr.io/org/image:latest` becomes `docker:_pull_ghcr.io_sorg_simage:latest`, `nginx:1.27` (Docker Hub) becomes `docker:_pull_docker.io_slibrary_snginx:1.27`.
+- **Internal (pushed) images** (`model.DockerInternalSafeName`, #414): prefix `_push_` + escaped name. `myteam/myapp:v1` becomes `docker:_push_myteam_smyapp:v1`.
+
+Two repositories therefore never share an artifact id, an `artifact_status` row, an override or a cache key. The legacy schemes replaced `/` with `_` (upstream: `docker_io_team_a_app`; internal: `_internal_team_a_app`), so `team_a/app` and `team/a_app` shared one id: a clean scan of one lifted the other's soft quarantine, and a pull of one could be served the other's cached manifest. `model.ParseDockerSafeName` turns a new safe name back into `registry` + `path` (used for the SBOM `pkg:oci` fallback); legacy names are not reversible.
+
+Data migrations `050_docker_internal_artifact_ids` and `051_docker_upstream_artifact_ids` rewrite existing ids (see [Data model](data-model.md#overview)); overrides use the new names. Docker overrides and allowlist entries must use the new safe name (for example `_pull_docker.io_slibrary_snginx`): the override API rejects any other Docker name with 400 (`scanner.ValidatePackageName` requires `model.ParseDockerSafeName` to accept it), because a DENY on a legacy name would be stored and never apply; a static allowlist entry with such a name is logged and ignored. Legacy Docker rows kept as history (ambiguous ids, see below) answer 409 `legacy_docker_artifact` on *Release* and *Create override*. **Cache:** the cache key derives from the artifact id, so cached manifests are not carried over. The first pull of every upstream image after the upgrade is a cache miss that re-fetches and re-scans it (see [Upgrade notes](deployment.md#docker-pull-through-artifact-ids-415)).
 
 ### Image Size Surfacing
 
@@ -508,6 +562,9 @@ When `sync.enabled: true` is set in the Docker upstream config, a `SyncService` 
 4. **Rescan interval:** If the digest is unchanged but `rescan_interval` has elapsed since the last scan, the image is re-scanned anyway (catches new CVE database entries).
 5. **Policy evaluation** runs on re-scanned images. If a previously clean image now triggers quarantine, it is quarantined.
 6. Concurrency is controlled by a semaphore (`max_concurrent`).
+7. **Atomic tag move (#416):** the artifact row (`sha256`, status), the tag and the cached manifest change together under the per-artifact lock (`adapter.ArtifactLocker`). Before the cache write, the previous digest's cached manifest is deleted, and a quarantined re-scan only deletes it. So the row's new `sha256` never meets the old file: if the cache write fails, the next pull is a cache miss that re-fetches, not an integrity quarantine. The object-store backends keep one object per artifact id (`Put` removes the id's other objects, see [Object Key Layout](configuration.md#object-key-layout)).
+
+**Cache-hit integrity and sync.** A cache hit reads the cached manifest without the lock. During a tag move it can see the new `sha256` with the old manifest. Every unlocked cache hit (all adapters and the rescan scheduler) therefore uses `adapter.VerifyCacheHitIntegrity`: on a mismatch it takes the artifact lock, re-reads the cache entry and the DB `sha256`, and quarantines (`INTEGRITY_VIOLATION`, hard) only if the mismatch is still there. The request then serves the re-read entry. If the entry is gone (the sync quarantined the new digest), the request is refused with `403 integrity_violation`, without a quarantine. Callers that already hold the lock (the post-lock re-check of every adapter) call `VerifyCacheIntegrity` directly, because the lock is not reentrant.
 
 **Error handling:**
 
@@ -580,10 +637,10 @@ Example: `org.apache.commons:commons-lang3:3.14.0` maps to:
 
 3. **Classifier support:** Artifacts with classifiers (e.g., `-sources.jar`, `-javadoc.jar`) are correctly parsed and scanned.
 
-### Multi-Upstream Indexes
+### Maven Multi-Upstream Indexes
 
 `upstreams.maven` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **No metadata rewrite surface.** Like Go modules, Maven embeds **no download
   URLs** in its metadata — `mvn`/Gradle construct artifact URLs from the
@@ -613,11 +670,42 @@ the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32]
   digit may mis-resolve a *version listing* (never an artifact download: the `.jar`
   always resolves on the exact parsed coordinate, so this is never a scan bypass).
 
-### Artifact ID Format
+### Maven Artifact ID Format
 
-`maven:{groupId}:{artifactId}:{version}` for the default index;
-`maven__<index>:{groupId}:{artifactId}:{version}` for an extra index
-(e.g., `maven:org.apache.commons:commons-lang3:3.14.0`, `maven__corp:com.mycompany:lib:1.0.0`)
+`maven:{groupId}:{artifactId}:{version}:{filename}` for the default index;
+`maven__<index>:{groupId}:{artifactId}:{version}:{filename}` for an extra index
+(e.g., `maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0.jar`,
+`maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar`,
+`maven__corp:com.mycompany:lib:1.0.0:lib-1.0.0.jar`).
+
+One ID names **one repository file**. `{filename}` is the requested file name,
+so it carries the classifier and extension: the main jar, `-sources.jar`,
+`-javadoc.jar` and natives jars of one version each get their own artifact row,
+`artifact_status`, scan verdict and cache slot. A quarantine, release or cache
+hit of one file never applies to another (#411). A manual quarantine
+(`POST /api/v1/artifacts/{id}/quarantine`, the **Quarantine** button) therefore
+blocks only that file. To block **every file of a version**, quarantine with
+`{"scope": "version"}` (UI: **Quarantine all files of version**): the hard
+manual quarantine goes on the version row `{eco}:{groupId}:{artifactId}:{version}`
+(created when missing), which the proxy checks before the per-file row on every
+request, cache hit or miss. Like any hard quarantine it cannot be released;
+delete the version row to lift it. Format and parse go through
+`model.MavenArtifactID` / `model.ParseMavenArtifactID`.
+
+The artifact row's `name` stays `{groupId}:{artifactId}` and its `version` the
+GAV version, so an override on `{groupId}:{artifactId}` (version- or
+package-scoped) still covers **every file** of the version. Version-diff only
+compares a file with an earlier file of the same kind (classifier + extension,
+e.g. `-sources.jar` with the previous version's `-sources.jar`).
+
+**Legacy GAV IDs.** Releases before #411 used `maven[__<index>]:{groupId}:{artifactId}:{version}`
+for every file of a version. Data migration `047_maven_artifact_file_ids` copies
+each such row and its status to the per-file ID of the file named in its
+`upstream_url` (the main jar when the URL has no usable filename); the legacy row
+stays as history. A **hard** quarantine on a legacy GAV row additionally keeps
+blocking **every** file of that GAV at serve time, because the legacy row cannot
+say which file it meant; delete the legacy artifact to lift it. Soft legacy
+verdicts are ignored: each file is scanned on its own.
 
 ### Security
 
@@ -679,10 +767,10 @@ repositories {
 
 3. **Gem filename parsing** handles hyphenated gem names correctly by scanning from right to find the last hyphen followed by a digit. Platform-specific gems (e.g., `nokogiri-1.16.0-x86_64-linux.gem`) have the platform suffix stripped from the version.
 
-### Multi-Upstream Indexes
+### RubyGems Multi-Upstream Indexes
 
 `upstreams.rubygems` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **Resolution.** Per-gem metadata fans out across indexes (ordered fallback +
   `packages` glob scoping): `/api/v1/gems/{name}.json`,
@@ -761,16 +849,23 @@ gem "rails"
 
 3. **Major version suffix:** Module paths like `github.com/user/repo/v2` are correctly handled -- the `/v2` is part of the module path, not the version.
 
-4. **Zip downloads** (`.zip`) trigger the scan-on-download flow. The adapter downloads the module source zip from upstream, scans it, and either serves or blocks it. Blocked modules return HTTP 410 Gone (Go convention).
+   **Version validation (#423):** the version is checked before any upstream request or cache lookup, and an invalid one gets **404** with a `not found: invalid version: …` text body. The [GOPROXY protocol](https://go.dev/ref/mod#goproxy-protocol) treats 404/410 as "this version does not exist", and `proxy.golang.org` answers malformed versions the same way.
+   - `.mod` and `.zip`: the go command only sends canonical versions here. The unescaped version (`module.UnescapeVersion`, so `!`-escaped uppercase such as `v1.0.0-!r!c1` works) must be a canonical semantic version. Pseudo-versions count. The only allowed build suffix is `+incompatible`. The major version must match the module path (`module.CheckPathMajor`: `/vN`, gopkg.in `.vN`). `+incompatible` is accepted only for major ≥ 2 on a path without a major suffix (`github.com/!azure/azure-sdk-for-go/@v/v68.0.0+incompatible.zip`). The escaped wire form stays the version in the artifact ID, so IDs don't change.
+   - `.info`: this endpoint also answers version queries (`go get mod@master` requests `master.info`), so the version may be any file-name-safe string (`module.UnescapeVersion`: letters, digits and `!#$%&()+,-.=@[]^_{}~` plus space, uppercase `!`-escaped). It does not have to be semver. `/`, `:`, other characters, unescaped uppercase and invalid `!` escapes are rejected.
+   - `list` and `@latest` carry no version. Their module path is checked by `module.UnescapePath` (`module.CheckPath`), as before.
+
+   Before this check, `/a/@v/b/v1.zip` produced the artifact ID `go:a:b/v1`, whose object-store key collided with module `a/b` at `v1`.
+
+4. **Zip downloads** (`.zip`) trigger the scan-on-download flow. The adapter downloads the module source zip from upstream, scans it, and either serves or blocks it. Blocked modules return HTTP 403, like every other Go module block or refusal (typosquat, quarantine, cache-hit refusal). Not 404 or 410: on those the `go` command tries the next `GOPROXY` entry, so `GOPROXY=gate,direct` would fetch a blocked module straight from the origin.
 
 5. **Metadata and list requests** (`.info`, `.mod`, `list`, `@latest`) are proxied to the upstream without scanning (they carry no download URLs).
 
 6. **License detection:** Trivy does not support the Go ecosystem, so the adapter scans LICENSE-family files (`LICENSE`, `LICENCE`, `COPYING`, `UNLICENSE` plus common extensions like `.md`/`.txt`) at the module root inside the downloaded zip using [`google/licensecheck`](https://pkg.go.dev/github.com/google/licensecheck). Matches with ≥75% coverage are normalized to SPDX IDs, forwarded to the scanner engine via `scanArtifact.ExtraLicenses` for policy enforcement, and asynchronously persisted to `sbom_metadata` (generator `gomod-licensecheck`) so licenses appear in the admin UI and the `/licenses` API.
 
-### Multi-Upstream Indexes
+### Go Modules Multi-Upstream Indexes
 
 `upstreams.gomod` accepts the structured `{ default, extra_indexes }` form, with
-the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
+the same resolution semantics as [npm](#npm-multi-upstream-indexes) (see [issue #32](https://github.com/shieldoo/shieldoo-gate/issues/32)):
 
 - **No metadata rewrite surface.** GOPROXY metadata (`@v/list`, `.info`, `.mod`,
   `@latest`) carries **no download URLs** — the `go` client constructs
@@ -794,6 +889,11 @@ the same resolution semantics as [npm](#multi-upstream-indexes) (see [issue #32]
 `go:{module_path}:{version}` for the default index;
 `go__<index>:{module_path}:{version}` for an extra index
 (e.g., `go:github.com/rs/zerolog:v1.33.0`, `go__corp:github.com/mycompany/lib:v1.0.0`).
+
+The module path keeps its `/`; every cache backend stores it, the local backend
+as one escaped directory (`github.com%2frs%2fzerolog`, see
+[Local Cache Storage Layout](configuration.md#local-cache-storage-layout)).
+`+incompatible` versions are cached the same way.
 
 ### Security
 

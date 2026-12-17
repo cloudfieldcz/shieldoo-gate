@@ -133,7 +133,10 @@ scanners:
   criticality:                            # per-scanner failure mode, keyed by scanner Name(); unlisted => best_effort
     builtin-threat-feed: "required"
     guarddog: "required"
-    ai-scanner: "required"
+    # ai-scanner is NOT listed (=> best_effort): AI is opt-in in E2E (off
+    # unless tests/e2e-shell/.env enables it). A required scanner that is not
+    # registered stops the gate at startup, so listing it here would make the
+    # whole suite depend on Azure OpenAI credentials.
     version-diff: "required"
     builtin-reputation: "required"
   guarddog:
@@ -280,11 +283,26 @@ sbom:
   async_write: true
   ttl: "30d"
 
+# Alert digest stays off. alerts.email only carries the SMTP connection that
+# vuln_scan.notifications reuses: the mailpit catcher (docker-compose.e2e.yml),
+# plain SMTP on 1025, no credentials (Go's PLAIN auth refuses an unencrypted
+# non-localhost connection, so none are configured).
+alerts:
+  email:
+    enabled: false
+    host: "mailpit"
+    port: 1025
+    from: "shieldoo-gate@e2e.test"
+    use_tls: false
+
 # Vulnerability scan (push-from-CI). Enabled in E2E so the negative-path tests
-# exercise scope/rate-limit/payload-size guards on the upload endpoint. With
-# no scanner backends configured the actual scan runs as a no-op (status=done,
-# 0 findings) — that's exactly what we want: the surface tests stay isolated
-# from OSV.dev / Trivy availability.
+# exercise scope/rate-limit/payload-size guards on the upload endpoint.
+# Scanner backend: OSV only (Trivy off). The OSV scanner is registered because
+# osv.timeout is set; with api_url "" it queries https://api.osv.dev directly.
+# Pass 3 points it at the osv-mock service instead (SGW_VULN_SCAN_SCANNERS_OSV_API_URL
+# in docker-compose.e2e.azurite.yml), which forwards everything except the
+# synthetic sgw-e2e-* packages to api.osv.dev. The ecosystem suites
+# (vuln_scan_pypi/_npm/_docker/_shdg) tolerate an unreachable OSV with a SKIP.
 vuln_scan:
   enabled: true
   max_sbom_bytes: 1048576       # 1 MiB cap so test fixtures can be small
@@ -292,6 +310,9 @@ vuln_scan:
   max_components_per_project: 20
   stale_threshold: "30d"
   rescan:
+    # 24h = effectively off in passes 1, 2 and 4. Pass 3 overrides it to 20s
+    # (SGW_VULN_SCAN_RESCAN_INTERVAL) for test_vuln_notifications; every enabled
+    # component is then rescanned every 20s for the rest of that pass.
     interval: "24h"
     max_concurrent: 1
     timeout: "30s"
@@ -301,10 +322,16 @@ vuln_scan:
     grace_period: "5m"
   rate_limit:
     uploads_per_hour: 60
+  # New-CRITICAL e-mail per project (docs/vuln-notifications.md). Off here: the
+  # notifier only marks rescan runs handled. Pass 3 turns delivery on
+  # (SGW_VULN_SCAN_NOTIFICATIONS_ENABLED); SMTP comes from alerts.email above.
+  notifications:
+    enabled: false
+    ui_base_url: "http://shieldoo-gate:8080"
   scanners:
     osv:
-      api_url: ""               # disabled — OSV.dev is unreliable in CI
-      timeout: "5s"
+      api_url: ""               # "" = https://api.osv.dev; pass 3: http://osv-mock:8080
+      timeout: "5s"             # a set timeout is what registers the OSV scanner
     trivy:
       binary_path: ""           # disabled — Trivy is exercised in dedicated tests
       timeout: "5s"

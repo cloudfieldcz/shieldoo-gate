@@ -2,11 +2,11 @@ package api_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -108,46 +108,17 @@ func TestHandleQuarantineAndRelease_Flow(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE event_type = 'QUARANTINED' AND artifact_id = 'pypi:evil:0.1.0'`).Scan(&auditCount))
 	assert.Equal(t, 1, auditCount)
 
-	// Release
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/pypi:evil:0.1.0/release", nil)
-	rec2 := httptest.NewRecorder()
-	router.ServeHTTP(rec2, req2)
-	assert.Equal(t, http.StatusOK, rec2.Code)
+	// Manual quarantine is hard (ADR-023): a per-project release is refused.
+	pid := insertProjectRow(t, db, "team-a")
+	rec2 := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/pypi:evil:0.1.0/release", map[string]any{"project_id": pid})
+	assert.Equal(t, http.StatusConflict, rec2.Code, rec2.Body.String())
 
-	var rBody map[string]any
-	require.NoError(t, json.NewDecoder(rec2.Body).Decode(&rBody))
-	assert.Equal(t, "CLEAN", rBody["status"])
-
-	// Verify status updated and quarantine fields cleared
 	require.NoError(t, db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = 'pypi:evil:0.1.0'`).Scan(&status))
-	assert.Equal(t, "CLEAN", status)
+	assert.Equal(t, "QUARANTINED", status)
 
-	var quarantineReason string
-	require.NoError(t, db.QueryRow(`SELECT COALESCE(quarantine_reason, '') FROM artifact_status WHERE artifact_id = 'pypi:evil:0.1.0'`).Scan(&quarantineReason))
-	assert.Empty(t, quarantineReason, "quarantine_reason should be cleared after release")
-
-	var rescanDueAt *string
-	require.NoError(t, db.QueryRow(`SELECT rescan_due_at FROM artifact_status WHERE artifact_id = 'pypi:evil:0.1.0'`).Scan(&rescanDueAt))
-	assert.Nil(t, rescanDueAt, "rescan_due_at should be NULL after release to prevent immediate re-quarantine")
-
-	// Verify release audit log entry
-	var releaseCount int
-	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE event_type = 'RELEASED' AND artifact_id = 'pypi:evil:0.1.0'`).Scan(&releaseCount))
-	assert.Equal(t, 1, releaseCount)
-
-	// Verify policy override was created
 	var overrideCount int
-	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM policy_overrides WHERE ecosystem = 'pypi' AND name = 'evil' AND version = '0.1.0' AND revoked = FALSE`).Scan(&overrideCount))
-	assert.Equal(t, 1, overrideCount, "release should create a policy override")
-
-	// Release again — should reuse existing override, not create a duplicate
-	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/pypi:evil:0.1.0/release", nil)
-	rec3 := httptest.NewRecorder()
-	router.ServeHTTP(rec3, req3)
-	assert.Equal(t, http.StatusOK, rec3.Code)
-
-	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM policy_overrides WHERE ecosystem = 'pypi' AND name = 'evil' AND version = '0.1.0' AND revoked = FALSE`).Scan(&overrideCount))
-	assert.Equal(t, 1, overrideCount, "second release should reuse existing override, not create duplicate")
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM policy_overrides`).Scan(&overrideCount))
+	assert.Equal(t, 0, overrideCount, "a refused release must not create an override")
 }
 
 func TestHandleRelease_ScopedNpmPackage_OverrideUsesOriginalName(t *testing.T) {
@@ -158,14 +129,11 @@ func TestHandleRelease_ScopedNpmPackage_OverrideUsesOriginalName(t *testing.T) {
 
 	router := srv.Routes()
 
-	// Quarantine first
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/npm:remix-run_router:1.16.1/quarantine", nil)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusOK, rec.Code)
+	insertQuarantinedStatus(t, db, "npm:remix-run_router:1.16.1", "soft quarantine: typosquat: suspicious name")
+	pid := insertProjectRow(t, db, "team-a")
 
 	// Release — this should create override with original name "@remix-run/router"
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/npm:remix-run_router:1.16.1/release", nil)
+	req2 := releaseRequest(t, "/api/v1/artifacts/npm:remix-run_router:1.16.1/release", pid)
 	rec2 := httptest.NewRecorder()
 	router.ServeHTTP(rec2, req2)
 	assert.Equal(t, http.StatusOK, rec2.Code)
@@ -186,15 +154,12 @@ func TestHandleRelease_TyposquatPlaceholder_CreatesPackageScopeOverride(t *testi
 	// Synthetic typosquat-block artifact: version="*" indicates a name-only block.
 	insertTestArtifact(t, db, "npm:lodsah:*", "npm", "lodsah", "*")
 
-	// Quarantine to mirror the real pre-scan state.
+	insertQuarantinedStatus(t, db, "npm:lodsah:*", "soft quarantine: typosquat: suspicious name")
+	pid := insertProjectRow(t, db, "team-a")
 	router := srv.Routes()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/npm:lodsah:*/quarantine", nil)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code)
 
 	// Release: must create a PACKAGE-scoped override with empty version.
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/npm:lodsah:*/release", nil)
+	req2 := releaseRequest(t, "/api/v1/artifacts/npm:lodsah:*/release", pid)
 	rec2 := httptest.NewRecorder()
 	router.ServeHTTP(rec2, req2)
 	require.Equal(t, http.StatusOK, rec2.Code)
@@ -208,10 +173,10 @@ func TestHandleRelease_TyposquatPlaceholder_CreatesPackageScopeOverride(t *testi
 	assert.Equal(t, "package", scope, "typosquat placeholder release must create package-scoped override")
 	assert.Equal(t, "", version, "package-scoped override must have empty version")
 
-	// Status should be CLEAN.
+	// The shared status stays unchanged (ADR-023).
 	var status string
 	require.NoError(t, db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = 'npm:lodsah:*'`).Scan(&status))
-	assert.Equal(t, "CLEAN", status)
+	assert.Equal(t, "QUARANTINED", status)
 }
 
 // TestHandleRelease_4SegmentMavenID_OK locks in the URL-decoding round-trip
@@ -228,18 +193,12 @@ func TestHandleRelease_4SegmentMavenID_OK(t *testing.T) {
 
 	router := srv.Routes()
 
-	// Quarantine first to mirror the real pre-scan state.
-	quarReq := httptest.NewRequest(http.MethodPost,
-		"/api/v1/artifacts/maven:com.google.guava:guave:%2A/quarantine", nil)
-	quarRec := httptest.NewRecorder()
-	router.ServeHTTP(quarRec, quarReq)
-	require.Equal(t, http.StatusOK, quarRec.Code,
-		"quarantine on 4-segment maven ID with %2A-encoded star must round-trip")
+	insertQuarantinedStatus(t, db, "maven:com.google.guava:guave:*", "soft quarantine: typosquat: suspicious name")
+	pid := insertProjectRow(t, db, "team-a")
 
 	// Release: must round-trip the encoded ID and create a package-scoped
 	// override carrying the original groupId:artifactId name.
-	relReq := httptest.NewRequest(http.MethodPost,
-		"/api/v1/artifacts/maven:com.google.guava:guave:%2A/release", nil)
+	relReq := releaseRequest(t, "/api/v1/artifacts/maven:com.google.guava:guave:%2A/release", pid)
 	relRec := httptest.NewRecorder()
 	router.ServeHTTP(relRec, relReq)
 	require.Equal(t, http.StatusOK, relRec.Code)
@@ -270,15 +229,10 @@ func TestHandleRelease_GoModSlashID_OK(t *testing.T) {
 	// Encoded form: go:github.com%2Fspf13%2Fvipper:%2A
 	encodedID := "go:github.com%2Fspf13%2Fvipper:%2A"
 
-	quarReq := httptest.NewRequest(http.MethodPost,
-		"/api/v1/artifacts/"+encodedID+"/quarantine", nil)
-	quarRec := httptest.NewRecorder()
-	router.ServeHTTP(quarRec, quarReq)
-	require.Equal(t, http.StatusOK, quarRec.Code,
-		"quarantine on slash-bearing gomod ID with %2F+%2A encoding must round-trip")
+	insertQuarantinedStatus(t, db, "go:github.com/spf13/vipper:*", "soft quarantine: typosquat: suspicious name")
+	pid := insertProjectRow(t, db, "team-a")
 
-	relReq := httptest.NewRequest(http.MethodPost,
-		"/api/v1/artifacts/"+encodedID+"/release", nil)
+	relReq := releaseRequest(t, "/api/v1/artifacts/"+encodedID+"/release", pid)
 	relRec := httptest.NewRecorder()
 	router.ServeHTTP(relRec, relReq)
 	require.Equal(t, http.StatusOK, relRec.Code)
@@ -578,72 +532,31 @@ func TestHandleListArtifacts_OrderByName_ReturnsAlphabetical(t *testing.T) {
 	assert.Equal(t, "zlib", items[2].(map[string]any)["name"])
 }
 
-// TestHandleReleaseArtifact_LicenseBlocked_Returns409WithHint locks in the
-// license-block guard: a global Release on an artifact whose quarantine_reason
-// is license-flavored must 409 with a project-scope hint, and must NOT write
-// any policy_overrides row. License decisions are project-scoped; releasing
-// globally would have the wrong blast radius.
-func TestHandleReleaseArtifact_LicenseBlocked_Returns409WithHint(t *testing.T) {
+// TestHandleReleaseArtifact_LicenseBlocked_ReleasesPerProject pins that a
+// license block is a soft quarantine: release is per project, so it no longer
+// needs the old global-release guard (ADR-023).
+func TestHandleReleaseArtifact_LicenseBlocked_ReleasesPerProject(t *testing.T) {
 	srv, db := newTestServer(t)
 	insertTestArtifact(t, db, "npm:gpltool:1.0", "npm", "gpltool", "1.0")
+	insertQuarantinedStatus(t, db, "npm:gpltool:1.0", "soft quarantine: license policy: GPL-3.0-only blocked")
+	pid := insertProjectRow(t, db, "team-a")
 
-	now := time.Now().UTC()
-	_, err := db.Exec(
-		`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at)
-		 VALUES (?, 'QUARANTINED', 'license policy: GPL-3.0-only blocked', ?)`,
-		"npm:gpltool:1.0", now,
-	)
-	require.NoError(t, err)
-
-	router := srv.Routes()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/npm:gpltool:1.0/release", nil)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-
-	var body map[string]any
-	require.NoError(t, json.NewDecoder(rec.Body).Decode(&body))
-	assert.Equal(t, "license_block_requires_project_scope", body["error"])
-	require.NotNil(t, body["next_action"], "missing next_action hint")
-	hint, _ := body["next_action"].(map[string]any)
-	require.NotNil(t, hint, "next_action must be an object")
-	assert.Equal(t, "release_per_project", hint["type"], "next_action.type must be release_per_project")
-	assert.Contains(t, hint["hint"], "project")
-
-	// No global override row was written for the license-blocked artifact.
-	var n int
-	require.NoError(t, db.QueryRow(
-		`SELECT COUNT(*) FROM policy_overrides WHERE name = 'gpltool' AND project_id IS NULL AND revoked = FALSE`,
-	).Scan(&n))
-	assert.Equal(t, 0, n, "license-block release wrote %d global override(s); want 0", n)
-}
-
-// TestHandleReleaseArtifact_NonLicenseBlock_StillReleasesGlobally verifies
-// that the license-block branch is narrow: a typosquat or scanner-verdict
-// quarantine still releases globally as before.
-func TestHandleReleaseArtifact_NonLicenseBlock_StillReleasesGlobally(t *testing.T) {
-	srv, db := newTestServer(t)
-	insertTestArtifact(t, db, "npm:lodsah:any", "npm", "lodsah", "*")
-
-	now := time.Now().UTC()
-	_, err := db.Exec(
-		`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at)
-		 VALUES (?, 'QUARANTINED', 'typosquat: lodsah ~ lodash', ?)`,
-		"npm:lodsah:any", now,
-	)
-	require.NoError(t, err)
-
-	router := srv.Routes()
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts/npm:lodsah:any/release", nil)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
+	rec := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/npm:gpltool:1.0/release", map[string]any{"project_id": pid})
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	var n int
 	require.NoError(t, db.QueryRow(
-		`SELECT COUNT(*) FROM policy_overrides WHERE name = 'lodsah' AND project_id IS NULL AND revoked = FALSE`,
+		`SELECT COUNT(*) FROM policy_overrides WHERE name = 'gpltool' AND project_id = ? AND revoked = FALSE`, pid,
 	).Scan(&n))
-	assert.Equal(t, 1, n, "expected 1 global override row for non-license release")
+	assert.Equal(t, 1, n)
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM policy_overrides WHERE project_id IS NULL`).Scan(&n))
+	assert.Equal(t, 0, n)
+}
+
+// releaseRequest builds a POST release request with a project body.
+func releaseRequest(t *testing.T, path string, projectID int64) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"project_id":%d}`, projectID)))
+	req.Header.Set("Content-Type", "application/json")
+	return req
 }

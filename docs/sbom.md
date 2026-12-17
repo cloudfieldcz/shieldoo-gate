@@ -33,12 +33,13 @@ discovered a new threat) DO appear, with `shieldoo:status=QUARANTINED`
 in their `properties` — they were once part of this project's supply
 chain even if they're no longer servable.
 
-Artifacts that were **quarantined and then admin-released** (a manual
-override via `POST /api/v1/artifacts/{id}/release`) carry both
-`shieldoo:status=CLEAN` and a non-empty `shieldoo:released_at` timestamp.
-Consumers should treat the presence of `shieldoo:released_at` as the
-signal that this component's CLEAN status is admin-overridden rather
-than scanner-native — a weaker supply-chain guarantee. The full reason
+Artifacts that were **quarantined and then released for a project**
+(`POST /api/v1/artifacts/{id}/release`) keep `shieldoo:status=QUARANTINED`.
+Since [ADR-023](adr/ADR-023-per-project-override-precedence.md) a release
+creates a project ALLOW override and does not change the shared status.
+Rows with `shieldoo:released_at` come from releases made before ADR-023.
+Consumers should treat both as admin-overridden rather than scanner-native
+— a weaker supply-chain guarantee. The full reason
 and operator identity live in the audit log (`event_type=RELEASED`).
 
 Artifacts that this project has previously pulled but which now sit

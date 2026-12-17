@@ -23,10 +23,12 @@ import type {
   ProjectLicensePolicyView,
   ProjectLicensePolicyUpdate,
   ProjectOverride,
+  ProjectExceptions,
   ProjectOverrideRequest,
   GlobalLicensePolicyView,
   GlobalLicensePolicyUpdate,
   ArtifactLicenses,
+  ReleaseArtifactRequest,
 } from './types'
 
 // Custom header asserting the request is same-origin. The backend CSRF guard accepts
@@ -34,7 +36,7 @@ import type {
 // cross-site fetches cannot set custom headers without a CORS preflight we never allow).
 const csrfHeaders = { 'X-Shieldoo-CSRF': '1' }
 
-const api = axios.create({
+export const api = axios.create({
   baseURL: '/api/v1',
   headers: csrfHeaders,
 })
@@ -56,10 +58,18 @@ api.interceptors.response.use((r) => r, on401)
 authApi.interceptors.response.use((r) => r, on401)
 
 export const artifactsApi = {
-  list: (page = 1, perPage = 50, ecosystem?: string, status?: string, name?: string, version?: string) =>
+  list: (
+    page = 1,
+    perPage = 50,
+    ecosystem?: string,
+    status?: string,
+    name?: string,
+    version?: string,
+    componentId?: number,
+  ) =>
     api
       .get<PaginatedResponse<ArtifactWithStatus>>('/artifacts', {
-        params: { page, per_page: perPage, ecosystem, status, name, version },
+        params: { page, per_page: perPage, ecosystem, status, name, version, component_id: componentId },
       })
       .then((r) => r.data),
 
@@ -69,11 +79,18 @@ export const artifactsApi = {
   rescan: (id: string) =>
     api.post(`/artifacts/${encodeURIComponent(id)}/rescan`).then((r) => r.data),
 
-  quarantine: (id: string) =>
-    api.post(`/artifacts/${encodeURIComponent(id)}/quarantine`).then((r) => r.data),
+  /**
+   * Hard manual quarantine. scope "version" (per-file Maven artifacts only)
+   * quarantines every file of the version; default is the artifact itself.
+   */
+  quarantine: (id: string, scope?: 'file' | 'version') =>
+    api
+      .post(`/artifacts/${encodeURIComponent(id)}/quarantine`, scope ? { scope } : undefined)
+      .then((r) => r.data),
 
-  release: (id: string) =>
-    api.post(`/artifacts/${encodeURIComponent(id)}/release`).then((r) => r.data),
+  /** Per-project release (ADR-023): creates an ALLOW override for one project. */
+  release: (id: string, body: ReleaseArtifactRequest) =>
+    api.post(`/artifacts/${encodeURIComponent(id)}/release`, body).then((r) => r.data),
 
   delete: (id: string) =>
     api.delete(`/artifacts/${encodeURIComponent(id)}`).then((r) => r.data),
@@ -93,14 +110,23 @@ export const auditApi = {
 }
 
 export const overridesApi = {
-  list: (page = 1, perPage = 50, active?: boolean, ecosystem?: string, name?: string) =>
+  /** `project` filters by project label (exact match). */
+  list: (page = 1, perPage = 50, active?: boolean, ecosystem?: string, name?: string, project?: string) =>
     api
       .get<PaginatedResponse<PolicyOverride>>('/overrides', {
-        params: { page, per_page: perPage, active: active ? 'true' : undefined, ecosystem, name },
+        params: { page, per_page: perPage, active: active ? 'true' : undefined, ecosystem, name, project },
       })
       .then((r) => r.data),
 
-  create: (data: { ecosystem: string; name: string; version: string; scope: string; reason: string }) =>
+  create: (data: {
+    project_id: number
+    ecosystem: string
+    name: string
+    version: string
+    scope: string
+    kind?: 'allow' | 'deny'
+    reason: string
+  }) =>
     api.post('/overrides', data).then((r) => r.data),
 
   revoke: (id: number) =>
@@ -143,6 +169,8 @@ export const userApi = {
   me: () => authApi.get<UserInfo>('/auth/userinfo').then((r) => r.data),
   logout: () =>
     authApi.post<{ status: string; logout_url?: string }>('/auth/logout'),
+  /** Slides the session idle expiry (capped server-side at the absolute lifetime). */
+  refreshSession: () => authApi.post<{ status: string }>('/auth/refresh'),
 }
 
 export const apiKeysApi = {
@@ -218,6 +246,10 @@ export const projectsApi = {
     api
       .get<{ items: ProjectOverride[] }>(`/projects/${id}/overrides`)
       .then((r) => r.data.items ?? []),
+
+  /** Active overrides + CVE ignores of the project (Overrides tab). */
+  getExceptions: (id: number) =>
+    api.get<ProjectExceptions>(`/projects/${id}/exceptions`).then((r) => r.data),
 
   /**
    * Convenience helper for releasing a license-blocked artifact for one

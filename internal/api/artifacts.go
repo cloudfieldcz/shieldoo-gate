@@ -1,10 +1,12 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,7 +18,11 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/policy"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 // artifactDBRow is used for scanning DB rows that join artifacts + artifact_status.
@@ -25,7 +31,7 @@ import (
 // only for ecosystem='docker' rows that have a sidecar; everything else maps
 // to nil pointers / empty strings and is omitted from the JSON response.
 type artifactDBRow struct {
-	DBID             string     `db:"id"`
+	DBID string `db:"id"`
 	model.Artifact
 	Status            string     `db:"status"`
 	QuarantineReason  string     `db:"quarantine_reason"`
@@ -49,6 +55,8 @@ type artifactStatusResponse struct {
 // overrideInfoResponse is the JSON shape for active policy overrides.
 type overrideInfoResponse struct {
 	ID        int64      `json:"id" db:"id"`
+	ProjectID *int64     `json:"project_id" db:"project_id"`
+	Kind      string     `json:"kind" db:"kind"`
 	Scope     string     `json:"scope" db:"scope"`
 	Reason    string     `json:"reason" db:"reason"`
 	CreatedBy string     `json:"created_by" db:"created_by"`
@@ -80,6 +88,9 @@ type artifactResponse struct {
 	IsAttestation  *bool                  `json:"is_attestation,omitempty"`
 	MediaType      string                 `json:"media_type,omitempty"`
 	LayerCount     *int                   `json:"layer_count,omitempty"`
+	// Components whose latest SBOM scan lists this exact package version.
+	// Informational; empty for projects without vulnerability scans.
+	Components []component.ComponentRef `json:"components,omitempty"`
 }
 
 // artifactID extracts and URL-decodes the {id} route parameter.
@@ -130,14 +141,19 @@ type paginatedResponse struct {
 	Total   int `json:"total"`
 }
 
+const (
+	defaultPerPage = 50
+	maxPerPage     = 200
+)
+
 func parsePagination(q url.Values) (page, perPage int) {
 	page, _ = strconv.Atoi(q.Get("page"))
 	if page < 1 {
 		page = 1
 	}
 	perPage, _ = strconv.Atoi(q.Get("per_page"))
-	if perPage < 1 || perPage > 200 {
-		perPage = 50
+	if perPage < 1 || perPage > maxPerPage {
+		perPage = defaultPerPage
 	}
 	return page, perPage
 }
@@ -153,7 +169,8 @@ func escapeLike(s string) string {
 }
 
 // handleListArtifacts handles GET /api/v1/artifacts.
-// Supports filtering by ecosystem, status, name (substring), version (substring).
+// Supports filtering by ecosystem, status, name (substring), version (substring)
+// and component_id (artifacts listed in that component's latest SBOM).
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	page, perPage := parsePagination(r.URL.Query())
 	offset := (page - 1) * perPage
@@ -177,6 +194,23 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	// Build dynamic WHERE clause.
 	conditions := []string{}
 	args := []any{}
+
+	if raw := r.URL.Query().Get("component_id"); raw != "" {
+		componentID, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || componentID <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid component_id")
+			return
+		}
+		// Same match key as component.NormalizePackageRef: artifacts.name is
+		// stored PEP 503-canonical for pypi, so LOWER() is sufficient here.
+		// Disabled components are hidden from the column too.
+		conditions = append(conditions, `EXISTS (SELECT 1 FROM component_packages cp
+			JOIN components c ON c.id = cp.component_id
+			WHERE cp.component_id = ? AND c.enabled = TRUE
+			  AND cp.ecosystem = a.ecosystem
+			  AND cp.name = LOWER(a.name) AND cp.version = a.version)`)
+		args = append(args, componentID)
+	}
 
 	if ecosystem != "" {
 		conditions = append(conditions, "a.ecosystem = ?")
@@ -244,7 +278,8 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	items := make([]artifactResponse, 0, perPage)
+	// No capacity hint from perPage: append grows to at most maxPerPage rows.
+	items := []artifactResponse{}
 	for rows.Next() {
 		var row artifactDBRow
 		if err := rows.StructScan(&row); err != nil {
@@ -265,13 +300,14 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 		oRows, oErr := s.db.QueryxContext(r.Context(),
 			`SELECT DISTINCT ecosystem, name, version
 			 FROM policy_overrides
-			 WHERE revoked = FALSE
+			 WHERE revoked = FALSE AND project_id IS NOT NULL
 			   AND (expires_at IS NULL OR expires_at > ?)`, now)
 		if oErr == nil {
 			defer oRows.Close()
 			for oRows.Next() {
 				var eco, nm, ver string
 				if err := oRows.Scan(&eco, &nm, &ver); err == nil {
+					nm = scanner.CanonicalPackageName(scanner.Ecosystem(eco), nm)
 					overrideSet[eco+":"+nm+":"+ver] = true
 					if ver == "" {
 						overrideSet[eco+":"+nm+":"] = true // package-scope
@@ -280,8 +316,9 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for i := range items {
-			key := items[i].Ecosystem + ":" + items[i].Name + ":" + items[i].Version
-			pkgKey := items[i].Ecosystem + ":" + items[i].Name + ":"
+			canon := scanner.CanonicalPackageName(scanner.Ecosystem(items[i].Ecosystem), items[i].Name)
+			key := items[i].Ecosystem + ":" + canon + ":" + items[i].Version
+			pkgKey := items[i].Ecosystem + ":" + canon + ":"
 			items[i].HasOverride = overrideSet[key] || overrideSet[pkgKey]
 		}
 	}
@@ -307,6 +344,21 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 					items[i].Licenses = lics
 				}
 			}
+		}
+	}
+
+	// Batch-load owning components for the visible page (one query).
+	if len(items) > 0 {
+		refs := make([]component.PackageRef, len(items))
+		for i := range items {
+			refs[i] = component.NormalizePackageRef(items[i].Ecosystem, items[i].Name, items[i].Version)
+		}
+		byRef, cErr := component.NewStore(s.db).ComponentsForPackages(r.Context(), refs, nil) // global list: every project
+		if cErr != nil {
+			log.Warn().Err(cErr).Msg("artifacts: component lookup failed")
+		}
+		for i := range items {
+			items[i].Components = byRef[refs[i]]
 		}
 	}
 
@@ -372,13 +424,14 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch active policy overrides for this artifact.
 	overrideRows, err := s.db.QueryxContext(r.Context(),
-		`SELECT id, scope, reason, created_by, created_at, expires_at
+		`SELECT id, project_id, kind, scope, reason, created_by, created_at, expires_at
 		 FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
+		 WHERE ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(row.Ecosystem))+` = ? AND revoked = FALSE AND project_id IS NOT NULL
 		   AND (expires_at IS NULL OR expires_at > ?)
-		   AND (scope = 'package' OR version = ?)
+		   AND (scope = 'package' OR `+policy.OverrideVersionColumn(scanner.Ecosystem(row.Ecosystem))+` = ?)
 		 ORDER BY created_at DESC
-		 LIMIT 100`, row.Ecosystem, row.Name, time.Now().UTC(), row.Version)
+		 LIMIT 100`, row.Ecosystem, scanner.CanonicalPackageName(scanner.Ecosystem(row.Ecosystem), row.Name), time.Now().UTC(),
+		scanner.CanonicalVersion(scanner.Ecosystem(row.Ecosystem), row.Version))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to query overrides")
 		return
@@ -395,17 +448,64 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		activeOverrides = append(activeOverrides, o)
 	}
 
+	usedBy, err := s.artifactUsedByProjects(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to query project usage")
+		return
+	}
+
 	resp := toArtifactResponse(row)
+	// Same meaning as the list endpoint: any active per-project override.
+	resp.HasOverride = len(activeOverrides) > 0
 	type detailResponse struct {
 		artifactResponse
-		ScanResults     []model.ScanResult    `json:"scan_results"`
+		ScanResults     []model.ScanResult     `json:"scan_results"`
 		ActiveOverrides []overrideInfoResponse `json:"active_overrides"`
+		UsedByProjects  []projectUsageResponse `json:"used_by_projects"`
 	}
 	writeJSON(w, http.StatusOK, detailResponse{
 		artifactResponse: resp,
 		ScanResults:      scanResults,
 		ActiveOverrides:  activeOverrides,
+		UsedByProjects:   usedBy,
 	})
+}
+
+// projectUsageResponse names a project that requested an artifact.
+type projectUsageResponse struct {
+	ID          int64     `json:"id" db:"id"`
+	Label       string    `json:"label" db:"label"`
+	DisplayName string    `json:"display_name" db:"display_name"`
+	LastUsedAt  time.Time `json:"last_used_at" db:"last_used_at"`
+}
+
+// artifactUsedByProjects returns the enabled projects that requested the
+// artifact, most recently used first (from artifact_project_usage). The release dialog
+// offers them first in its project picker.
+func (s *Server) artifactUsedByProjects(ctx context.Context, artifactID string) ([]projectUsageResponse, error) {
+	rows, err := s.db.QueryxContext(ctx,
+		`SELECT p.id, p.label, p.display_name, u.last_used_at
+		   FROM artifact_project_usage u
+		   JOIN projects p ON p.id = u.project_id
+		  WHERE u.artifact_id = ? AND p.enabled = TRUE
+		  ORDER BY u.last_used_at DESC, p.label ASC
+		  LIMIT 100`, artifactID)
+	if err != nil {
+		return nil, fmt.Errorf("querying project usage of %s: %w", artifactID, err)
+	}
+	defer rows.Close()
+	out := make([]projectUsageResponse, 0)
+	for rows.Next() {
+		var u projectUsageResponse
+		if err := rows.StructScan(&u); err != nil {
+			return nil, fmt.Errorf("scanning project usage of %s: %w", artifactID, err)
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating project usage of %s: %w", artifactID, err)
+	}
+	return out, nil
 }
 
 // handleGetArtifactScanResults handles GET /api/v1/artifacts/{id}/scan-results.
@@ -466,6 +566,22 @@ func (s *Server) handleRescanArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
+	// A later scan must not overwrite a hard quarantine (ADR-023).
+	var curStatus, curReason sql.NullString
+	err := s.db.QueryRowContext(r.Context(),
+		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
+	).Scan(&curStatus, &curReason)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusServiceUnavailable, "failed to read artifact status")
+		return
+	}
+	if curStatus.String == string(model.StatusQuarantined) && model.IsHardQuarantine(curReason.String) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  "hard_quarantine",
+			"reason": curReason.String,
+		})
+		return
+	}
 
 	tx, err := s.db.BeginTxx(r.Context(), nil)
 	if err != nil {
@@ -474,13 +590,14 @@ func (s *Server) handleRescanArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO artifact_status (artifact_id, status, rescan_due_at)
-		 VALUES (?, 'PENDING_SCAN', ?)
-		 ON CONFLICT(artifact_id) DO UPDATE SET status='PENDING_SCAN', rescan_due_at=excluded.rescan_due_at`,
-		id, now)
+	queued, err := queueManualRescan(r.Context(), tx, id, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to queue rescan")
+		return
+	}
+	if !queued {
+		// A hard quarantine landed between the check above and the upsert.
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "hard_quarantine"})
 		return
 	}
 
@@ -517,10 +634,66 @@ func (s *Server) handleRescanArtifact(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// queueManualRescan sets the artifact to PENDING_SCAN. The upsert skips a
+// hard quarantine (ADR-023), so a hard quarantine written after the handler's
+// check survives; queued is false in that case.
+func queueManualRescan(ctx context.Context, tx *config.GateTx, id string, now time.Time) (queued bool, err error) {
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO artifact_status (artifact_id, status, rescan_due_at)
+		 VALUES (?, 'PENDING_SCAN', ?)
+		 ON CONFLICT(artifact_id) DO UPDATE SET status='PENDING_SCAN', rescan_due_at=excluded.rescan_due_at
+		 WHERE NOT (artifact_status.status = 'QUARANTINED'
+		            AND (artifact_status.quarantine_reason IS NULL
+		                 OR NOT (`+model.SQLIsSoftQuarantine("artifact_status.quarantine_reason")+`)))`,
+		id, now)
+	if err != nil {
+		return false, fmt.Errorf("queueing rescan for %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("queueing rescan for %s: %w", id, err)
+	}
+	return n > 0, nil
+}
+
 // handleQuarantineArtifact handles POST /api/v1/artifacts/{id}/quarantine.
+//
+// The optional body {"scope": "file" | "version"} selects what is
+// quarantined. "file" (default) quarantines the artifact itself. "version"
+// is accepted for a per-file Maven artifact only
+// (<eco>:<group>:<artifact>:<version>:<filename>): the hard manual quarantine
+// goes on the GAV row <eco>:<group>:<artifact>:<version> (created when
+// missing), which the Maven adapter enforces for every file of the version
+// (#411). Every quarantine written here is hard (ADR-023).
 func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request) {
 	id := artifactID(r)
 	now := time.Now().UTC()
+
+	var body struct {
+		Scope string `json:"scope"`
+	}
+	// Decode whenever there is a body: a chunked request has ContentLength
+	// -1, and gating on ContentLength > 0 would silently turn its
+	// {"scope":"version"} into the default "file". An empty body is io.EOF.
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if body.Scope != "" && body.Scope != "file" && body.Scope != "version" {
+		writeError(w, http.StatusBadRequest, `scope must be "file" or "version"`)
+		return
+	}
+	var gav *model.MavenID
+	if body.Scope == "version" {
+		m, ok := model.ParseMavenArtifactID(id)
+		if !ok {
+			writeError(w, http.StatusBadRequest, `scope "version" is supported only for a per-file Maven artifact (<eco>:<groupId>:<artifactId>:<version>:<filename>)`)
+			return
+		}
+		gav = &m
+	}
 
 	var count int
 	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM artifacts WHERE id = ?`, id).Scan(&count); err != nil {
@@ -531,6 +704,27 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
+	reasonText := manualQuarantineReason
+	if gav != nil {
+		id = gav.GAVID()
+		reasonText = manualQuarantineReason + " (all files of the version)"
+	}
+	// A later scan must not overwrite a hard quarantine (ADR-023).
+	var curStatus, curReason sql.NullString
+	err := s.db.QueryRowContext(r.Context(),
+		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
+	).Scan(&curStatus, &curReason)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusServiceUnavailable, "failed to read artifact status")
+		return
+	}
+	if curStatus.String == string(model.StatusQuarantined) && model.IsHardQuarantine(curReason.String) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  "hard_quarantine",
+			"reason": curReason.String,
+		})
+		return
+	}
 
 	tx, err := s.db.BeginTxx(r.Context(), nil)
 	if err != nil {
@@ -539,11 +733,25 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	if gav != nil {
+		// The GAV row carries no file: empty sha256 and upstream URL, like the
+		// typosquat placeholder rows. An existing (legacy) GAV row is kept.
+		_, err = tx.ExecContext(r.Context(),
+			`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+			 VALUES (?, ?, ?, ?, '', '', 0, ?, ?, '')
+			 ON CONFLICT (id) DO NOTHING`,
+			id, gav.Ecosystem, gav.Name(), gav.Version, now, now)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to create version row")
+			return
+		}
+	}
+
 	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO artifact_status (artifact_id, status, quarantined_at)
-		 VALUES (?, 'QUARANTINED', ?)
-		 ON CONFLICT(artifact_id) DO UPDATE SET status='QUARANTINED', quarantined_at=excluded.quarantined_at`,
-		id, now)
+		`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at)
+		 VALUES (?, 'QUARANTINED', ?, ?)
+		 ON CONFLICT(artifact_id) DO UPDATE SET status='QUARANTINED', quarantine_reason=excluded.quarantine_reason, quarantined_at=excluded.quarantined_at`,
+		id, reasonText, now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to quarantine artifact")
 		return
@@ -552,8 +760,8 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	userEmail := userEmailFromRequest(r)
 	_, err = tx.ExecContext(r.Context(),
 		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
-		 VALUES (?, 'QUARANTINED', ?, 'manual quarantine via API', ?)`,
-		now, id, userEmail)
+		 VALUES (?, 'QUARANTINED', ?, ?, ?)`,
+		now, id, reasonText, userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -566,26 +774,54 @@ func (s *Server) handleQuarantineArtifact(w http.ResponseWriter, r *http.Request
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventQuarantined,
 		ArtifactID: id,
-		Reason:     "manual quarantine via API",
+		Reason:     reasonText,
 		UserEmail:  userEmail,
 	})
 
+	scope := "file"
+	if gav != nil {
+		scope = "version"
+	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":      "QUARANTINED",
 		"artifact_id": id,
+		"scope":       scope,
 	})
 }
 
+// manualQuarantineReason marks an admin quarantine as hard (ADR-023).
+const manualQuarantineReason = model.HardQuarantinePrefixManual + " via API"
+
 // handleReleaseArtifact handles POST /api/v1/artifacts/{id}/release.
 //
-// License-block guard: if the artifact's current quarantine_reason matches
-// isLicenseQuarantineReason, the global release is refused with 409. License
-// decisions are project-scoped (project A may block GPL-3.0, project B may
-// allow it), so a global override has the wrong blast radius. The response
-// body's `next_action` points the operator at the per-project override flow.
+// Release is per project (ADR-023). The body must name a project:
+// {"project_id": N, "reason": "..."}. The handler creates a project ALLOW
+// override for the artifact and leaves the shared artifact_status unchanged,
+// so other projects stay blocked. A hard quarantine (integrity, tag
+// mutability, sandbox, manual) cannot be released: the handler returns 409.
 func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 	id := artifactID(r)
 	now := time.Now().UTC()
+
+	var body struct {
+		ProjectID int64  `json:"project_id"`
+		Reason    string `json:"reason"`
+	}
+	// Decode whenever there is a body (a chunked request has ContentLength
+	// -1); an empty body is io.EOF and keeps the defaults.
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+	}
+	if body.ProjectID <= 0 {
+		writeError(w, http.StatusBadRequest, errProjectRequired.Error())
+		return
+	}
+	if body.Reason == "" {
+		body.Reason = "manual release"
+	}
 
 	// Look up the artifact's canonical ecosystem, name, and version from the DB
 	// (not from the ID string, which uses sanitized names like "remix-run_router"
@@ -598,22 +834,30 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
+	if refuseLegacyDockerOverride(w, artEcosystem, artName) {
+		return
+	}
+	if !s.requireProject(w, r, body.ProjectID) {
+		return
+	}
 
-	// License-block branch: refuse the global release with a project-scope hint.
-	// The caller is expected to open the project that pulled this artifact and
-	// release it from there via POST /api/v1/projects/{id}/overrides.
-	var quarReason sql.NullString
-	_ = s.db.QueryRowContext(r.Context(),
-		`SELECT quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
-	).Scan(&quarReason)
-	if quarReason.Valid && isLicenseQuarantineReason(quarReason.String) {
+	var (
+		curStatus  sql.NullString
+		quarReason sql.NullString
+	)
+	err = s.db.QueryRowContext(r.Context(),
+		`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, id,
+	).Scan(&curStatus, &quarReason)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusServiceUnavailable, "failed to read artifact status")
+		return
+	}
+	if curStatus.String == string(model.StatusQuarantined) && model.IsHardQuarantine(quarReason.String) {
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"error": "license_block_requires_project_scope",
+			"error":  "hard_quarantine",
+			"reason": quarReason.String,
 			"next_action": map[string]string{
-				"type":     "release_per_project",
-				"endpoint": "/api/v1/projects/{id}/overrides",
-				"method":   "POST",
-				"hint":     "open the project that pulled this artifact and release from there",
+				"hint": "a hard quarantine blocks every project and cannot be released or rescanned; delete the artifact to re-fetch it",
 			},
 		})
 		return
@@ -629,49 +873,55 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		overrideVersion = ""
 	}
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// Create policy override (unique index prevents duplicates for active overrides)
-	userEmail := userEmailFromRequest(r)
-	var overrideID int64
-	_, _ = tx.ExecContext(r.Context(),
-		`INSERT INTO policy_overrides (ecosystem, name, version, scope, reason, created_by, created_at, revoked)
-		 VALUES (?, ?, ?, ?, 'manual release', ?, ?, FALSE)
-		 ON CONFLICT DO NOTHING`,
-		artEcosystem, artName, overrideVersion, overrideScope, userEmail, now)
-	err = tx.QueryRowxContext(r.Context(),
+	// DENY beats ALLOW within a project (ADR-023): an ALLOW override behind an
+	// active DENY would not release anything, so refuse instead of reporting
+	// a release that does not take effect.
+	var denyID int64
+	err = tx.QueryRowContext(r.Context(),
 		`SELECT id FROM policy_overrides
-		 WHERE ecosystem = ? AND name = ? AND version = ? AND scope = ? AND revoked = FALSE`,
-		artEcosystem, artName, overrideVersion, overrideScope).Scan(&overrideID)
+		  WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(artEcosystem))+` = ? AND kind = 'deny' AND revoked = FALSE
+		    AND (expires_at IS NULL OR expires_at > ?)
+		    AND (scope = 'package' OR (scope = 'version' AND `+policy.OverrideVersionColumn(scanner.Ecosystem(artEcosystem))+` = ?))
+		  ORDER BY created_at DESC, id DESC LIMIT 1`,
+		body.ProjectID, artEcosystem, scanner.CanonicalPackageName(scanner.Ecosystem(artEcosystem), artName), now,
+		scanner.CanonicalVersion(scanner.Ecosystem(artEcosystem), artVersion),
+	).Scan(&denyID)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":            "project_deny_override",
+			"message":          fmt.Sprintf("project %d has an active DENY override #%d for this artifact; DENY wins over a release, revoke the DENY override first", body.ProjectID, denyID),
+			"deny_override_id": denyID,
+		})
+		return
+	case !errors.Is(err, sql.ErrNoRows):
+		writeError(w, http.StatusServiceUnavailable, "failed to read project overrides")
+		return
+	}
+
+	userEmail := userEmailFromRequest(r)
+	ov, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
+		ProjectID: body.ProjectID, Ecosystem: artEcosystem, Name: artName, Version: overrideVersion,
+		Scope: overrideScope, Kind: "allow", Reason: body.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")
 		return
 	}
+	overrideID := ov.ID
 
+	reason := fmt.Sprintf("released for project %d, override #%d", body.ProjectID, overrideID)
 	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO artifact_status (artifact_id, status, released_at)
-		 VALUES (?, 'CLEAN', ?)
-		 ON CONFLICT(artifact_id) DO UPDATE SET
-		     status='CLEAN',
-		     released_at=excluded.released_at,
-		     quarantine_reason='',
-		     quarantined_at=NULL,
-		     rescan_due_at=NULL`,
-		id, now)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to release artifact")
-		return
-	}
-
-	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO audit_log (ts, event_type, artifact_id, reason, user_email)
-		 VALUES (?, 'RELEASED', ?, ?, ?)`,
-		now, id, fmt.Sprintf("manual release, override #%d", overrideID), userEmail)
+		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
+		 VALUES (?, 'RELEASED', ?, ?, ?, ?)`,
+		now, id, body.ProjectID, reason, userEmail)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to write audit log")
 		return
@@ -681,16 +931,23 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to commit transaction")
 		return
 	}
+	projectID := body.ProjectID
 	adapter.DispatchAlert(model.AuditEntry{
 		EventType:  model.EventReleased,
 		ArtifactID: id,
-		Reason:     fmt.Sprintf("manual release, override #%d", overrideID),
+		ProjectID:  &projectID,
+		Reason:     reason,
 		UserEmail:  userEmail,
 	})
 
+	status := curStatus.String
+	if status == "" {
+		status = string(model.StatusPendingScan)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "CLEAN",
+		"status":      status,
 		"artifact_id": id,
+		"project_id":  body.ProjectID,
 		"override_id": overrideID,
 	})
 }
@@ -761,4 +1018,22 @@ func userEmailFromRequest(r *http.Request) string {
 		return user.Email
 	}
 	return ""
+}
+
+// refuseLegacyDockerOverride answers 409 for a Docker artifact row under a
+// legacy (pre-#414/#415) name. Such rows stay only as history after data
+// migrations 050/051; no request uses their id any more, so an override
+// created from one would be stored and never apply (#415).
+func refuseLegacyDockerOverride(w http.ResponseWriter, ecosystem, name string) bool {
+	if scanner.BaseEcosystem(scanner.Ecosystem(ecosystem)) != scanner.EcosystemDocker {
+		return false
+	}
+	if err := scanner.ValidatePackageName(scanner.Ecosystem(ecosystem), name); err == nil {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error":   "legacy_docker_artifact",
+		"message": fmt.Sprintf("%q is a legacy Docker artifact name kept as history; pulls use the new id, so an override on it would never apply. Open the image's current artifact (name starting with _pull_ or _push_) or pull it again, and create the override there", name),
+	})
+	return true
 }

@@ -15,6 +15,13 @@ import (
 // Store is the data-access layer for components, scan_runs, scan_findings, cve_ignores.
 type Store struct {
 	db *config.GateDB
+
+	// inventoryChunk is the most component_packages rows one
+	// ReplaceComponentPackages transaction touches (0 = defaultInventoryChunk).
+	inventoryChunk int
+	// afterInventoryChunk, when set, runs after each committed inventory chunk
+	// transaction. Test hook only.
+	afterInventoryChunk func()
 }
 
 // NewStore constructs a Store backed by the provided GateDB.
@@ -155,11 +162,16 @@ func (s *Store) DeleteComponent(ctx context.Context, id int64) error {
 	return err
 }
 
-// SetLastScanID updates components.last_scan_id pointer.
+// SetLastScanID advances components.last_scan_id to scanRunID. The pointer only
+// moves forward: when a newer run (higher scan_runs.id, i.e. a later SBOM) has
+// already published, an older run that finishes later leaves it alone. That
+// makes last_scan_id the ordering authority for everything published from a
+// run, including the package inventory (see ReplaceComponentPackages).
 func (s *Store) SetLastScanID(ctx context.Context, componentID, scanRunID int64) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE components SET last_scan_id = ? WHERE id = ?`,
-		scanRunID, componentID)
+		`UPDATE components SET last_scan_id = ?
+		  WHERE id = ? AND (last_scan_id IS NULL OR last_scan_id < ?)`,
+		scanRunID, componentID, scanRunID)
 	return err
 }
 
@@ -179,15 +191,76 @@ const scanRunColumns = `id, component_id, trigger, status, sbom_blob_path, sbom_
 // upload handler. Modern SQLite (3.35+, the version the embedded driver pins
 // to) supports RETURNING natively.
 func (s *Store) CreateScanRun(ctx context.Context, componentID int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	return s.createScanRun(ctx, componentID, nil, trigger, blobPath, sha256, format, sizeBytes)
+}
+
+// CreateReplayScanRun inserts a pending scan_run that replays the SBOM of
+// sourceRunID, but only while sourceRunID is still the component's newest
+// scan: last_scan_id = sourceRunID and no run of the component is pending,
+// running, or done with a higher id (a done run above the pointer; since
+// PublishScanRun that only exists from before #423, and Replay heals it with
+// HealLastScanID first). Otherwise it returns ErrReplaySuperseded and inserts nothing.
+// The check and the insert run under the component row lock that every
+// CreateScanRun also takes, so an upload is either visible to the check or
+// gets a higher id than the replay (#423).
+func (s *Store) CreateReplayScanRun(ctx context.Context, componentID, sourceRunID int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	return s.createScanRun(ctx, componentID, &sourceRunID, trigger, blobPath, sha256, format, sizeBytes)
+}
+
+// createScanRun inserts a pending scan_run in a transaction that first takes
+// the component row lock with a no-op UPDATE (the same idiom as
+// applyInventoryChunk). On PostgreSQL the lock serialises run creation per
+// component, so run ids are handed out in lock order and a replay's check sees
+// every run created before it; on SQLite the write transaction serialises all
+// writers anyway. replayOf, when set, makes the insert conditional (see
+// CreateReplayScanRun).
+func (s *Store) createScanRun(ctx context.Context, componentID int64, replayOf *int64, trigger, blobPath, sha256, format string, sizeBytes int64) (*ScanRun, error) {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("scan_run: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	lock := `UPDATE components SET last_scan_id = last_scan_id WHERE id = ?`
+	args := []any{componentID}
+	if replayOf != nil {
+		lock += ` AND last_scan_id = ?`
+		args = append(args, *replayOf)
+	}
+	res, err := tx.ExecContext(ctx, lock, args...)
+	if err != nil {
+		return nil, fmt.Errorf("scan_run: component lock: %w", err)
+	}
+	if replayOf != nil {
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, fmt.Errorf("scan_run: component lock: %w", err)
+		} else if n == 0 {
+			return nil, ErrReplaySuperseded
+		}
+		var newer int64
+		if err := tx.GetContext(ctx, &newer,
+			`SELECT COUNT(*) FROM scan_runs
+			  WHERE component_id = ?
+			    AND (status IN ('pending', 'running') OR (status = 'done' AND id > ?))`,
+			componentID, *replayOf); err != nil {
+			return nil, fmt.Errorf("scan_run: replay check: %w", err)
+		}
+		if newer > 0 {
+			return nil, ErrReplaySuperseded
+		}
+	}
+
 	var id int64
-	err := s.db.QueryRowxContext(ctx,
+	if err := tx.QueryRowxContext(ctx,
 		`INSERT INTO scan_runs
 		   (component_id, trigger, status, sbom_blob_path, sbom_size_bytes, sbom_format, sbom_sha256, started_at)
 		 VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)
 		 RETURNING id`,
-		componentID, trigger, blobPath, sizeBytes, format, sha256, time.Now().UTC()).Scan(&id)
-	if err != nil {
+		componentID, trigger, blobPath, sizeBytes, format, sha256, time.Now().UTC()).Scan(&id); err != nil {
 		return nil, fmt.Errorf("scan_run: insert: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("scan_run: commit: %w", err)
 	}
 	return s.GetScanRun(ctx, id)
 }
@@ -253,13 +326,93 @@ func (s *Store) UpdateScanRunStatus(ctx context.Context, runID int64, status str
 	scannerStatus map[string]string, errorMessage string,
 	critical, high, medium, low, newCritical, newHigh, componentCount int64,
 ) error {
+	return updateScanRunStatus(ctx, s.db, runID, status, scannerStatus, errorMessage,
+		critical, high, medium, low, newCritical, newHigh, componentCount)
+}
+
+// PublishScanRun closes runID as done with its counters and advances the
+// component's last_scan_id to it (forward only, as SetLastScanID) in one
+// transaction under the component row lock. The two writes used to be
+// separate: a failed pointer update, or a crash between them, left a done run
+// above last_scan_id, which every later replay saw as a newer scan, so the
+// component was never rescanned again (#423). Returns ErrScanRunTerminal,
+// writing nothing, when the run already left pending/running.
+func (s *Store) PublishScanRun(ctx context.Context, componentID, runID int64,
+	scannerStatus map[string]string,
+	critical, high, medium, low, newCritical, newHigh, componentCount int64,
+) error {
+	tx, err := s.db.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("scan_runs: begin publish of run %d: %w", runID, err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE components SET last_scan_id = last_scan_id WHERE id = ?`, componentID); err != nil {
+		return fmt.Errorf("scan_runs: component lock for run %d: %w", runID, err)
+	}
+	if err := updateScanRunStatus(ctx, tx, runID, StatusDone, scannerStatus, "",
+		critical, high, medium, low, newCritical, newHigh, componentCount); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE components SET last_scan_id = ?
+		  WHERE id = ? AND (last_scan_id IS NULL OR last_scan_id < ?)`,
+		runID, componentID, runID); err != nil {
+		return fmt.Errorf("scan_runs: last_scan_id for run %d: %w", runID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("scan_runs: commit publish of run %d: %w", runID, err)
+	}
+	return nil
+}
+
+// HealLastScanID advances last_scan_id to the component's newest done run
+// when it lags behind it, and returns the resulting pointer and whether it
+// moved. Since PublishScanRun writes both in one transaction, a done run above
+// the pointer only exists from before #423 (a failed or interrupted pointer
+// update); without the heal every replay saw that run as a newer scan and
+// returned ErrReplaySuperseded forever. One atomic UPDATE, so it is safe
+// against concurrent publishes.
+func (s *Store) HealLastScanID(ctx context.Context, componentID int64) (pointer *int64, healed bool, err error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE components
+		    SET last_scan_id = (SELECT MAX(sr.id) FROM scan_runs sr
+		                         WHERE sr.component_id = components.id AND sr.status = 'done')
+		  WHERE id = ?
+		    AND EXISTS (SELECT 1 FROM scan_runs sr
+		                 WHERE sr.component_id = components.id AND sr.status = 'done'
+		                   AND (components.last_scan_id IS NULL OR sr.id > components.last_scan_id))`,
+		componentID)
+	if err != nil {
+		return nil, false, fmt.Errorf("components: heal last_scan_id of %d: %w", componentID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, fmt.Errorf("components: heal last_scan_id of %d: %w", componentID, err)
+	}
+	if err := s.db.GetContext(ctx, &pointer, `SELECT last_scan_id FROM components WHERE id = ?`, componentID); err != nil {
+		return nil, false, fmt.Errorf("components: read last_scan_id of %d: %w", componentID, err)
+	}
+	return pointer, n > 0, nil
+}
+
+// scanRunExecer is the ExecContext of *config.GateDB and *config.GateTx.
+type scanRunExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func updateScanRunStatus(ctx context.Context, db scanRunExecer, runID int64, status string,
+	scannerStatus map[string]string, errorMessage string,
+	critical, high, medium, low, newCritical, newHigh, componentCount int64,
+) error {
 	statusJSON, _ := json.Marshal(scannerStatus)
 	now := time.Now().UTC()
 	var finishedAt sql.NullTime
 	if status == StatusDone || status == StatusFailed {
 		finishedAt = sql.NullTime{Time: now, Valid: true}
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := db.ExecContext(ctx,
 		`UPDATE scan_runs
 		   SET status = ?, scanner_status = ?, finished_at = ?,
 		       error_message = ?,
@@ -369,6 +522,15 @@ const ignoreColumns = `id, component_id, cve_id, package_name,
 // Uses RETURNING id for Postgres compatibility (lib/pq doesn't support
 // LastInsertId; modern SQLite ≥3.35 supports RETURNING).
 func (s *Store) CreateIgnore(ctx context.Context, ig *Ignore) (*Ignore, error) {
+	// expires_at is always persisted in UTC. On SQLite the column is TEXT and every
+	// active-ignore comparison binds a UTC "now", so a value kept with the client's
+	// offset (RFC3339 "+14:00") would compare lexically wrong and keep suppressing for
+	// up to 14 h past real expiry (or expire early for negative offsets).
+	var expiresAt *time.Time
+	if ig.ExpiresAt != nil {
+		utc := ig.ExpiresAt.UTC()
+		expiresAt = &utc
+	}
 	var id int64
 	err := s.db.QueryRowxContext(ctx,
 		`INSERT INTO cve_ignores
@@ -378,7 +540,7 @@ func (s *Store) CreateIgnore(ctx context.Context, ig *Ignore) (*Ignore, error) {
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 RETURNING id`,
 		ig.ComponentID, ig.CVEID, ig.PackageName, nullIfEmpty(ig.PackageVersion), ig.Reason,
-		ig.AIDraftAccepted, ig.ExpiresAt, ig.CreatedAgainstRunID,
+		ig.AIDraftAccepted, expiresAt, ig.CreatedAgainstRunID,
 		ig.CreatedByEmail, time.Now().UTC()).Scan(&id)
 	if err != nil {
 		// Unique-violation surface; both backends carry "UNIQUE" / "duplicate" in error text.
@@ -411,13 +573,29 @@ func (s *Store) RevokeIgnore(ctx context.Context, id int64, byEmail string) erro
 	return err
 }
 
-// ListActiveIgnores returns all active (not revoked) ignores for a component.
+// IgnoreExpirySystemActor is the revoked_by_email recorded when the expiry sweep
+// revokes an ignore that crossed its expires_at.
+const IgnoreExpirySystemActor = "system:ignore-expiry"
+
+// ActiveIgnorePredicate is the single SQL definition of an active CVE ignore: not
+// revoked and not past expires_at. It takes one bind parameter, the current time in
+// UTC (expires_at is stored in UTC; on SQLite the comparison is textual). Every query
+// that treats an ignore as in force (scan-time suppression, critical notifications,
+// ignore lists, project exceptions) MUST use it, so an ignore that crossed expires_at
+// stops suppressing new scans and notifications immediately. The suppression already
+// stamped on the latest run is cleared by the hourly expiry sweep (ExpireDue). The
+// optional prefix is the table alias including the dot ("ci.").
+func ActiveIgnorePredicate(prefix string) string {
+	return prefix + "revoked_at IS NULL AND (" + prefix + "expires_at IS NULL OR " + prefix + "expires_at > ?)"
+}
+
+// ListActiveIgnores returns all active (not revoked, not expired) ignores for a component.
 func (s *Store) ListActiveIgnores(ctx context.Context, componentID int64) ([]*Ignore, error) {
 	rows := []Ignore{}
 	err := s.db.SelectContext(ctx, &rows,
 		`SELECT `+ignoreColumns+` FROM cve_ignores
-		 WHERE component_id = ? AND revoked_at IS NULL
-		 ORDER BY created_at DESC`, componentID)
+		 WHERE component_id = ? AND `+ActiveIgnorePredicate("")+`
+		 ORDER BY created_at DESC`, componentID, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -428,13 +606,14 @@ func (s *Store) ListActiveIgnores(ctx context.Context, componentID int64) ([]*Ig
 	return out, nil
 }
 
-// ListExpiredIgnores returns ignores past expires_at and not yet expired-event-emitted.
-// Caller is responsible for emitting the expired event and tracking which were processed.
+// ListExpiredIgnores returns ignores that are not revoked yet but whose expires_at is
+// at or before now — the rows the expiry sweep still has to revoke. The boundary is
+// the complement of ActiveIgnorePredicate (expires_at > now).
 func (s *Store) ListExpiredIgnores(ctx context.Context, now time.Time) ([]*Ignore, error) {
 	rows := []Ignore{}
 	err := s.db.SelectContext(ctx, &rows,
 		`SELECT `+ignoreColumns+` FROM cve_ignores
-		 WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at < ?`, now)
+		 WHERE revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`, now.UTC())
 	if err != nil {
 		return nil, err
 	}
@@ -443,6 +622,26 @@ func (s *Store) ListExpiredIgnores(ctx context.Context, now time.Time) ([]*Ignor
 		out[i] = &rows[i]
 	}
 	return out, nil
+}
+
+// ExpireIgnore revokes an ignore whose expires_at is at or before now, recording
+// IgnoreExpirySystemActor as the revoker. The UPDATE is conditional, so concurrent
+// sweeps (several replicas, or Create racing the watcher) revoke a row once: only the
+// caller that gets true owns the follow-up (suppression clear, audit row).
+func (s *Store) ExpireIgnore(ctx context.Context, id int64, now time.Time) (bool, error) {
+	now = now.UTC()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE cve_ignores SET revoked_at = ?, revoked_by_email = ?
+		 WHERE id = ? AND revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
+		now, IgnoreExpirySystemActor, id, now)
+	if err != nil {
+		return false, fmt.Errorf("cve_ignores: expiring ignore %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("cve_ignores: expiring ignore %d: rows affected: %w", id, err)
+	}
+	return n > 0, nil
 }
 
 // ListRecentRevokedIgnores returns ignores whose revoked_at falls after the
@@ -480,8 +679,9 @@ type IgnoreKey struct {
 	PackageVersion string
 }
 
-// FindActiveIgnoresForRun returns active ignores for the component owning runID, keyed
-// by IgnoreKey. Used by scan-time suppression. A version-pinned ignore lands under a key
+// FindActiveIgnoresForRun returns active (not revoked, not expired) ignores for the
+// component owning runID, keyed by IgnoreKey. Used by scan-time suppression and by the
+// critical-notification filter. A version-pinned ignore lands under a key
 // carrying its version, so it can only ever match the exact version it was raised against.
 func (s *Store) FindActiveIgnoresForRun(ctx context.Context, runID int64) (map[IgnoreKey]int64, error) {
 	componentID, err := s.componentIDForRun(ctx, runID)
@@ -497,7 +697,7 @@ func (s *Store) FindActiveIgnoresForRun(ctx context.Context, runID int64) (map[I
 	err = s.db.SelectContext(ctx, &rows,
 		`SELECT id, cve_id, package_name, COALESCE(package_version, '') AS package_version
 		   FROM cve_ignores
-		 WHERE component_id = ? AND revoked_at IS NULL`, componentID)
+		 WHERE component_id = ? AND `+ActiveIgnorePredicate(""), componentID, time.Now().UTC())
 	if err != nil {
 		return nil, err
 	}

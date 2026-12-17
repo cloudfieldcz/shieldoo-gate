@@ -21,8 +21,13 @@ It is the source of truth for the shell E2E suite.
 ### 1.1 Containerized (canonical)
 
 The suite runs **inside a `test-runner` container** that has every client
-pre-installed. This is the canonical mode — it is what CI runs and what the
-182/0 release-gate numbers come from.
+pre-installed. This is the canonical mode and what the 182/0 release-gate
+numbers come from.
+
+> **Local only.** GitHub Actions CI does **not** run this shell suite: CI runs
+> `make test` and `make test-ui` only (see [CI](ci.md)). Run
+> `make test-e2e-containerized` locally before merging a change that touches the
+> proxy, policy, projects or scanners.
 
 ```bash
 # single strict pass (fastest; the build is cached after the first run)
@@ -38,7 +43,38 @@ tail -n 120 /tmp/e2e.log
 > compose project name (`shieldoo-e2e`) and SIGKILL each other.
 
 `--exit-code-from test-runner` makes the whole `up` exit with the test-runner's
-status, so a single non-zero assertion fails the command. `down -v` removes the
+status, so a single non-zero assertion fails the command.
+
+**Running selected suites (`E2E_ONLY`).** `run_all.sh` reads `E2E_ONLY`, a space-
+or comma-separated list of suite function names or bash glob patterns; empty runs
+everything. A filter that matches no suite fails the run. `make
+test-e2e-containerized` clears `E2E_ONLY`, so it always runs every suite. Suites keep their fixed order. The test-runner image COPIES the
+scripts, so rebuild it after editing a script:
+
+```bash
+export SGW_POLICY_MODE=balanced SGW_PROJECTS_MODE=strict \
+  SGW_PROXY_AUTH_ENABLED=true SGW_PROXY_TOKEN=$(openssl rand -hex 16) \
+  E2E_ONLY="test_project_isolation_* test_override_migration"
+F="-f tests/e2e-shell/docker-compose.e2e.yml -f tests/e2e-shell/docker-compose.e2e.auth.yml"
+docker compose $F build test-runner
+docker compose $F up --abort-on-container-exit --exit-code-from test-runner > /tmp/e2e.log 2>&1
+docker compose $F down -v --remove-orphans
+```
+
+**AI scanner and `tests/e2e-shell/.env`.** The AI scanner is opt-in: without
+`tests/e2e-shell/.env` every pass runs with AI off, and `config.e2e.yaml` does
+not list `ai-scanner` as a required scanner (it is `best_effort`), so the gate
+starts without Azure OpenAI credentials. Docker Compose loads
+`tests/e2e-shell/.env` from the compose project directory automatically, so
+when the file exists (with `SGW_SCANNERS_AI_ENABLED=true`, `AI_SCANNER_ENABLED=true`
+and the Azure OpenAI credentials) AI is on in **every** pass, not only in pass 4.
+Because `best_effort` would let a broken bridge switch AI off silently,
+`run_all.sh` fails the run when `SGW_SCANNERS_AI_ENABLED=true` and
+`/api/v1/health` does not list `ai-scanner` as healthy.
+In a git worktree, link the `.env` of the main checkout if you want AI on.
+
+Always start from fresh volumes (`down -v`): migrations are recorded by sorted
+position, so a stale volume from an older branch can skip new migrations. `down -v` removes the
 named volumes so the next run starts from a clean DB/cache.
 
 ### 1.2 The four containerized passes (`make test-e2e-containerized`)
@@ -51,13 +87,13 @@ down with `down -v` (fresh volumes) before the next:
 |---|---|---|---|---|---|
 | 1 | `strict` | SQLite | local FS | off | baseline |
 | 2 | `balanced` | PostgreSQL | S3 (versitygw) | on (PAT) | strict projects + license enforcement + AI triage (`docker-compose.e2e.auth.yml`) |
-| 3 | `permissive` | PostgreSQL | Azure Blob (Azurite) | on | `docker-compose.e2e.azurite.yml` |
-| 4 | `balanced` | SQLite | local FS | off | AI bridge enabled (Azure OpenAI) — exercises the version-diff LLM path; **self-skips** if `tests/e2e-shell/.env` (Azure creds) is missing |
+| 3 | `permissive` | PostgreSQL | Azure Blob (Azurite) | on | `docker-compose.e2e.azurite.yml`; vulnerability notifications: OSV via `osv-mock`, delivery to `mailpit`, vuln rescan every 20s (§4.1) |
+| 4 | `balanced` | SQLite | local FS | off | AI bridge enabled (Azure OpenAI) — exercises the version-diff LLM path; **self-skips** if `tests/e2e-shell/.env` (Azure creds) is missing. When the file exists, Compose also loads it in passes 1–3, so AI is on there too. |
 
 The multi-index tests run in **every** pass. Many auxiliary suites self-skip in
 pass 1 because they require proxy auth or PostgreSQL (see §6 on skips). Pass 4
 only runs when `tests/e2e-shell/.env` is present (copy `.env.example` and fill in
-Azure OpenAI credentials), so CI without those secrets effectively runs three passes.
+Azure OpenAI credentials), so a machine without those secrets effectively runs three passes.
 
 ### 1.3 Host mode (`run.sh`) — a lighter subset
 
@@ -81,6 +117,99 @@ A separate, smaller Go E2E suite lives under `tests/e2e/` and is run with
 `make test-e2e`. It is out of scope for this page, which documents the shell
 suite.
 
+### 1.5 OIDC session lifetime (`make test-e2e-oidc`) — opt-in
+
+`tests/e2e-shell/oidc/run_oidc.sh` proves the admin UI session contract from
+[ADR-011](../adr/ADR-011-auth-surface-hardening.md) and
+[ADR-024](../adr/ADR-024-admin-session-lifetime.md) end to end, with a real
+Authorization Code + PKCE login against a pinned mock IdP
+(`ghcr.io/navikt/mock-oauth2-server`, non-interactive). The gate is built from
+`docker/Dockerfile` and runs with `session_ttl: 10s` and `session_max_lifetime: 30s`.
+All requests come from a `client` container (curl, jq, sqlite3) on the compose
+network, which also reads the `sessions` table from the gate's volume.
+
+What it asserts:
+
+- Login issues an opaque, HttpOnly, SameSite=Lax session cookie with `Max-Age` equal to
+  `session_ttl`, and a server-side `sessions` row. An admin read returns 200. A request
+  with no session or a forged one returns 401.
+- `POST /auth/refresh` (CSRF header required) slides the expiry. Plain authenticated
+  GETs (background polling) update `last_seen_at` but do not slide `expires_at`, so a
+  session ends `session_ttl` after the last refresh, the request gets 401, and the
+  expired row is deleted.
+- Refreshing every few seconds keeps a session alive well past `session_ttl`, but never
+  past `created_at + session_max_lifetime`: near the cap `expires_at` is fixed at the
+  cap, the cookie `Max-Age` shrinks to match, and after the cap refresh and reads get 401.
+- Logout deletes the row, clears the cookie and returns the RP-initiated `logout_url`
+  with `id_token_hint`. The old cookie then gets 401 everywhere.
+- The PAT flow runs here, because the `/api/v1/api-keys` routes exist only when OIDC
+  auth and `proxy_auth` are both on. The stack enables `proxy_auth` with a test-only
+  global token. An operator session mints a PAT (CSRF header required).
+  - The PAT defaults to `proxy:fetch`, is stored as its SHA-256 hash, and fetches through the
+    PyPI proxy (200).
+  - As a Bearer token it gets 403 on an admin read and on key creation.
+  - Revoke returns 204. The revoked PAT then gets 401 on the proxy and the admin API.
+  - The global token writes exactly one `super_token_used` audit row on the Basic proxy
+    path and one on the Bearer admin path. PAT and session use write none.
+- The PAT check fetches `pypi.org/simple/six/`, so the run needs outbound internet.
+  Each call has a 5s timeout, and the session is refreshed around the fetch.
+
+Run it with `make test-e2e-oidc` (or `SKIP_BUILD=1 tests/e2e-shell/oidc/run_oidc.sh`
+to reuse the `shieldoo-gate:e2e-oidc` image). It uses its own compose project
+`shieldoo-e2e-oidc`, publishes no host ports and can run next to the main
+`shieldoo-e2e` stack. Teardown (`down -v`) always runs. Runtime is 2-3 minutes
+with a cached image (about 1 minute of timed checks), plus the gate build when the
+tree has changed. It is not part of `run_all.sh` or `make test-e2e-containerized`.
+
+### 1.6 Release-upgrade test (`make test-e2e-upgrade`) — opt-in
+
+`tests/e2e-shell/upgrade/run_upgrade.sh` proves that an existing installation
+upgrades cleanly. It starts the **previous release** image on an empty
+database, creates real data with it (projects, global and per-project
+ALLOW/DENY overrides incl. revoked and expired ones, manual quarantines, proxy
+fetches of small public npm/PyPI/Maven/NuGet packages and Docker manifests, a
+vulnerability component with CVE ignores), adds the legacy row shapes only old
+code wrote (direct SQL: non-canonical override names, mixed-case NuGet ids,
+internal and colliding pull-through Docker ids, unmarked soft-quarantine
+reasons), then starts an image built from the current branch on the **same
+database**. It checks that the pending SQL and Go data migrations ran (rows,
+audit rows written by the migrations, 041 replication markers, 044 soft
+marking, rewritten artifact ids for 047–051), that overrides keep their
+per-project scope and quarantines keep blocking through the proxy (hard stays
+hard for every project; a legacy manual quarantine with a NULL reason is a hard
+quarantine: 403 plus a `BLOCKED` audit row per request, a 503 fails the run),
+and that restarting the new gate changes nothing
+(idempotent migrations).
+
+    make test-e2e-upgrade                      # both backends
+    tests/e2e-shell/upgrade/run_upgrade.sh --backend postgres --skip-build
+
+- Backends: PostgreSQL 17 and SQLite (shared volume), one after the other.
+- Runtime: about 8 minutes including the image build; PostgreSQL alone takes
+  about 2 minutes, SQLite about 3.
+- Isolation: compose project `shieldoo-e2e-upgrade`, host ports
+  127.0.0.1:28080-28085 (`UPG_PORT_*`), torn down with `down -v` on exit;
+  safe to run next to the main E2E stack.
+- No scanner bridge: the config registers no required scanner; the
+  built-in typosquat check provides the blocks that overrides lift.
+- Output: one `PASS`/`FAIL` line per check, non-zero exit on any failure.
+  A gate `401 {"error":"unauthorized"}` on a proxy fetch is a failure, not a
+  pass (same rule as `e2e_gate_outcome` in `tests/e2e-shell/helpers.sh`).
+- Old version: `UPG_OLD_VERSION` / `UPG_OLD_DIGEST` at the top of the script
+  (currently `0.20.0`). Bump both after each release: the ghcr tag has no
+  `v` prefix, and `docker buildx imagetools inspect
+  ghcr.io/cloudfieldcz/shieldoo-gate:<version>` prints the index digest. After
+  a bump, the expected `schema_migrations` / `data_migrations` entries and
+  the per-migration checks must cover only the migrations the new old
+  version lacks.
+
+### 1.7 Proxy-backed UI spec on SQLite and PostgreSQL (`make test-ui-proxy`)
+
+`make test-ui-proxy` runs `tests/ui-e2e/run-proxy.sh` twice: `--db sqlite` and
+`--db postgres` (overlay `tests/ui-e2e/docker-compose.ui-pg.yml`). The release
+503 of the 0.20 cycle only showed on PostgreSQL. See
+[UI E2E](ui-e2e.md#proxy-backed-spec-typosquat-overridespects).
+
 ---
 
 ## 2. Stack architecture
@@ -100,13 +229,15 @@ The stack is defined in `tests/e2e-shell/docker-compose.e2e.yml` (compose projec
 | `push-registry` | Local `registry:2.8.3` | Only the Docker **push** target — *not* an upstream. |
 | `docker-dind` | Docker-in-Docker (privileged, test-only) | Backs the `docker`/`crane` registry tests. Never used in production. |
 | `s3` (pass 2 only) | S3-compatible cache backend (`versity/versitygw`, posix backend) | Defined in `docker-compose.e2e.auth.yml`. The entrypoint creates the `shieldoo-cache` bucket as a directory before the gateway starts. It replaces MinIO, because the `minio/minio` image can no longer be pulled. |
+| `mailpit` | SMTP catcher (`axllent/mailpit`, pinned by digest) | The gate sends plain SMTP to `mailpit:1025` (`alerts.email` in `config.e2e.yaml`); the test-runner reads `http://mailpit:8025/api/v1/*`. Used only in pass 3 (§4.1). |
+| `osv-mock` | Stateful OSV API stand-in (`fixtures/osv-mock/osv_mock.py` on the pinned `python:3.13.18-slim`) | Answers packages named `sgw-e2e-*` from a registry the test arms (`PUT /_mock/packages/{ecosystem}/{name}`); forwards every other query to `api.osv.dev` (200 answers cached 10 min). The gate uses it only in pass 3 (§4.1). |
 | `test-runner` | Runs the suite (containerized mode) | Built from `Dockerfile.test-runner`; all clients pre-installed; entrypoint `CMD ["./run_all.sh"]`; exits non-zero on any failure. |
 
 > **There is no `trivy` service.** Trivy is a CLI **inside the gate image**, run as
 > a subprocess by the gate. Its vulnerability DB is cached in the `e2e-trivy-cache`
 > volume (the `scanners.timeout` is bumped to `120s` so the first-run DB download
-> fits). Likewise OSV is reached over HTTPS from the gate; neither is a compose
-> service.
+> fits). Likewise OSV is reached over HTTPS from the gate, except in pass 3, where
+> the vuln-scan OSV client goes through the `osv-mock` service (§4.1).
 
 ### 2.2 Networks & volumes
 
@@ -201,7 +332,7 @@ and the difference is intentional:
   `docker_logs` is even stubbed to read the shared log file instead). So it cannot
   run in containerized mode and is excluded from `run_all.sh` by design.
 
-**Consequence for the AI-scanner surface in CI:** the dedicated `test_ai_scanner`
+**Consequence for the AI-scanner surface:** the dedicated `test_ai_scanner`
 does **not** run in the canonical containerized suite. The AI/LLM surfaces that
 *do* run there are `test_version_diff` (wiring exercised even when the LLM is off)
 and `test_vuln_scan_ai_ssrf` (self-skips when AI is off). See §7.
@@ -226,9 +357,9 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 | **`npm_multi_index`** | both | **Multi-upstream npm — see §5.** |
 | `nuget` | both | `dotnet restore` through the proxy (self-skips without `dotnet`). |
 | **`nuget_multi_index`** | both | **Multi-upstream NuGet — see §5.** |
-| `docker` / `docker_registry` | both | OCI pull/push via `crane`, multi-registry, allowlist 403s, tag listing (`GET /v2/{name}/tags/list` upstream + internal, `?n=` paging, gate-relative `Link`), tag API, sync, scan pipeline. |
+| `docker` / `docker_registry` | both | OCI pull/push via `crane`, multi-registry, allowlist 403s, tag listing (`GET /v2/{name}/tags/list` upstream + internal, `?n=` paging, gate-relative `Link`), tag API, sync, scan pipeline. `docker_registry` tolerates a quarantine of `jitesoft/alpine:latest` (usually CRITICAL OS CVEs). The cached-manifest and push checks need a CLEAN `distroless/static`; a quarantine there is a FAIL. |
 | `docker_push_durable` | container | Push durability + quarantine-gating (needs a durable backend pass). |
-| `maven` | both | `mvn`/coordinate fetch through the proxy. |
+| `maven` | both | `mvn`/coordinate fetch through the proxy. Per-file IDs (#411): fetches `slf4j-api-2.0.13.jar`, then `slf4j-api-2.0.13-sources.jar`, then both again; the sources bytes must differ from the cached main jar, each second fetch must match its first, and each file must have its own artifact row (`maven:org.slf4j:slf4j-api:2.0.13:<filename>`). |
 | **`maven_multi_index`** | both | **Multi-upstream Maven — see §5.** |
 | `rubygems` | both | `gem`/metadata through the proxy. |
 | **`rubygems_multi_index`** | both | **Multi-upstream RubyGems — see §5.** |
@@ -238,8 +369,68 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 | `version_diff` | both | AI-driven cross-version diff scanner wiring (LLM step gated on creds). |
 | `ai_scanner` | host | Dedicated AI-scanner surface (health gating + malicious `.pth`); host-only — see §3.3. |
 | `vuln_scan_negative` / `vuln_scan_lifecycle` | both | Push-from-CI SBOM endpoint guards + lifecycle (self-skip without proxy auth). |
-| `proxy_auth` / `admin_auth` / `policy_tiers` / `typosquat` / `reputation` / `integrity` / `projects` / `sbom` / `license_*` | container | Their respective features (most self-skip without auth/Postgres/strict-projects). |
+| `proxy_auth` / `admin_auth` / `policy_tiers` / `reputation` / `integrity` / `projects` / `sbom` / `license_*` | container | Their respective features (most self-skip without auth/Postgres/strict-projects). `proxy_auth` asserts that `POST /api/v1/api-keys` returns chi's plain 404, because no main pass enables OIDC. Any other status is a FAIL. The PAT flow runs in §1.5. |
+| `typosquat` | container | Pre-scan blocks for all 7 ecosystems; synthetic rows; per-project release for `ci-bot` passes `ci-bot` and leaves a second project (`e2e-typo-other`) blocked. |
+| `license_per_project` | container | Self-provisioned projects A/B with a BSD-3-Clause block: BLOCKED_LICENSE listing, release without project → 400, A's override serves A only, revoke blocks A again (hard assertion — no global allow can shadow it). Strict projects + auth. |
+| `per_project_overrides` | container | Two-project ALLOW/DENY for PyPI and Docker, incl. Docker HEAD after another project cached the image. A typosquat name that the pre-scan does not block fails the suite (the scanner is on in `config.e2e.yaml`). Auth passes. |
+| **`project_isolation_matrix`** | container | **ADR-023 isolation, all 7 ecosystems (typosquat lever) plus a mixed-case NuGet id (`Newtonsoft.Jsin`, override created through `POST /overrides` and stored lower-cased):** ALLOW in A passes A only (gate block told apart from upstream 404/410 and from the gate's own 401), B stays blocked, B's override list stays empty, DENY in A beats ALLOW in A, expired ALLOW does not apply (Postgres), revoke blocks A. Audit: A's pass row carries A's project, B has no pass row, A has no block row while its ALLOW is active, B's block row carries B's project. A typosquat name the pre-scan does not block is a failure, not a skip. (No rescan step: a synthetic typosquat row has nothing cached to rescan; the rescan case is in `project_isolation_seeded`.) Auth passes. |
+| **`project_isolation_no_project`** | container | Pass 1 only (no proxy auth): ALLOW overrides in `default` and another project do not unblock a request without a project, all 7 ecosystems. A missing block or a failed override create is a failure. |
+| **`project_isolation_seeded`** | container | Cached artifact whose shared verdict is set to a soft scanner quarantine in the DB (the #383 cache-hit path) for PyPI, npm, NuGet, Maven, RubyGems, Go: while the artifact is CLEAN, DENY in A blocks A, B is served, A stays blocked after B's fetch, revoke restores A. Soft verdict: A without override and B blocked, A with ALLOW served before and after B's block, `SERVED_UNDER_OVERRIDE` audit for A only. A manual rescan (`POST /artifacts/{id}/rescan`, which runs without a project) writes the base verdict CLEAN, keeps A's ALLOW and creates nothing for B; with the soft verdict seeded again A is served and B blocked. Manual (hard) quarantine blocks A despite its ALLOW, release/rescan → 409 `hard_quarantine`, delete + fresh fetch recovers. Both passes that run it use an object-store cache (S3, Azure Blob), so the Maven case also proves Maven ids hit the object-store cache (#402: before the fix Put keyed a Maven artifact by its `group:artifact` name and Get never found it, so Maven was a logged SKIP here). The Maven row is looked up by the fetched file name, since the jar and `-sources.jar` of one GAV share name and version (#411). Postgres + auth. |
+| **`project_isolation_docker`** | container | #383 acceptance with real pulls of `gcr.io/distroless/static:nonroot`: manifest HEAD/GET, config blob and `crane digest`/`crane manifest` with a per-label `DOCKER_CONFIG`. Soft verdict + ALLOW in A: A keeps access after B's block; DENY in A while the shared status is CLEAN blocks A's HEAD/GET/`crane`, serves B, keeps A blocked after B's fetch and leaves the status CLEAN, revoke serves A again; B-only project license policy (strict) blocks B's manifest GET, HEAD (cache hit) and `crane digest`/`crane manifest`, never A's; hard quarantine blocks A, release → 409. Postgres + auth. |
+| **`project_isolation_license`** | container | Scenario L for npm (`ms`) and PyPI (`iniconfig`): global license block → soft license quarantine; ALLOW in A serves A only and B's request leaves the shared status alone; revoke blocks A; unblock restores CLEAN. B-only strict project license policy: B blocked, A served on the cache hit and on fresh fetches in both orders, shared status stays CLEAN. Auth (+ strict for the project-policy half). |
+| **`project_isolation_api`** | container | Override API contract: `project_id` required (overrides, release, artifact override), unknown project 404, invalid kind/filter 400, `?project_id=` returns only that project's rows, release for A writes a `RELEASED` audit row with A's project and leaves the shared status, no active global rows. Auth passes. |
+| **`project_isolation_components`** | container | Artifact ↔ component mapping across projects (#391): SBOM uploads to component `iso-comp-a` (project A) and `iso-comp-b` (project B); each artifact lists only the component whose SBOM contains it, with the owning project; `?component_id=` filters per component; invalid id 400; re-upload replaces A's inventory and leaves B's. Runs after the `vuln_scan_*` suites because all uploads share the global token's scan-upload limit (burst 10, then 1/minute); it waits out a 429. Auth passes. |
+| **`disabled_projects`** | container | #403 G8 / #417, auth passes. Project A gets an ALLOW on the npm typosquat `lodsah`; `DELETE /projects/{id}` reports `enabled=false` (single and list); disabled A is refused with 403 `project_disabled` on the typosquat **and** on the clean `is-number` (a `gate_block` or 200 fails the check, so ignoring A's ALLOW alone cannot pass it), with a `PROJECT_DISABLED` audit row; B keeps getting `is-number` and stays blocked on `lodsah`; `POST /overrides` and `POST /projects/{id}/overrides` on disabled A answer 409 and write nothing; after `PATCH enabled=true` A's old ALLOW applies again; `PATCH enabled=false` refuses B the same way and leaves A untouched; unknown id 404. |
+| **`followup_fixes`** | container | Follow-ups of epic #382 (#403): injective artifact IDs so no verdict leaks between packages or projects. `followup_maven_per_file` (#411, every pass incl. Azure Blob): `hamcrest-core-1.3.jar` and `-sources.jar` are two rows with own sha256 and cache slot; per-file manual quarantine blocks only that file (release 409, delete recovers); `{"scope":"version"}` quarantines the GAV row and blocks both files for every project without touching per-file statuses, 400 on a non per-file id or unknown scope, 409 on repeat/release. `followup_npm_scoped_ids` (#412): `@types/ms` is `npm:_5_types_ms:<v>`; the encoded name is 400 as an unscoped name; a hard quarantine under the legacy twin id `npm:types_ms:<v>` (PG) never blocks the scoped package and vice versa; an override made from the artifact names `@types/ms`. `followup_nuget_casing` (#406): three casings of `Microsoft.Extensions.Primitives` share one canonical row, bytes and cache entry; a quarantine blocks every casing; non-normalised versions (`8.0.0.0`, `08.0.0`, `8.0`) and other flat-container file names 404 before any upstream call; typosquat registration casings share one synthetic row. `followup_gomod_case_paths` (#413): `github.com/!azure/go-autorest@v14.2.0+incompatible` and `github.com/!masterminds/semver@v1.5.0` are cache hits on repeat (gate log, unchanged `scan_results`/`cached_at`); a lower-case override does not match a mixed-case module. `followup_docker_push_scope` (#414): blob HEAD/GET and manifest references are repository-scoped, upload sessions are bound to their repo, a known internal repo answers unknown tags/digests itself (requires `docker/getting-started:latest` to be 200 from Docker Hub first, then pushes there and asserts `:latest` is 404, not Docker Hub); a push to `library/hello-world`, `Library/hello-world`, bare `hello-world`, `docker.io/…` or `index.docker.io/…` is refused `403 DENIED` and `library/hello-world:latest` still resolves to Docker Hub (#421). A non-`201` push answer is a FAIL (push is enabled in every pass); only `000`/`502`/`504` skip. `followup_docker_push_ids` (#414/#415/#416): `team_a/app` vs `team/a_app` get distinct `_push_` ids, a quarantine/override on one never affects the other, the override API refuses legacy and raw names, a tag move serves the new digest CLEAN. `followup_scan_pending_503` (#395, PG): a scan-unavailable `PENDING_SCAN` row answers 503 + Retry-After (GET/HEAD, BLOCKED `scan pending (cached)`), an ALLOW serves, a DENY/quarantine/other reason is 403 (Go modules too) without Retry-After. Project steps (soft verdict seeded in the DB, ALLOW in A only) need PostgreSQL + auth. `followup_expired_override` (#422, admin API only): a past `expires_at` is refused (400); a project DENY that expires a few seconds after creation does not block re-creating it once lapsed (201; the expired row is revoked with one `OVERRIDE_REVOKED` audit row), and an active duplicate still answers 409. |
+| **`override_migration`** | container | Runs migrations 041 and 044 again on the live PostgreSQL DB after seeding legacy rows: global ALLOW / another project's ALLOW replicated with the marker and `created_by`, shorter own expiry revoked and replaced, an expired but unrevoked own ALLOW revoked and replaced by the copy, revoked/expired/DENY rows not copied, globals revoked, idempotent second run, proxy result per project (incl. a project created after the migration and an own DENY beating a copy); 044 marks legacy soft reasons, leaves hard ones, and turns a cached unmarked verdict into one an ALLOW can lift. A seed name that the typosquat pre-scan does not block fails the suite; the SQL assertions still run and only the proxy checks are skipped. **Runs last** (041 copies every active ALLOW row into every project). Postgres + auth. |
 | `vuln_scan_pypi` / `_npm` / `_docker` / `_log_redaction` / `_super_token_audit` / `_ai_ssrf` / `_shdg` | container | Vuln-scan ecosystem + redaction + super-token audit + SSRF + `shdg` CLI paths. |
+| **`vuln_notifications`** | container | Per-project new-CRITICAL e-mail ([vuln-notifications.md](../vuln-notifications.md), #403 G6), pass 3 only — see §4.1. Projects A (two recipients), B (one) and C (none) each get a component with the synthetic package `sgw-e2e-notify-<run>`; after the mock publishes a CRITICAL CVE, two scheduled rescan sweeps produce exactly one message to A's recipients and one to B's, each addressed only to its own project, listing CVE, package, version, fixed version and project link; C gets nothing although its run has `new_critical_count = 1`. A second CVE ignored on B's component: A gets one more message listing only the new CVE (the first is never mailed twice), B gets nothing. `vuln_notification_sent` audit rows carry `project_id` and counts, never an address; no audit row and no gate log line contains a recipient address. Also checks recipient normalisation and the 400 for a display-name address. Postgres + auth. |
+
+**Project isolation: what is not covered.** The suites above are the proof that
+one project's overrides and policies do not change what another project gets.
+Known gaps:
+
+- **Internally pushed images**: project ALLOW/DENY, quarantine and scan-pending
+  gates are covered by `followup_docker_push_ids` / `followup_scan_pending_503`;
+  the B-only project license policy on pushed images has unit tests only
+  (`internal/adapter/docker/push_serve_gate_test.go`).
+- **OIDC session refresh** and the **release upgrade path** are covered by the
+  opt-in scripts in §1.5 and §1.6, not by `run_all.sh`. Disabled projects are
+  covered by `disabled_projects`; per-project notifications by
+  `vuln_notifications` (§4.1), in pass 3 only.
+
+### 4.1 Vulnerability notifications (pass 3)
+
+`test_vuln_notifications` needs scheduled rescan cycles and a CVE that appears
+between two of them, so pass 3 (`docker-compose.e2e.azurite.yml`) sets on the gate:
+
+| Env | Value | Why |
+|---|---|---|
+| `SGW_VULN_SCAN_SCANNERS_OSV_API_URL` | `http://osv-mock:8080` | the test publishes a CVE for its package by arming the mock |
+| `SGW_VULN_SCAN_NOTIFICATIONS_ENABLED` | `true` | delivery on; SMTP from `alerts.email` (mailpit) |
+| `SGW_VULN_SCAN_RESCAN_INTERVAL` | `20s` | a sweep every 20s instead of 24h |
+
+and `E2E_VULN_NOTIFY=true` + `E2E_VULN_NOTIFY_RESCAN_INTERVAL=20s` on the
+test-runner. Every other pass skips the suite.
+
+The mock answers only `sgw-e2e-*` packages itself and relays everything else to
+`api.osv.dev` byte for byte, so the other `vuln_scan_*` suites see the same OSV
+data as in passes 1 and 2. Like real OSV records, an armed vuln carries only a
+CVSS v3.1 vector in `severity[]` (the armed `score`, e.g. `9.8`, selects a vector
+with exactly that base score) and no `database_specific.severity`, so a CRITICAL
+finding proves the gate scores CVSS vectors itself (#419).
+
+Side effects of the 20s sweep, for the rest of pass 3: every enabled component
+with a scan is rescanned every 20s, which adds a `scan_runs` row, an SBOM blob and
+an `sbom_uploaded` audit row each time (retention trims to `keep_n: 5` hourly). No
+component exists before the `vuln_scan_*` suites, so the earlier suites, including
+those that read the newest 200 audit rows, are not affected. Scheduled rescans do
+not go through the API rate limiter. A sweep picks its components when it starts
+and reads each component's last SBOM when it reaches it, so a sweep that overlaps
+an SBOM re-upload can replay the previous SBOM after the upload
+(`project_isolation_components` re-uploads A's SBOM). The window is at most one
+sweep (a few seconds once the mock has cached the upstream answers), so the risk
+is small but not zero.
 
 ---
 
@@ -403,7 +594,7 @@ The corresponding implementation guarantees (per-ecosystem metadata is a
 scan-bypass surface): fail closed on a foreign download host, fail closed on
 non-parseable/unexpected content, and use a **real parser** (HTML tokenizer for
 PyPI, `encoding/json` for npm/NuGet/RubyGems) — never a verbatim relay of a
-rewritable document. See [`adapters.md`](../adapters.md#multi-upstream-indexes) for
+rewritable document. See [`adapters.md`](../adapters.md#pypi-multi-upstream-indexes) for
 the per-adapter rules.
 
 ### 5.6 Why the flat-coordinate ecosystems must be `packages`-scoped
@@ -468,10 +659,10 @@ A genuine regression shows up as `Failed > 0`; grep the log for `[FAIL]`.
 |---|---|---|---|
 | `guarddog` (+ typosquat) | required | yes | Every PyPI/npm install routes through the GuardDog bridge. `test_typosquat` (container) drives the typosquat heuristic directly. |
 | `trivy` | best_effort | yes | Runs as a subprocess in the gate on Docker/artifact scans; DB cached in `e2e-trivy-cache`. Exercised by the docker suites; failures fail **open** (best-effort) so a flaky DB download never reds the suite. |
-| `osv` | best_effort | yes | Queried over HTTPS during scans; best-effort. (The push-from-CI vuln-scan OSV backend is separately **disabled** in `vuln_scan.scanners.osv` — CI-unreliable — so `vuln_scan_*` stays isolated from OSV.dev.) |
+| `osv` | best_effort | yes | Queried over HTTPS during scans; best-effort. The push-from-CI vuln-scan OSV client (`vuln_scan.scanners.osv`) is a separate client: `api_url: ""` with a `timeout` set registers it against `https://api.osv.dev` in passes 1, 2 and 4; pass 3 points it at `osv-mock` (§4.1). The ecosystem `vuln_scan_*` suites SKIP rather than fail when OSV is unreachable. `vuln_scan_docker` FAILs on 0 findings when the run's `scanner_status.osv` is `ok`. OS packages are queried with release-qualified ecosystems (#425). `vuln_scan_shdg`'s `--fail-on critical` first-scan checks SKIP only when the run reports `critical_count = 0`; rc=0 with CRITICAL findings is a FAIL (#424). |
 | `builtin-reputation` | required | yes | `test_reputation` (container) asserts upstream-metadata risk scoring; thresholds raised in E2E (`suspicious 0.8`, `malicious 0.95`) to avoid pagination-inflated false positives. |
 | `version-diff` | required | yes (`mode: shadow`) | `test_version_diff` (both). The LLM diff step only fires when the bridge has `AI_SCANNER_ENABLED=true` (pass 4 / `.env`); otherwise it falls back to `UNKNOWN`→fail-open and only the **wiring** is exercised. `shadow` mode means the verdict never escalates to policy. |
-| `ai-scanner` | required | **no** (opt-in) | Off by default (`SGW_SCANNERS_AI_ENABLED`/`AI_SCANNER_ENABLED`). The dedicated `test_ai_scanner` is **host-only** (§3.3) and self-skips its integration checks unless AI is enabled; `test_vuln_scan_ai_ssrf` (container) self-skips when AI is off. So in the canonical CI run the AI-scanner is present in config but its LLM path is not exercised — enable it via `tests/e2e-shell/.env` to run the malicious-`.pth` detection. |
+| `ai-scanner` | best_effort (not listed) | **no** (opt-in) | Off by default (`SGW_SCANNERS_AI_ENABLED`/`AI_SCANNER_ENABLED`). The dedicated `test_ai_scanner` is **host-only** (§3.3) and self-skips its integration checks unless AI is enabled; `test_vuln_scan_ai_ssrf` (container) self-skips when AI is off. So in the canonical containerized run the AI-scanner is present in config but its LLM path is not exercised — enable it via `tests/e2e-shell/.env` to run the malicious-`.pth` detection. |
 | `builtin-threat-feed` | required | **no** (`threat_feed.enabled: false`) | Disabled in E2E to avoid flaky TLS to the feed host; the feature's logic is unit/integration-tested. |
 
 Best-effort scanner failures are logged + counted and never escalate to

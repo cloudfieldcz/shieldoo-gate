@@ -79,6 +79,11 @@ export interface RescanQuarantinedResponse {
 
 export interface PolicyOverride {
   id: number
+  /** Owning project; null only for a revoked legacy global row (ADR-023). */
+  project_id: number | null
+  /** Label of the owning project; empty for a legacy global row. */
+  project_label: string
+  kind: 'allow' | 'deny'
   ecosystem: string
   name: string
   version: string
@@ -89,6 +94,8 @@ export interface PolicyOverride {
   expires_at?: string
   revoked: boolean
   revoked_at?: string
+  /** Components of the owning project whose latest SBOM lists the package. */
+  components?: ArtifactComponentRef[]
 }
 
 interface ArtifactStatsSection {
@@ -131,6 +138,8 @@ export interface PaginatedResponse<T> {
 
 interface OverrideInfo {
   id: number
+  project_id: number | null
+  kind: 'allow' | 'deny'
   scope: 'version' | 'package'
   reason: string
   created_by: string
@@ -138,8 +147,41 @@ interface OverrideInfo {
   expires_at?: string
 }
 
-export type ArtifactWithStatus = Artifact & { status: ArtifactStatus; licenses?: string[] }
-export type ArtifactDetail = Artifact & { status: ArtifactStatus; scan_results: ScanResult[]; active_overrides: OverrideInfo[] }
+// Vulnerability-scan component whose latest SBOM lists the artifact (list endpoint only).
+export interface ArtifactComponentRef {
+  id: number
+  project_id: number
+  project_label: string
+  name: string
+  display_name?: string
+}
+
+export type ArtifactWithStatus = Artifact & {
+  status: ArtifactStatus
+  licenses?: string[]
+  components?: ArtifactComponentRef[]
+}
+// A project that requested an artifact (artifact detail only), most recently used first.
+export interface ArtifactProjectUsage {
+  id: number
+  label: string
+  display_name: string
+  last_used_at: string
+}
+
+export type ArtifactDetail = Artifact & {
+  status: ArtifactStatus
+  scan_results: ScanResult[]
+  active_overrides: OverrideInfo[]
+  used_by_projects?: ArtifactProjectUsage[]
+}
+
+/** Body of POST /artifacts/{id}/release. */
+export interface ReleaseArtifactRequest {
+  project_id: number
+  /** Empty or omitted -> the server stores "manual release". */
+  reason?: string
+}
 
 export interface DockerRepository {
   id: number
@@ -304,6 +346,33 @@ export interface ProjectOverride {
   expires_at?: string
   revoked: boolean
   revoked_at?: string
+  /** Components of this project whose latest SBOM lists the package (list responses). */
+  components?: ArtifactComponentRef[]
+}
+
+/** Active CVE ignore of one of the project's components (read-only). */
+export interface ProjectCVEIgnore {
+  id: number
+  component_id: number
+  component_name: string
+  component_display_name?: string
+  /** False for a disabled component (ignore still listed, marked). */
+  component_enabled: boolean
+  cve_id: string
+  package_name: string
+  package_version?: string
+  reason: string
+  created_by_email: string
+  created_at: string
+  expires_at?: string
+}
+
+/** GET /projects/{id}/exceptions — every active exception of a project. */
+export interface ProjectExceptions {
+  project_id: number
+  project_label: string
+  overrides: ProjectOverride[]
+  cve_ignores: ProjectCVEIgnore[]
 }
 
 export type LicensePolicyMode = 'inherit' | 'override' | 'disabled'

@@ -22,16 +22,22 @@ func (m *ManifestScanInvoker) Scan(ctx context.Context, run *ScanRun, sbom []byt
 	mf := manifest.Manifest{
 		SBOMBytes:      sbom,
 		ComponentCount: int(run.ComponentCount),
+		ScanRunID:      run.ID,
+		ComponentID:    run.ComponentID,
 	}
 	outcomes := m.Engine.ScanAll(ctx, mf)
 	agg := manifest.Aggregate(outcomes)
 
 	statusMap := map[string]string{}
+	complete := map[string]bool{}
 	for _, oc := range outcomes {
 		statusMap[oc.ScannerID] = oc.Status
+		if oc.Status != "ok" && oc.FindingsComplete {
+			complete[oc.ScannerID] = true
+		}
 	}
 
-	res := &ScanResult{ScannerStatus: statusMap}
+	res := &ScanResult{ScannerStatus: statusMap, CompleteFindings: complete}
 	for _, f := range agg {
 		res.Findings = append(res.Findings, &ScanFinding{
 			CVEID:          f.CVEID,

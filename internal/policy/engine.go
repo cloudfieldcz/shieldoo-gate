@@ -12,6 +12,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/license"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/sbom"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
@@ -46,12 +47,12 @@ type TriageRequest struct {
 
 // TriageResponse holds the AI triage decision.
 type TriageResponse struct {
-	Decision   string  // "ALLOW" or "QUARANTINE"
-	Confidence float32
+	Decision    string // "ALLOW" or "QUARANTINE"
+	Confidence  float32
 	Explanation string
-	ModelUsed  string
-	TokensUsed int
-	CacheHit   bool
+	ModelUsed   string
+	TokensUsed  int
+	CacheHit    bool
 }
 
 // TriageCacheStore is the interface for triage decision caching (Phase 3).
@@ -87,9 +88,12 @@ func NewEngine(cfg EngineConfig, db *config.GateDB, opts ...EngineOption) *Engin
 	var parsed []AllowlistEntry
 	for _, raw := range cfg.Allowlist {
 		entry, err := ParseAllowlistEntry(raw)
-		if err == nil {
-			parsed = append(parsed, entry)
+		if err != nil {
+			// Fail closed: an unparsable entry allowlists nothing.
+			log.Warn().Err(err).Msg("policy: ignoring invalid allowlist entry")
+			continue
 		}
+		parsed = append(parsed, entry)
 	}
 	if cfg.OnScanError == "" {
 		cfg.OnScanError = ScanErrorModeQuarantine
@@ -198,25 +202,31 @@ func (e *Engine) SetOnSBOMError(a license.Action) {
 }
 
 // Override kinds. An "allow" override lets a package through despite a block;
-// a "deny" override blocks a package despite an allowance. Per-project deny
-// always beats per-project allow which always beats global allow.
+// a "deny" override blocks a package despite an allowance. Overrides are
+// strictly per project (ADR-023): deny beats allow within the project, and a
+// row without a project (project_id IS NULL) never matches.
 const (
 	OverrideKindAllow = "allow"
 	OverrideKindDeny  = "deny"
 )
 
-// lookupOverride resolves the most specific active override for the given
-// (ecosystem, name, version) tuple in the request's project context. Returns
-// the matching row's ID, its kind ("allow" or "deny"), and true on a hit.
+// OverrideHit identifies the active override that matched a request.
+type OverrideHit struct {
+	ID   int64
+	Kind string // OverrideKindAllow | OverrideKindDeny
+}
+
+// lookupOverride resolves the active override for the given (ecosystem, name,
+// version) tuple in the request's project. Returns the matching row's ID, its
+// kind ("allow" or "deny"), and true on a hit.
 //
-// Resolution precedence:
-//  1. Per-project DENY  (project_id = current, kind = 'deny')
-//  2. Per-project ALLOW (project_id = current, kind = 'allow')
-//  3. Global ALLOW       (project_id IS NULL, kind = 'allow')
+// Resolution precedence (ADR-023):
+//  1. Project DENY  (project_id = current, kind = 'deny')
+//  2. Project ALLOW (project_id = current, kind = 'allow')
 //
 // Within a tier the most recently created row wins. The project is read from
-// ctx via project.FromContext — when no project is on context only the global
-// tier is consulted (matches typosquat back-compat semantics).
+// ctx via project.FromContext. When no project is on context, no override
+// matches.
 //
 // Pass version="" for name-only requests; only package-scoped overrides will
 // match in that case.
@@ -225,9 +235,9 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 		return 0, "", false
 	}
 
-	var projectID int64
-	if proj := project.FromContext(ctx); proj != nil {
-		projectID = proj.ID
+	proj := project.FromContext(ctx)
+	if proj == nil || proj.ID <= 0 {
+		return 0, "", false
 	}
 
 	// Detach from request context — the HTTP request context may already be
@@ -238,49 +248,68 @@ func (e *Engine) lookupOverride(ctx context.Context, ecosystem scanner.Ecosystem
 
 	now := time.Now().UTC()
 
-	if projectID > 0 {
-		if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindDeny, &projectID, now); ok {
-			return id, OverrideKindDeny, true
-		}
-		if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindAllow, &projectID, now); ok {
-			return id, OverrideKindAllow, true
-		}
+	// Override rows store the canonical name (override writes run the name
+	// through scanner.CanonicalPackageName); compare in the same form so a
+	// NuGet `Newtonsoft.Json` or PyPI `Foo_Bar` request matches.
+	name = scanner.CanonicalPackageName(ecosystem, name)
+	// Same for the version: NuGet versions are case-insensitive (#406).
+	version = scanner.CanonicalVersion(ecosystem, version)
+
+	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindDeny, proj.ID, now); ok {
+		return id, OverrideKindDeny, true
 	}
-	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindAllow, nil, now); ok {
+	if id, ok := e.queryOverride(dbCtx, ecosystem, name, version, OverrideKindAllow, proj.ID, now); ok {
 		return id, OverrideKindAllow, true
 	}
 	return 0, "", false
 }
 
-// queryOverride runs one tier of the precedence ladder. projectID == nil means
-// "global rows only" (project_id IS NULL); a non-nil pointer means rows scoped
-// to that project.
-func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem, name, version, kind string, projectID *int64, now time.Time) (int64, bool) {
-	var (
-		id  int64
-		err error
-	)
-	if projectID == nil {
-		err = e.db.QueryRowContext(ctx,
-			`SELECT id FROM policy_overrides
-			 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
-			   AND kind = ? AND project_id IS NULL
-			   AND (expires_at IS NULL OR expires_at > ?)
-			   AND (scope = 'package' OR (scope = 'version' AND version = ?))
-			 ORDER BY created_at DESC, id DESC LIMIT 1`,
-			string(ecosystem), name, kind, now, version,
-		).Scan(&id)
-	} else {
-		err = e.db.QueryRowContext(ctx,
-			`SELECT id FROM policy_overrides
-			 WHERE ecosystem = ? AND name = ? AND revoked = FALSE
-			   AND kind = ? AND project_id = ?
-			   AND (expires_at IS NULL OR expires_at > ?)
-			   AND (scope = 'package' OR (scope = 'version' AND version = ?))
-			 ORDER BY created_at DESC, id DESC LIMIT 1`,
-			string(ecosystem), name, kind, *projectID, now, version,
-		).Scan(&id)
+// OverrideNameColumn returns the SQL expression for policy_overrides.name to
+// compare against a scanner.CanonicalPackageName-normalised name. NuGet ids
+// are case-insensitive (also on an extra index, `nuget__<index>`), so it
+// compares LOWER(name): rows written before
+// override names were normalised on every write path keep matching. Other
+// ecosystems compare the column as is.
+func OverrideNameColumn(ecosystem scanner.Ecosystem) string {
+	if scanner.BaseEcosystem(ecosystem) == scanner.EcosystemNuGet {
+		return "LOWER(name)"
 	}
+	return "name"
+}
+
+// OverrideVersionColumn is OverrideNameColumn for policy_overrides.version,
+// compared against a scanner.CanonicalVersion-normalised version: NuGet
+// versions are case-insensitive (`2.0.0-RC1` = `2.0.0-rc1`), so a row written
+// before versions were normalised (data migration 049 rewrites them) keeps
+// matching. Other ecosystems compare the column as is.
+func OverrideVersionColumn(ecosystem scanner.Ecosystem) string {
+	if scanner.BaseEcosystem(ecosystem) == scanner.EcosystemNuGet {
+		return "LOWER(version)"
+	}
+	return "version"
+}
+
+// queryOverride runs one tier of the precedence ladder for one project.
+func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem, name, version, kind string, projectID int64, now time.Time) (int64, bool) {
+	nameExpr := OverrideNameColumn(ecosystem)
+	versionExpr := OverrideVersionColumn(ecosystem)
+	// An ALLOW of a disabled project never applies (#417), even when a
+	// request still carries the project (stale project cache on another
+	// replica). A DENY keeps blocking: ignoring it could only serve more.
+	enabledFilter := ""
+	if kind == OverrideKindAllow {
+		enabledFilter = ` AND EXISTS (SELECT 1 FROM projects p WHERE p.id = policy_overrides.project_id AND p.enabled = TRUE)`
+	}
+	var id int64
+	err := e.db.QueryRowContext(ctx,
+		`SELECT id FROM policy_overrides
+		 WHERE ecosystem = ? AND `+nameExpr+` = ? AND revoked = FALSE
+		   AND kind = ? AND project_id = ?
+		   AND (expires_at IS NULL OR expires_at > ?)
+		   AND (scope = 'package' OR (scope = 'version' AND `+versionExpr+` = ?))`+enabledFilter+`
+		 ORDER BY created_at DESC, id DESC LIMIT 1`,
+		string(ecosystem), name, kind, projectID, now, version,
+	).Scan(&id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, false
@@ -298,10 +327,16 @@ func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem,
 
 // lookupOverrideByArtifactID resolves an override using the artifact's
 // (ecosystem, name, version) read from the artifacts table. Used by the
-// cache-hit license path which only has the opaque artifact ID. Same
-// precedence as lookupOverride.
+// cache-hit paths which only have the opaque artifact ID. Same precedence as
+// lookupOverride.
 func (e *Engine) lookupOverrideByArtifactID(ctx context.Context, artifactID string) (int64, string, bool) {
 	if e == nil || e.db == nil || artifactID == "" {
+		return 0, "", false
+	}
+	// Overrides are per project (ADR-023); without one there is nothing to
+	// look up, so skip the artifacts query (license re-evaluation walks every
+	// artifact without a project).
+	if p := project.FromContext(ctx); p == nil || p.ID <= 0 {
 		return 0, "", false
 	}
 
@@ -326,11 +361,22 @@ func (e *Engine) lookupOverrideByArtifactID(ctx context.Context, artifactID stri
 	return e.lookupOverride(ctx, scanner.Ecosystem(ecosystem), name, version)
 }
 
-// HasOverride returns the matching override's ID and true if there is an
-// active, non-revoked, non-expired ALLOW override that would let the given
-// (ecosystem, name, version) tuple through. Both per-project and global ALLOW
-// overrides match; the project is resolved from ctx. DENY overrides are not
-// returned here — they are surfaced through Evaluate / EvaluateLicensesOnly.
+// LookupOverrideForArtifact returns the override that the request's project
+// holds for a stored artifact. Serve-time gates use it to decide whether a
+// shared QUARANTINED status blocks this project (ADR-023).
+func (e *Engine) LookupOverrideForArtifact(ctx context.Context, artifactID string) (OverrideHit, bool) {
+	id, kind, ok := e.lookupOverrideByArtifactID(ctx, artifactID)
+	if !ok {
+		return OverrideHit{}, false
+	}
+	return OverrideHit{ID: id, Kind: kind}, true
+}
+
+// HasOverride returns the matching override's ID and true if the request's
+// project holds an active, non-revoked, non-expired ALLOW override that would
+// let the given (ecosystem, name, version) tuple through. A project DENY
+// override wins and makes HasOverride return false. DENY overrides are
+// surfaced through Evaluate / EvaluateLicensesOnly.
 //
 // This signature is preserved for the typosquat pre-scan path, where the only
 // meaningful question is "should this be let through despite the typosquat
@@ -345,6 +391,13 @@ func (e *Engine) HasOverride(ctx context.Context, ecosystem scanner.Ecosystem, n
 		return 0, false
 	}
 	return id, true
+}
+
+// OnScanError returns the configured policy.on_scan_error mode. Thread-safe.
+func (e *Engine) OnScanError() ScanErrorMode {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg.OnScanError
 }
 
 // RetryAfter returns the configured Retry-After hint for pull-path 503
@@ -369,52 +422,154 @@ func (e *Engine) Evaluate(ctx context.Context, artifact scanner.Artifact, scanRe
 // EvaluateReport applies the policy to a full ScanReport. DB overrides are
 // checked first, then static allowlist, then license policy, then required
 // scanner availability (per on_scan_error), then verdict rules.
+//
+// Action and Reason answer the current request (project overrides and the
+// project's license policy included). BaseAction and BaseReason hold the
+// shared verdict: no override, no project, global license policy only, with
+// the reason marked soft or hard (ADR-023). Adapters persist the shared
+// artifact_status from the base verdict.
 func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, report scanner.ScanReport) PolicyResult {
-	// DB override check: deny and allow both intentionally bypass scanner availability.
-	if id, kind, ok := e.lookupOverride(ctx, artifact.Ecosystem, artifact.Name, artifact.Version); ok {
-		switch kind {
-		case OverrideKindDeny:
-			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("project policy override (deny): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id),
-			}
-		case OverrideKindAllow:
-			return PolicyResult{
-				Action: ActionAllow,
-				Reason: fmt.Sprintf("policy override: %s:%s:%s", artifact.Ecosystem, artifact.Name, artifact.Version),
-			}
-		}
-	}
+	st := &evalState{artifact: artifact, report: report}
+	shared := e.sharedVerdict(ctx, st)
 
-	// Static allowlist check.
-	if isAllowlisted(artifact, e.allowlist) {
+	var result PolicyResult
+	id, kind, ok := e.lookupOverride(ctx, artifact.Ecosystem, artifact.Name, artifact.Version)
+	switch {
+	case ok && kind == OverrideKindAllow && isHardBlock(shared):
+		// Security invariant 1: a project ALLOW override never serves a
+		// hard verdict (threat feed, hash verifier). The first fetch has no
+		// artifact_status row yet, so the serve gate cannot catch it; the
+		// result must already block. A DENY override still applies.
+		result = shared
+	case ok:
+		// DB override: deny and allow both intentionally bypass scanner availability.
+		result = PolicyResult{OverrideID: id, OverrideKind: kind, ScanUnavailable: shared.ScanUnavailable}
+		if kind == OverrideKindDeny {
+			result.Action = ActionBlock
+			result.Reason = fmt.Sprintf("project policy override (deny): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id)
+		} else {
+			result.Action = ActionAllow
+			result.Reason = fmt.Sprintf("project policy override (allow): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id)
+		}
+	default:
+		result = e.evaluateBase(ctx, st)
+	}
+	result.BaseAction = shared.Action
+	result.BaseReason = shared.Reason
+	return result
+}
+
+// isHardBlock reports whether a shared verdict refuses the artifact with a
+// hard quarantine reason, which no project ALLOW override may accept.
+func isHardBlock(shared PolicyResult) bool {
+	switch shared.Action {
+	case ActionBlock, ActionQuarantine:
+		return model.IsHardQuarantine(shared.Reason)
+	}
+	return false
+}
+
+// evalState memoizes the project-independent scan step, so one request
+// evaluates scanner verdicts (and AI triage) only once.
+type evalState struct {
+	artifact    scanner.Artifact
+	report      scanner.ScanReport
+	scanDone    bool
+	scan        PolicyResult
+	scanHard    bool
+	unavailable []ScanUnavailable
+}
+
+// scanStep returns the verdict of the scanner-availability and verdict rules,
+// without license warnings.
+func (e *Engine) scanStep(ctx context.Context, st *evalState) PolicyResult {
+	if st.scanDone {
+		return st.scan
+	}
+	st.scanDone = true
+	st.unavailable = e.requiredScannerUnavailable(st.report)
+	st.scan, st.scanHard = e.evaluateScan(ctx, st.artifact, st.report, st.unavailable)
+	return st.scan
+}
+
+// withWarnings returns a copy of r with warnings put in front of its own.
+func withWarnings(r PolicyResult, warnings []string) PolicyResult {
+	if len(warnings) > 0 {
+		r.Warnings = append(append([]string{}, warnings...), r.Warnings...)
+	}
+	return r
+}
+
+// sharedVerdict returns the project-free verdict with a classified reason.
+// A scanner block wins over a license block, so a license reason never hides
+// a scanner verdict from the serve gate.
+func (e *Engine) sharedVerdict(ctx context.Context, st *evalState) PolicyResult {
+	if isAllowlisted(st.artifact, e.allowlist) {
 		return PolicyResult{Action: ActionAllow, Reason: "artifact is in allowlist"}
 	}
+	scan := e.scanStep(ctx, st)
+	// A retryable outage is not a quarantine: the row waits for a rescan. A
+	// terminal error never clears, so it stays a soft quarantine; a rescan
+	// loop would re-scan the artifact forever.
+	if scan.Reason == scanUnavailableReason && !hasTerminalError(scan.ScanUnavailable) {
+		return PolicyResult{Action: ActionRetryLater, Reason: model.ScanUnavailableReason, ScanUnavailable: scan.ScanUnavailable}
+	}
+	switch scan.Action {
+	case ActionBlock, ActionQuarantine, ActionRetryLater:
+		if st.scanHard {
+			scan.Reason = model.HardQuarantinePrefixThreatFeed + " " + scan.Reason
+		} else {
+			scan.Reason = model.SoftReason(scan.Reason)
+		}
+		return scan
+	}
+	lic, handled := e.evaluateLicenses(project.WithoutProject(ctx), st.artifact, st.report.Results)
+	if handled {
+		lic.Reason = model.SoftLicenseReason(lic.Reason)
+		lic.ScanUnavailable = scan.ScanUnavailable
+		return lic
+	}
+	return withWarnings(scan, lic.Warnings)
+}
 
-	unavailable := e.requiredScannerUnavailable(report)
+// evaluateBase applies every policy step except DB overrides, with the
+// license policy of the project on ctx.
+func (e *Engine) evaluateBase(ctx context.Context, st *evalState) PolicyResult {
+	// Static allowlist check.
+	if isAllowlisted(st.artifact, e.allowlist) {
+		return PolicyResult{Action: ActionAllow, Reason: "artifact is in allowlist"}
+	}
+	scan := e.scanStep(ctx, st)
 
 	// License policy check (between allowlist and verdict aggregation). License
 	// violations are authoritative — they short-circuit the rest of the policy
 	// evaluation. A scanner outage is still recorded on the result so it is
 	// audited even when license policy blocks first.
-	licResult, licHandled := e.evaluateLicenses(ctx, artifact, report.Results)
+	licResult, licHandled := e.evaluateLicenses(ctx, st.artifact, st.report.Results)
 	if licHandled {
-		if len(unavailable) > 0 {
-			licResult.ScanUnavailable = unavailable
+		if len(st.unavailable) > 0 {
+			licResult.ScanUnavailable = st.unavailable
 		}
 		return licResult
 	}
-	licWarnings := licResult.Warnings
+	return withWarnings(scan, licResult.Warnings)
+}
 
+// scanUnavailableReason is the policy reason for a missing required verdict.
+const scanUnavailableReason = "required scanner unavailable"
+
+// evaluateScan applies required-scanner availability and the verdict rules.
+// hard is true when an integrity scanner (threat feed, hash verifier) found
+// the artifact malicious.
+func (e *Engine) evaluateScan(ctx context.Context, artifact scanner.Artifact, report scanner.ScanReport, unavailable []ScanUnavailable) (PolicyResult, bool) {
 	if len(unavailable) > 0 {
 		switch e.cfg.OnScanError {
 		case ScanErrorModeBlock:
 			return PolicyResult{
 				Action:          ActionBlock,
-				Reason:          "required scanner unavailable",
-				Warnings:        licWarnings,
+				Reason:          scanUnavailableReason,
 				ScanUnavailable: unavailable,
-			}
+			}, false
 		case ScanErrorModeFailOpen:
 			log.Warn().
 				Str("artifact", artifact.ID).
@@ -433,17 +588,15 @@ func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, 
 			if hasTerminalError(unavailable) {
 				return PolicyResult{
 					Action:          ActionBlock,
-					Reason:          "required scanner unavailable",
-					Warnings:        licWarnings,
+					Reason:          scanUnavailableReason,
 					ScanUnavailable: unavailable,
-				}
+				}, false
 			}
 			return PolicyResult{
 				Action:          ActionRetryLater,
-				Reason:          "required scanner unavailable",
-				Warnings:        licWarnings,
+				Reason:          scanUnavailableReason,
 				ScanUnavailable: unavailable,
-			}
+			}, false
 		}
 	}
 
@@ -454,21 +607,31 @@ func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, 
 	agg := Aggregate(report.Results, aggCfg)
 
 	var result PolicyResult
+	hard := false
 	switch {
 	case agg.Verdict == scanner.VerdictMalicious:
 		result = PolicyResult{Action: ActionBlock, Reason: fmt.Sprintf("verdict %s meets block threshold", agg.Verdict)}
+		hard = integrityMalicious(report.Results)
 	case agg.Verdict == scanner.VerdictSuspicious:
 		result = e.evaluateSuspicious(ctx, artifact, &agg)
 	default:
 		result = PolicyResult{Action: ActionAllow, Reason: fmt.Sprintf("verdict %s is below action thresholds", agg.Verdict)}
 	}
-	if len(licWarnings) > 0 {
-		result.Warnings = append(licWarnings, result.Warnings...)
-	}
 	if len(unavailable) > 0 {
 		result.ScanUnavailable = unavailable
 	}
-	return result
+	return result, hard
+}
+
+// integrityMalicious reports whether an integrity-category scanner (threat
+// feed, hash verifier) returned MALICIOUS. Such a block is a hard quarantine.
+func integrityMalicious(results []scanner.ScanResult) bool {
+	for _, r := range results {
+		if r.Verdict == scanner.VerdictMalicious && ScannerCategoryFor(r.ScannerID) == CategoryIntegrity {
+			return true
+		}
+	}
+	return false
 }
 
 // requiredScannerUnavailable returns the required scanners that errored in the
@@ -581,8 +744,9 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		log.Error().Err(err).Int64("project_id", projectID).Str("artifact_id", artifactID).
 			Msg("policy: cache-hit license check: resolver error — blocking (fail-closed)")
 		return PolicyResult{
-			Action: ActionBlock,
-			Reason: fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifactID),
+			Action:       ActionBlock,
+			Reason:       fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifactID),
+			LookupFailed: true,
 		}
 	}
 	if license.IsDisabled(pol) {
@@ -591,6 +755,7 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 
 	// Load licenses from sbom_metadata.
 	var licenses []string
+	metaFound := false
 	if e.sbomStore != nil {
 		meta, err := e.sbomStore.GetMetadata(ctx, artifactID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -603,31 +768,26 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 			log.Error().Err(err).Str("artifact_id", artifactID).
 				Msg("policy: cache-hit license check: metadata read error — blocking (fail-closed)")
 			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifactID),
+				Action:       ActionBlock,
+				Reason:       fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifactID),
+				LookupFailed: true,
 			}
 		}
 		if meta != nil {
 			licenses = meta.Licenses()
+			metaFound = true
 		}
 	}
 
 	if len(licenses) == 0 {
-		// No license data — apply on_sbom_error.
-		switch e.onSBOMError {
-		case license.ActionBlock:
-			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: SBOM unavailable for %s, on_sbom_error=block", artifactID),
-			}
-		case license.ActionWarn:
-			return PolicyResult{
-				Action:   ActionAllow,
-				Warnings: []string{"license: SBOM unavailable — policy check skipped"},
-			}
-		default:
-			return PolicyResult{Action: ActionAllow}
+		r := e.missingLicenseResult(pol, artifactID)
+		if r.Action == "" {
+			r.Action = ActionAllow
 		}
+		// Only a missing sbom_metadata row means the licenses were never
+		// evaluated; an empty list is an evaluation that found none.
+		r.LicenseMetadataMissing = !metaFound
+		return r
 	}
 
 	decision := e.licenseEval.Evaluate(ctx, pol, licenses)
@@ -638,6 +798,34 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		return PolicyResult{Action: ActionAllow, Warnings: []string{decision.Reason}}
 	}
 	return PolicyResult{Action: ActionAllow}
+}
+
+// missingLicenseResult decides an artifact without any license data (no
+// scanner licenses, no sbom_metadata row). The fresh-scan and the cache-hit
+// paths share it so both decide alike.
+//
+// A strict policy — an allowlist, or unknown_action=block — never serves an
+// artifact whose license was never evaluated: a missing license is treated
+// like an unknown one, which such a policy cannot admit. Every other policy
+// applies on_sbom_error (allow | warn | block). The returned Action is
+// ActionBlock or empty (allow, possibly with a warning).
+func (e *Engine) missingLicenseResult(pol license.Policy, artifactID string) PolicyResult {
+	if len(pol.Allowed) > 0 || pol.UnknownAction == license.UnknownBlock {
+		return PolicyResult{
+			Action: ActionBlock,
+			Reason: fmt.Sprintf("license: no license metadata for %s; %s policy admits only known licenses (allowlist or unknown_action=block)", artifactID, pol.Source),
+		}
+	}
+	switch e.OnSBOMError() {
+	case license.ActionBlock:
+		return PolicyResult{
+			Action: ActionBlock,
+			Reason: fmt.Sprintf("license: SBOM unavailable for %s, on_sbom_error=block", artifactID),
+		}
+	case license.ActionWarn:
+		return PolicyResult{Warnings: []string{"license: SBOM unavailable — policy check skipped"}}
+	}
+	return PolicyResult{}
 }
 
 // evaluateSuspicious handles SUSPICIOUS verdicts based on the configured policy mode.
@@ -730,8 +918,15 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 
 	pol, err := e.licenseResolver.ResolveForProject(ctx, projectID, projectLabel)
 	if err != nil {
-		log.Warn().Err(err).Int64("project_id", projectID).Msg("policy: resolve license policy failed — allowing")
-		return PolicyResult{}, false
+		// FAIL-CLOSED, like the cache-hit gate (EvaluateLicensesOnly): without
+		// the policy the engine cannot tell a strict project from a lax one.
+		log.Error().Err(err).Int64("project_id", projectID).Str("artifact_id", artifact.ID).
+			Msg("policy: resolve license policy failed — blocking (fail-closed)")
+		return PolicyResult{
+			Action:       ActionBlock,
+			Reason:       fmt.Sprintf("license: policy resolver error for %s (fail-closed)", artifact.ID),
+			LookupFailed: true,
+		}, true
 	}
 
 	// "disabled" mode for this project → skip.
@@ -751,25 +946,22 @@ func (e *Engine) evaluateLicenses(ctx context.Context, artifact scanner.Artifact
 		if err == nil && meta != nil {
 			licenses = meta.Licenses()
 		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			log.Warn().Err(err).Str("artifact_id", artifact.ID).Msg("policy: sbom metadata read failed")
+			// FAIL-CLOSED, like the cache-hit gate.
+			log.Error().Err(err).Str("artifact_id", artifact.ID).
+				Msg("policy: sbom metadata read failed — blocking (fail-closed)")
+			return PolicyResult{
+				Action:       ActionBlock,
+				Reason:       fmt.Sprintf("license: metadata read error for %s (fail-closed)", artifact.ID),
+				LookupFailed: true,
+			}, true
 		}
 	}
 
 	if len(licenses) == 0 {
-		// No license data available — apply on_sbom_error.
-		switch e.onSBOMError {
-		case license.ActionBlock:
-			return PolicyResult{
-				Action: ActionBlock,
-				Reason: fmt.Sprintf("license: SBOM unavailable for %s, on_sbom_error=block", artifact.ID),
-			}, true
-		case license.ActionWarn:
-			return PolicyResult{
-				Warnings: []string{"license: SBOM unavailable — policy check skipped"},
-			}, false // allow the rest of pipeline to run; just carry the warning forward
-		default: // allow
-			return PolicyResult{}, false
-		}
+		// A block is terminal; a warning is carried forward and the rest of
+		// the pipeline still runs.
+		r := e.missingLicenseResult(pol, artifact.ID)
+		return r, r.Action == ActionBlock
 	}
 
 	decision := e.licenseEval.Evaluate(ctx, pol, licenses)

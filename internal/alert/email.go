@@ -2,11 +2,8 @@ package alert
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
-	"net"
-	"net/smtp"
 	"sort"
 	"strings"
 	"sync"
@@ -188,84 +185,14 @@ func FormatBody(batch []AlertPayload) string {
 
 // sendSMTP delivers the digest email via SMTP.
 func (e *EmailSender) sendSMTP(batch []AlertPayload) error {
-	subject := FormatSubject(batch)
-	body := FormatBody(batch)
-
-	msg := buildMIME(e.from, e.to, subject, body)
-	addr := net.JoinHostPort(e.host, fmt.Sprintf("%d", e.port))
-
-	tlsCfg := &tls.Config{
-		ServerName:         e.host,
-		InsecureSkipVerify: e.tlsSkipVerify, //nolint:gosec // user-configured
-	}
-
-	var client *smtp.Client
-	var err error
-
-	if e.port == 465 || e.useTLS {
-		// Implicit TLS (SMTPS).
-		conn, dialErr := tls.Dial("tcp", addr, tlsCfg)
-		if dialErr != nil {
-			return fmt.Errorf("email sender: TLS dial %s: %w", addr, dialErr)
-		}
-		client, err = smtp.NewClient(conn, e.host)
-		if err != nil {
-			return fmt.Errorf("email sender: new client: %w", err)
-		}
-	} else {
-		// Plain connection, optionally upgraded with STARTTLS.
-		client, err = smtp.Dial(addr)
-		if err != nil {
-			return fmt.Errorf("email sender: dial %s: %w", addr, err)
-		}
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err = client.StartTLS(tlsCfg); err != nil {
-				return fmt.Errorf("email sender: STARTTLS: %w", err)
-			}
-		}
-	}
-	defer client.Close()
-
-	// Authenticate if credentials are provided.
-	if e.username != "" {
-		auth := smtp.PlainAuth("", e.username, e.password, e.host)
-		if err = client.Auth(auth); err != nil {
-			return fmt.Errorf("email sender: auth: %w", err)
-		}
-	}
-
-	if err = client.Mail(e.from); err != nil {
-		return fmt.Errorf("email sender: MAIL FROM: %w", err)
-	}
-	for _, rcpt := range e.to {
-		if err = client.Rcpt(rcpt); err != nil {
-			return fmt.Errorf("email sender: RCPT TO %s: %w", rcpt, err)
-		}
-	}
-
-	w, err := client.Data()
-	if err != nil {
-		return fmt.Errorf("email sender: DATA: %w", err)
-	}
-	if _, err = w.Write(msg); err != nil {
-		return fmt.Errorf("email sender: write body: %w", err)
-	}
-	if err = w.Close(); err != nil {
-		return fmt.Errorf("email sender: close data: %w", err)
-	}
-
-	return client.Quit()
-}
-
-// buildMIME constructs a minimal RFC 2822 message.
-func buildMIME(from string, to []string, subject, body string) []byte {
-	var b strings.Builder
-	fmt.Fprintf(&b, "From: %s\r\n", from)
-	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(to, ", "))
-	fmt.Fprintf(&b, "Subject: %s\r\n", subject)
-	b.WriteString("MIME-Version: 1.0\r\n")
-	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-	b.WriteString("\r\n")
-	b.WriteString(body)
-	return []byte(b.String())
+	tr := NewSMTPTransport(SMTPConfig{
+		Host:          e.host,
+		Port:          e.port,
+		From:          e.from,
+		Username:      e.username,
+		Password:      e.password,
+		UseTLS:        e.useTLS,
+		TLSSkipVerify: e.tlsSkipVerify,
+	})
+	return tr.Send(context.Background(), e.to, FormatSubject(batch), FormatBody(batch))
 }

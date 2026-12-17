@@ -281,7 +281,9 @@ policy:
     warned: []                         # SPDX ids to allow but warn on
     allowed: []                        # If non-empty, switches to whitelist mode (only these allowed)
     unknown_action: "allow"            # Action for unknown/unparseable licenses: "allow" | "warn" | "block"
-    on_sbom_error: "allow"             # Action when the SBOM cannot be produced: "allow" | "warn" | "block"
+    on_sbom_error: "allow"             # Action when an artifact has no license data: "allow" | "warn" | "block".
+                                       # Ignored by strict policies (non-empty `allowed` or unknown_action "block"):
+                                       # they always block missing license data — see policy.md "Artifacts without license data"
     or_semantics: "any_allowed"        # For "A OR B" expressions: "any_allowed" | "all_allowed"
 
 # ─── Threat Feed ───────────────────────────────────────────────────
@@ -329,13 +331,18 @@ auth:
     - "openid"
     - "email"
     - "profile"
-  session_ttl: "15m"                   # Admin UI session lifetime (opaque server-side session; see ADR-011)
+  session_ttl: "15m"                   # Admin UI idle timeout; the UI refreshes on user input (opaque server-side session; see ADR-011, ADR-024)
+  session_max_lifetime: "12h"          # Absolute admin UI session lifetime from login; must be >= session_ttl. Checked on every request, so lowering it also ends existing sessions older than the new value (see ADR-024)
   cookie_insecure: false               # Local-HTTP-dev ONLY opt-out; default false → auth cookies are Secure
   allowed_origins: []                  # Optional CSRF Origin allowlist for cookie-auth mutations (empty = same-origin)
 
 # ─── Alerts (v1.1) ────────────────────────────────────────────────
 # Real-time notifications for security events.
 # Each channel is independent — enable any combination.
+# BLOCKED alerts are debounced: at most one alert per (artifact, project,
+# reason) every 15 minutes per gate replica (adapter.BlockedAlertInterval), so
+# CI retries against a quarantined package do not page once per request. Every
+# refused request still writes its BLOCKED audit row.
 # Secrets are NEVER stored in config; use *_env fields to reference
 # environment variables that hold the actual secret value.
 alerts:
@@ -345,10 +352,14 @@ alerts:
     secret_env: "ALERT_WEBHOOK_SECRET"           # Env var for HMAC-SHA256 signing key
     allow_insecure: false                        # Set true to allow plain HTTP (dev only)
     on: []                                       # Event filter; empty = ALL events
-    # Valid event types: SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED,
-    #   SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED,
-    #   ALLOWED_WITH_WARNING, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
-    #   PROJECT_NOT_FOUND, SBOM_GENERATED, api_key_scope_changed, api_key_renamed, api_key_regenerated
+    # Valid event types: every model.EventType constant (internal/model/audit.go; unknown values warn at startup), e.g.
+    #   SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED,
+    #   OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION,
+    #   ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
+    #   PROJECT_NOT_FOUND, PROJECT_DISABLED, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, api_key_scope_changed,
+    #   api_key_renamed, api_key_regenerated, super_token_used, vuln_notification_sent,
+    #   notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected,
+    #   ignore.expired (full list: docs/data-model.md "Event types")
 
   slack:
     enabled: false
@@ -368,6 +379,8 @@ alerts:
     tls_skip_verify: false                       # Skip certificate validation (dev only)
     batch_interval: "30s"                        # Accumulate events before sending digest
     on: ["BLOCKED", "QUARANTINED"]               # Event filter
+    # host/port/from/credentials/TLS are also used by vuln_scan.notifications
+    # (per-project new-CRITICAL e-mail), even when enabled is false.
 
 # ─── Public URLs ──────────────────────────────────────────────────
 # Public-facing URLs for each ecosystem proxy. Displayed in the admin
@@ -405,7 +418,7 @@ projects:
   max_count: 1000              # Hard cap on total projects (0 = unlimited)
   lazy_create_rate: 10         # New projects per hour per identity (lazy mode)
   cache_size: 512              # Project-lookup LRU cache entries
-  cache_ttl: "5m"              # Project-lookup LRU entry TTL
+  cache_ttl: "5m"              # Project-lookup LRU entry TTL (also how long other replicas may keep serving a just-disabled project)
   usage_flush_period: "30s"    # Debounced per-project usage upsert interval
   bootstrap_labels: []         # Labels guaranteed to exist on startup (idempotent); required for strict-mode pre-provisioning
 
@@ -454,6 +467,9 @@ vuln_scan:
     ignores_per_hour: 30                # Per (token, component)
     ignores_global_per_hour: 200
     rescans_per_hour: 6                 # Per (token, component)
+  notifications:                        # Per-project e-mail on new CRITICAL findings (docs/vuln-notifications.md)
+    enabled: false                      # Needs alerts.email.host + from (SMTP); alerts.email.enabled may stay false
+    ui_base_url: ""                     # Admin UI origin for links, e.g. https://gate.example.com (required when enabled)
 
 # ─── AI Features (master flag, default OFF) ───────────────────────
 # Optional AI surfaces for the vulnerability-scan feature. Independent of the
@@ -623,8 +639,9 @@ The configuration is deserialized into Go structs defined in `internal/config/co
 | `ProxyAuthConfig` | `proxy_auth` | `Enabled`, `GlobalTokenEnv` |
 | `ProjectsConfig` | `projects` | `Mode`, `DefaultLabel`, `LabelRegex`, `MaxCount`, `LazyCreateRate`, `CacheSize`, `CacheTTL`, `UsageFlushPeriod`, `BootstrapLabels` |
 | `SBOMConfig` | `sbom` | `Enabled`, `Format`, `AsyncWrite`, `TTL` |
-| `VulnScanConfig` | `vuln_scan` | `Enabled`, `MaxSBOMBytes`, `MaxComponents`, `MaxComponentsPerProject`, `MaxConcurrentScans`, `StaleThreshold`, `Rescan`, `Retention`, `StaleRunReaper`, `Scanners`, `Alerts`, `RateLimit` |
+| `VulnScanConfig` | `vuln_scan` | `Enabled`, `MaxSBOMBytes`, `MaxComponents`, `MaxComponentsPerProject`, `MaxConcurrentScans`, `StaleThreshold`, `Rescan`, `Retention`, `StaleRunReaper`, `Scanners`, `Alerts`, `RateLimit`, `Notifications` |
 | `VulnStaleRunReaperConfig` | `vuln_scan.stale_run_reaper` | `Interval`, `Threshold` |
+| `VulnNotificationsConfig` | `vuln_scan.notifications` | `Enabled`, `UIBaseURL` |
 | `AIFeaturesConfig` | `ai_features` | `Enabled`, `IgnoreReasonDrafter`, `AnomalyDetection`, `AzureOpenAI` |
 | `AlertsConfig` | `alerts` | `Webhook`, `Slack`, `Email` |
 | `WebhookAlertConfig` | `alerts.webhook` | `Enabled`, `URL`, `SecretEnv`, `AllowInsecure`, `On` |
@@ -645,8 +662,9 @@ The configuration is deserialized into Go structs defined in `internal/config/co
 - Unknown `database.backend` values are rejected
 - When `rescan.enabled` is `true`: `rescan.interval` must be a valid Go duration, `rescan.batch_size` >= 0, `rescan.max_concurrent` >= 0
 - When `auth.enabled` is `true`: `auth.issuer_url` and `auth.client_id` must be non-empty
+- When `vuln_scan.notifications.enabled` is `true`: `alerts.email.host` and `alerts.email.from` must be set (`alerts.email.enabled` may stay `false`), and `vuln_scan.notifications.ui_base_url` must be an absolute `http(s)` URL
 - When `proxy_auth.enabled` is `true`: at least one auth method must be available — either `global_token_env` references a set env var, or `auth.enabled` is `true` (for PAT support via admin API). If neither is available, startup fails. When both `auth` and `proxy_auth` are enabled, users can generate Personal Access Tokens (PATs) from the **Profile** page in the admin UI (`/profile`).
-- When `auth.enabled` is `true`: `auth.redirect_url`, if set, must use `https://` unless `auth.cookie_insecure=true` (local-HTTP-dev opt-out) — the session cookie is a credential and must not traverse cleartext. `auth.session_ttl`, if set, must be a valid Go duration.
+- When `auth.enabled` is `true`: `auth.redirect_url`, if set, must use `https://` unless `auth.cookie_insecure=true` (local-HTTP-dev opt-out) — the session cookie is a credential and must not traverse cleartext. `auth.session_ttl`, if set, must be a valid Go duration. `auth.session_max_lifetime`, if set, must be a positive Go duration not shorter than `auth.session_ttl` (default `15m`). Session expiry is the earlier of the stored `expires_at` and `created_at + auth.session_max_lifetime`, evaluated on every request and refresh: lowering `session_max_lifetime` and restarting signs out every session older than the new value (401 on the next request or refresh, the row is deleted).
 - **Admin API auth fails closed.** Scope enforcement is active whenever `auth` **or** `proxy_auth` is enabled; the admin API is open only in the fully unauthenticated dev mode (neither enabled). In proxy-auth-only mode, administer via the global token as `Authorization: Bearer <token>` (scope `*`). See [ADR-011](adr/ADR-011-auth-surface-hardening.md).
 - **API-key management** requires the `keys:manage` scope (OIDC operator sessions have it); a key cannot be minted with scopes the caller does not hold. Keys can be renamed and their scopes changed later (`PATCH /api/v1/api-keys/{id}` or the pencil button on `/profile`) without changing the token: only newly added scopes must be held by the caller, removing a scope is always allowed, and revoked keys cannot be edited. Clients can send `expected_scopes` (the UI always does when changing scopes) to get a 409 instead of overwriting a scope change made elsewhere. The UI offers every scope except `keys:manage`, which can be granted or removed only through the API. A key's token can be regenerated (`POST /api/v1/api-keys/{id}/regenerate` or the regenerate button on `/profile`): the key keeps its name and scopes, the old token stops working immediately, and the new one is shown once. The caller must hold all scopes of the key. OIDC operator sessions hold the explicit `auth.operatorScopes` set — every defined scope (`admin:read`, `admin:write`, `keys:manage`, `proxy:fetch`, `scan:upload`) — so an interactive admin can mint a key of any scope from the UI, including the default `proxy:fetch` key. (The set is an explicit literal, not `*`, so a newly added scope is not silently granted to operators.)
 
@@ -658,7 +676,7 @@ When an admin triggers a rescan via `POST /api/v1/artifacts/{id}/rescan`, the ar
 
 Automatic periodic rescans of `CLEAN` or `SUSPICIOUS` artifacts are not performed — only explicitly requested rescans are processed.
 
-**Fail-open semantics:** Scanner errors preserve the current artifact status and never escalate to `QUARANTINED`. Cache misses skip the artifact and clear `rescan_due_at`.
+**Fail-open semantics:** Scanner errors preserve the current artifact status and never escalate to `QUARANTINED`. Cache misses skip the artifact and clear `rescan_due_at`. An artifact row with an empty `sha256` (typosquat synthetic row, migration-048 legacy stub) vouches for no bytes, so a cached blob under its ID counts as a cache miss too, never as an `INTEGRITY VIOLATION`.
 
 **Concurrency control:** Uses a semaphore to limit parallel scans to `max_concurrent`.
 
@@ -679,6 +697,49 @@ s3://my-bucket/
 ├── docker/library__nginx/latest/ghi789...
 └── nuget/Newtonsoft.Json/13.0.3/jkl012...
 ```
+
+Every key segment comes from the artifact ID, split on `:` with one key level
+per segment (`ecosystem:name:version[:...]`), the same way reads, deletes and
+listing derive it. A longer ID therefore nests under a shorter one
+(`pypi:cffi:2.0.0:<wheel>` lands below `pypi/cffi/2.0.0/`), so a read or delete
+of an ID only touches objects **directly** under its prefix
+(`{prefix}/{segments}/{sha256}`); deeper keys belong to the longer IDs and are
+never returned or deleted for the shorter one. The S3, Azure Blob and GCS
+backends list with delimiter `/` (one hierarchy level per call) and re-check
+every returned key. An ID holds at most one object: after a successful upload,
+`Put` deletes the ID's other direct objects (an older content under another
+`{sha256}`), the same as the local backend. Otherwise a changed content (a
+Docker tag moved by sync) would leave two objects, and `Get`, which returns the
+first one, could serve the old content against the new recorded SHA-256 (#416).
+The artifact lock that serialises writes of one ID is per replica. On a
+multi-replica deployment two replicas can write the same ID at the same moment
+and each delete the other's object; the next request is then a cache miss, or,
+when the two contents differ, a cache hit that fails the integrity check (see
+[Upgrade notes](deployment.md#docker-pull-through-artifact-ids-415)). A Maven ID
+`maven:group:artifact:version` lands at
+`maven/{group}/{artifact}/{version}/{sha256}` (for example
+`maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses
+`maven__{index}/…`. An ID with an empty segment or a `.` / `..` path element is
+rejected.
+
+Inside a segment, `%` is written as `%25` and `/` as `%2f`
+(`cache.ObjectKeySegments`), so every `/` in a key separates two ID segments and
+the key is injective. A Go ID `go:github.com/google/uuid:v1.6.0` lands at
+`go/github.com%2fgoogle%2fuuid/v1.6.0/{sha256}`. Without the escape a module
+path spread over several key levels, and `go:a/b:v1`, `go:a:b/v1` and
+`go:a:b:v1` shared one key (#423). Segments without `/` and `%` (every other
+ecosystem) are unchanged. The Azure Blob, GCS and local backends derive keys from the ID the
+same way (the local backend uses its own directory layout, see
+[Local Cache Storage Layout](#local-cache-storage-layout)).
+
+Because the key comes from the ID and not from the package name, a few
+ecosystems whose name differs from the ID's name segment also changed key when
+this was introduced (#402) and now hit the cache, where before every request
+re-downloaded and re-scanned: npm scoped packages (`npm/@scope/pkg/…` became
+`npm/scope_pkg/…`, the ID's sanitised name) and Docker digest references
+(`docker/{name}/sha256:{digest}/{digest}/…` became `docker/{name}/sha256/{digest}/…`). Objects written under the old keys are
+never read again; see the upgrade notes in [deployment.md](deployment.md) for
+the optional cleanup.
 
 ### Authentication
 
@@ -794,27 +855,81 @@ The GCS `Get()` method downloads objects to temporary files. These temp files ar
 
 ## Local Cache Storage Layout
 
-Artifacts are stored under the configured cache path, organized by ecosystem:
+Artifacts are stored under the configured cache path, one directory level per
+artifact ID segment:
 
 ```
 /var/cache/shieldoo-gate/
-├── pypi/
+├── pypi/                                       pypi:requests:2.32.3:<wheel>
 │   └── requests/
 │       └── 2.32.3/
-│           └── requests-2.32.3-py3-none-any.whl
-├── npm/
+│           └── requests-2.32.3-py3-none-any.whl/
+│               └── artifact.tmp
+├── npm/                                        npm:chalk:5.3.0
 │   └── chalk/
 │       └── 5.3.0/
-│           └── chalk-5.3.0.tgz
-├── nuget/
-│   └── Newtonsoft.Json/
-│       └── 13.0.3/
-│           └── newtonsoft.json.13.0.3.nupkg
-└── docker/
-    └── library/
-        └── python/
-            └── sha256_abc123...
+│           └── artifact.tmp
+├── go/                                         go:github.com/Azure/azure-sdk-for-go:v68.0.0+incompatible
+│   └── github.com%2f%41zure%2fazure-sdk-for-go/
+│       └── v68.0.0%2bincompatible/
+│           └── artifact.tmp
+└── docker/                                     docker:library_python:sha256:abc123...
+    └── library_python/
+        └── sha256/
+            └── abc123.../
+                └── artifact.json
 ```
+
+Each `:`-separated segment of the artifact ID is one directory level and the
+cached file sits directly inside the last one. The file is always named
+`artifact` plus the extension of the adapter's download temp file (kept so the
+served `Content-Type` does not change); the original package file name lives in
+the database, not on disk. A re-`Put` of the same ID (for example a Docker tag
+that moved to a new digest) atomically renames over `artifact[.ext]` and then
+removes every other regular file in that directory, so one ID never holds two
+candidate files. Deleting an artifact removes only the files in its own
+directory; subdirectories of longer IDs nested below it stay.
+
+Each segment is encoded into a single directory name
+(`internal/cache/local/encoding.go`):
+
+- `a-z`, `0-9`, `.`, `_` and `-` are kept as is;
+- every other byte, including `/`, `+`, `%`, `@` and **uppercase letters**,
+  becomes `%xx` (two lowercase hex digits). Go module paths
+  (`github.com/rs/zerolog` → `github.com%2frs%2fzerolog`), Go
+  `+incompatible` and PyPI `+local` versions therefore cache like any other ID.
+
+An encoded name longer than 200 bytes (each escaped byte costs three, so a
+long module path with uppercase letters can exceed the 255-byte file-name
+limit) is replaced by `~` followed by the hex SHA-256 of the raw segment. `~`
+is always escaped in the regular form, so the two forms cannot collide.
+
+The encoding is injective (`%` is always escaped, so `+` and a literal `%2b`
+never share a directory), produces no uppercase letters (IDs that differ only
+by case stay apart on case-insensitive filesystems such as macOS or Windows
+volumes) and never produces a path separator. Empty, `.` and `..` segments,
+backslashes and control characters are rejected, so a crafted ID cannot leave
+the cache root. `List` decodes directory names back to the exact ID, Go module
+paths included; directories that are not canonical encodings (blob store
+paths, old-layout directories with uppercase letters) and hashed `~` names are
+skipped.
+
+Windows reserved device names (`CON`, `NUL`, `COM1`, …) are not escaped: Linux
+is the supported production platform for the local backend.
+
+The object-store backends (S3, Azure Blob, GCS) keep `/` inside a segment as a
+key level, so their diagnostic `List` cannot reconstruct Go module IDs exactly.
+No production code path calls `List`; reads, writes and deletes are exact on
+every backend.
+
+Writes go to a temp file (`.tmp-*`, `.blob-tmp-*` for blobs) in the target
+directory and are renamed into place. Reads and `List` ignore every name that
+starts with `.`, so a half-written or crash-orphaned temp file is never served
+or integrity-checked. At startup the gate removes temp files older than one
+hour in the background.
+
+If a cache write fails, the adapter logs a warning (`cache put failed`) and
+still serves the scanned artifact; the next request re-downloads and re-scans it.
 
 ## Allowlist Format
 
@@ -871,6 +986,8 @@ Key knobs (defaults in `config.example.yaml`):
 | `scanners.osv.chunk_size` | `1000` | Components per `/v1/querybatch` call. |
 | `scanners.trivy.binary_path` | `trivy` | Path to `trivy` binary; resolved against `PATH`. |
 | `rate_limit.uploads_per_hour` | `60` | Per-PAT rate cap on `POST .../scans`. |
+| `notifications.enabled` | `false` | E-mail each project's recipients about new CRITICAL findings after every scheduled rescan sweep. SMTP settings come from `alerts.email`. See [New-CRITICAL notifications](vuln-notifications.md). |
+| `notifications.ui_base_url` | — | Admin UI origin used for links in the message. Required (absolute `http(s)` URL) when notifications are enabled. |
 
 ### AI features
 

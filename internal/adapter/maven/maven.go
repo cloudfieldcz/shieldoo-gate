@@ -275,9 +275,12 @@ func parseClassifier(filename, artifactID, version, ext string) string {
 	return ""
 }
 
-// mavenArtifactID returns the canonical artifact ID for DB/cache lookups.
-func mavenArtifactID(groupID, artifactID, version string) string {
-	return fmt.Sprintf("%s:%s:%s:%s", string(scanner.EcosystemMaven), groupID, artifactID, version)
+// mavenArtifactID returns the artifact ID of one Maven repository file for
+// DB/cache lookups: <eco>:<groupId>:<artifactId>:<version>:<filename>. The
+// filename carries the classifier and extension, so every file of a GAV has
+// its own ID, verdict and cache slot (#411; see model.MavenArtifactID).
+func mavenArtifactID(eco string, p *parsedPath) string {
+	return model.MavenArtifactID(eco, p.groupID, p.artifactID, p.version, p.filename)
 }
 
 // coordName is the resolution/scoping key for a Maven artifact: the
@@ -359,7 +362,7 @@ func (a *MavenAdapter) handleTyposquatPreScan(w http.ResponseWriter, r *http.Req
 
 	// Detached audit context — the request may cancel mid-flight but audit
 	// writes must still land. Mirrors policy.hasDBOverride rationale.
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	// Active policy override allows the request through.
@@ -550,13 +553,25 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	// segment so the persisted artifact row + cache isolate per index (the release
 	// gate: a private artifact is queryable under maven__<index>).
 	eco := adapter.NamespacedEcosystem(string(scanner.EcosystemMaven), idx.Name)
-	artifactID := fmt.Sprintf("%s:%s:%s:%s", eco, parsed.groupID, parsed.artifactID, parsed.version)
+	artifactID := mavenArtifactID(eco, parsed)
 	coordNm := parsed.groupID + ":" + parsed.artifactID
 
 	// Pre-scan for typosquatting BEFORE contacting upstream.
 	// The typosquat scanner only needs the coordinate name — no file content.
 	// Active policy overrides (package- or version-scoped) suppress the block.
 	if a.handleTyposquatPreScan(w, r, coordNm, parsed.version) {
+		return
+	}
+
+	// A hard quarantine on the GAV row (<eco>:<group>:<artifact>:<version>)
+	// blocks every file of that GAV, on a cache hit and a miss. The row is a
+	// legacy one written before per-file IDs (#411; it cannot say which file
+	// it meant, so the gate fails closed) or a version-scoped manual
+	// quarantine (POST /artifacts/{id}/quarantine with scope=version). Data migration 047 also copied it to the file
+	// named in the row's upstream URL. Soft legacy verdicts are ignored; each
+	// file has its own verdict now.
+	legacyGAV := model.MavenID{Ecosystem: eco, GroupID: parsed.groupID, ArtifactID: parsed.artifactID, Version: parsed.version}.GAVID()
+	if adapter.RefuseGAVHardQuarantine(w, r, a.db, legacyGAV, artifactID) {
 		return
 	}
 
@@ -569,24 +584,15 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
-			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
-				EventType:  model.EventBlocked,
-				ArtifactID: artifactID,
-				ClientIP:   r.RemoteAddr,
-				UserAgent:  r.UserAgent(),
-				Reason:     "quarantined (cached)",
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
-		// SHA256 integrity verification — FAIL-CLOSED.
-		if err := adapter.VerifyCacheIntegrity(a.db, artifactID, cachedPath); err != nil {
-			log.Error().Err(err).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
+		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
+		// a mismatch is re-checked under the artifact lock (#416).
+		var integrityErr error
+		if cachedPath, integrityErr = adapter.VerifyCacheHitIntegrity(ctx, a.db, a.cache, artifactID, cachedPath); integrityErr != nil {
+			log.Error().Err(integrityErr).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "integrity_violation",
 				Artifact: artifactID,
@@ -617,6 +623,12 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	unlock := adapter.ArtifactLocker.Lock(artifactID)
 	defer unlock()
 
+	// Re-check the GAV row under the lock: a version-scoped quarantine may
+	// have landed while this request waited.
+	if adapter.RefuseGAVHardQuarantine(w, r, a.db, legacyGAV, artifactID) {
+		return
+	}
+
 	// Detach from the HTTP request context — see PyPI adapter for rationale.
 	pctx, pcancel := adapter.PipelineContextFrom(r.Context())
 	defer pcancel()
@@ -629,12 +641,8 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -651,6 +659,11 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		http.ServeFile(w, r, cachedPath)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 
@@ -746,6 +759,9 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 
 	// 6. Policy evaluation.
 	policyResult := a.policyEngine.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -762,8 +778,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -779,7 +794,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -788,14 +803,16 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			Reason:     policyResult.Reason,
 		})
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+		if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+			log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("maven: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -812,8 +829,10 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 8. Allow — cache artifact and serve.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
-	_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+	if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+		log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("maven: cache put failed; artifact will be re-fetched and re-scanned on next request")
+	}
+	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 		EventType:  model.EventServed,

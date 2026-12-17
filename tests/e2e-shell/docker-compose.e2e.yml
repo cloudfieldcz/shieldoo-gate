@@ -140,6 +140,13 @@ services:
       SGW_PROXY_TOKEN: "${SGW_PROXY_TOKEN:-}"
       # Projects mode (pass through so test_license_policy.sh adapts assertions)
       SGW_PROJECTS_MODE: "${SGW_PROJECTS_MODE:-lazy}"
+      # Suite filter for run_all.sh (empty = all suites), e.g.
+      # E2E_ONLY="test_project_isolation_* test_override_migration"
+      E2E_ONLY: "${E2E_ONLY:-}"
+      # Vulnerability notifications (test_vuln_notifications.sh). The suite runs
+      # only where a pass overlay sets E2E_VULN_NOTIFY=true (pass 3).
+      E2E_MAILPIT_URL: "http://mailpit:8025"
+      E2E_OSV_MOCK_URL: "http://osv-mock:8080"
       # Docker-in-Docker access (no socket mount)
       DOCKER_HOST: "tcp://docker-dind:2375"
     networks:
@@ -189,6 +196,42 @@ services:
       - ./fixtures/private-index/www:/srv/www:ro
       - ./fixtures/private-index/server.pem:/certs/server.pem:ro
       - ./fixtures/private-index/server-key.pem:/certs/server-key.pem:ro
+    networks:
+      - internal-net
+    restart: "no"
+
+  # -------------------------------------------------------------------------
+  # Vulnerability notifications (test_vuln_notifications.sh, #403 G6).
+  # Both run in every pass but stay idle unless a pass overlay points the gate
+  # at them (docker-compose.e2e.azurite.yml). Both are long-running, so
+  # `--abort-on-container-exit` is not tripped.
+  # -------------------------------------------------------------------------
+  # SMTP catcher. The gate sends plain SMTP to mailpit:1025 (no STARTTLS offered,
+  # no AUTH); the test-runner reads http://mailpit:8025/api/v1/*.
+  mailpit:
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    networks:
+      - internal-net
+    restart: "no"
+
+  # Stateful OSV API stand-in (fixtures/osv-mock/osv_mock.py, stdlib only).
+  # Packages named sgw-e2e-* are answered from a registry the test arms over
+  # HTTP; every other query is forwarded to api.osv.dev, so the vuln_scan_*
+  # suites keep their real OSV data when the gate is pointed here.
+  osv-mock:
+    image: python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    command: ["python", "-I", "-u", "/mock/osv_mock.py"]
+    volumes:
+      - ./fixtures/osv-mock:/mock:ro
+    environment:
+      OSV_UPSTREAM: "https://api.osv.dev"
+      OSV_MOCK_PORT: "8080"
+      OSV_MOCK_PREFIX: "sgw-e2e-"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_mock/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
     networks:
       - internal-net
     restart: "no"

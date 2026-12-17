@@ -77,15 +77,17 @@ func startMockBridge(t *testing.T, m *mockBridge) string {
 // exercised by the version-diff tests; the rest are stubs that satisfy the
 // compile-time check `var _ cache.CacheStore = (*fakeCache)(nil)`.
 type fakeCache struct {
-	dir string
+	dir  string
+	gets atomic.Int32 // number of Get calls (each is a download on an object store)
 }
 
 var _ cache.CacheStore = (*fakeCache)(nil)
 
 func (c *fakeCache) Get(_ context.Context, artifactID string) (string, error) {
+	c.gets.Add(1)
 	p := filepath.Join(c.dir, artifactID)
 	if _, err := os.Stat(p); err != nil {
-		return "", fmt.Errorf("not cached: %w", err)
+		return "", fmt.Errorf("not cached: %w", cache.ErrNotFound) // like the real backends
 	}
 	return p, nil
 }
@@ -759,6 +761,119 @@ func TestScan_ConcurrentSamePair_SingleflightCoalesces(t *testing.T) {
 	require.NoError(t, db.Get(&n,
 		"SELECT COUNT(*) FROM version_diff_results WHERE artifact_id = ?", "pypi:x:1.0"))
 	assert.Equal(t, 1, n, "exactly 1 row persisted")
+}
+
+// TestScan_LateFollowerAfterFlight_NoSecondBridgeCall pins the interleaving
+// that made the singleflight test flaky: follower B misses the idempotency
+// cache while leader A is still in the bridge call, but only reaches
+// flightGroup.Do after A's flight has already finished. The verdict row must
+// be visible by then so B is served from cache instead of paying for a
+// second LLM call.
+func TestScan_LateFollowerAfterFlight_NoSecondBridgeCall(t *testing.T) {
+	prevContent := []byte("p")
+	prevSHA := sha256Hex(prevContent)
+
+	release := make(chan struct{})
+	entered := make(chan struct{}, 4)
+	mb := &mockBridge{
+		scanFn: func(_ context.Context, _ *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
+			entered <- struct{}{}
+			<-release
+			return &pb.DiffScanResponse{
+				Verdict: "CLEAN", Confidence: 0.6,
+				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+			}, nil
+		},
+	}
+	sock := startMockBridge(t, mb)
+	db := newTestDB(t)
+	cs := newFakeCache(t, map[string][]byte{"pypi:x:0.9": prevContent})
+	seedArtifactPair(t, db, "pypi", "x",
+		"pypi:x:1.0", "1.0", "n",
+		"pypi:x:0.9", "0.9", prevSHA, true)
+
+	s, _ := NewVersionDiffScanner(db, cs, defaultCfg(sock))
+	defer s.Close()
+
+	// The second caller to reach the flight (B) is held until A has fully
+	// returned — i.e. A's flight key is gone.
+	aDone := make(chan struct{})
+	bAtFlight := make(chan struct{})
+	var flightCalls atomic.Int32
+	s.beforeFlight = func() {
+		if flightCalls.Add(1) == 2 {
+			close(bAtFlight)
+			<-aDone
+		}
+	}
+
+	art := scanner.Artifact{
+		ID: "pypi:x:1.0", Ecosystem: scanner.EcosystemPyPI, Name: "x", Version: "1.0", SHA256: "n",
+	}
+
+	go func() {
+		defer close(aDone)
+		_, _ = s.Scan(context.Background(), art)
+	}()
+	<-entered // A is inside the bridge call; nothing persisted yet
+
+	bRes := make(chan scanner.ScanResult, 1)
+	go func() {
+		res, _ := s.Scan(context.Background(), art)
+		bRes <- res
+	}()
+	<-bAtFlight // B missed the cache and is parked before flightGroup.Do
+
+	close(release)
+	res := <-bRes
+
+	assert.Equal(t, int32(1), mb.calls.Load(), "late follower must not trigger a second bridge call")
+	assert.Equal(t, scanner.VerdictClean, res.Verdict)
+}
+
+// TestScan_LeaderCtxCancelledAfterBridge_RowStillPersisted: once the bridge
+// (LLM) call has returned, a cancelled leader context (client disconnect)
+// must not drop the idempotency row — otherwise the next scan pays again.
+func TestScan_LeaderCtxCancelledAfterBridge_RowStillPersisted(t *testing.T) {
+	prevContent := []byte("p")
+	prevSHA := sha256Hex(prevContent)
+	mb := &mockBridge{
+		scanFn: func(_ context.Context, _ *pb.DiffScanRequest) (*pb.DiffScanResponse, error) {
+			return &pb.DiffScanResponse{
+				Verdict: "CLEAN", Confidence: 0.6,
+				ModelUsed: "gpt-5.4-mini", PromptVersion: "abc123",
+			}, nil
+		},
+	}
+	sock := startMockBridge(t, mb)
+	db := newTestDB(t)
+	cs := newFakeCache(t, map[string][]byte{"pypi:x:0.9": prevContent})
+	seedArtifactPair(t, db, "pypi", "x",
+		"pypi:x:1.0", "1.0", "n",
+		"pypi:x:0.9", "0.9", prevSHA, true)
+
+	s, _ := NewVersionDiffScanner(db, cs, defaultCfg(sock))
+	defer s.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.afterBridge = cancel // leader's client disconnects right after the LLM answered
+
+	art := scanner.Artifact{
+		ID: "pypi:x:1.0", Ecosystem: scanner.EcosystemPyPI, Name: "x", Version: "1.0", SHA256: "n",
+	}
+	_, _ = s.Scan(ctx, art)
+
+	var n int
+	require.NoError(t, db.Get(&n,
+		"SELECT COUNT(*) FROM version_diff_results WHERE artifact_id = ?", "pypi:x:1.0"))
+	assert.Equal(t, 1, n, "row must be persisted despite cancelled leader ctx")
+
+	// And the next scan is a cache hit — no second bridge call.
+	s.afterBridge = nil
+	_, err := s.Scan(context.Background(), art)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), mb.calls.Load())
 }
 
 // --- Shadow mode ----------------------------------------------------------

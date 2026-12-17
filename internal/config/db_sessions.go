@@ -46,6 +46,22 @@ func (db *GateDB) TouchSession(id string, lastSeen, expiresAt time.Time) error {
 	return nil
 }
 
+// RecordSessionActivity sets last_seen_at and lowers expires_at to maxExpiresAt when the
+// stored expiry is later. It never raises or rewrites a lower expiry, so a concurrent
+// TouchSession from Refresh (which only writes expiries at or below the cap) is not
+// overwritten by a stale value read before it. The CASE is ANSI SQL and compares the
+// same Go-UTC timestamps as the janitor on both SQLite and PostgreSQL.
+func (db *GateDB) RecordSessionActivity(id string, lastSeen, maxExpiresAt time.Time) error {
+	_, err := db.Exec(
+		"UPDATE sessions SET last_seen_at = ?, expires_at = CASE WHEN expires_at > ? THEN ? ELSE expires_at END WHERE id = ?",
+		lastSeen, maxExpiresAt, maxExpiresAt, id,
+	)
+	if err != nil {
+		return fmt.Errorf("db: record session activity: %w", err)
+	}
+	return nil
+}
+
 // DeleteSession removes a session row (logout / revocation).
 func (db *GateDB) DeleteSession(id string) error {
 	_, err := db.Exec("DELETE FROM sessions WHERE id = ?", id)
@@ -55,10 +71,11 @@ func (db *GateDB) DeleteSession(id string) error {
 	return nil
 }
 
-// DeleteExpiredSessions purges sessions whose expiry is at or before now and
-// returns the number removed.
-func (db *GateDB) DeleteExpiredSessions(now time.Time) (int64, error) {
-	res, err := db.Exec("DELETE FROM sessions WHERE expires_at <= ?", now)
+// DeleteExpiredSessions purges sessions whose expiry is at or before now, or that were
+// created at or before createdBefore (past their absolute lifetime even if a legacy
+// expires_at is later), and returns the number removed.
+func (db *GateDB) DeleteExpiredSessions(now, createdBefore time.Time) (int64, error) {
+	res, err := db.Exec("DELETE FROM sessions WHERE expires_at <= ? OR created_at <= ?", now, createdBefore)
 	if err != nil {
 		return 0, fmt.Errorf("db: delete expired sessions: %w", err)
 	}

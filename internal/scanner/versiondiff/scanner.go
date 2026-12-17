@@ -43,6 +43,9 @@ const (
 	defaultCircuitBreakerThreshold         = 5
 	defaultCircuitBreakerCooldown          = 60 * time.Second
 	defaultScannerTimeout                  = 55 * time.Second
+	// persistTimeout bounds the idempotency-row INSERT, which runs detached
+	// from the caller's context (see recordVerdict).
+	persistTimeout = 5 * time.Second
 )
 
 type VersionDiffScanner struct {
@@ -58,6 +61,13 @@ type VersionDiffScanner struct {
 	// pair so a CI burst of 32 parallel requests hits the LLM once, not 32×.
 	// The first scan's result is shared with the followers.
 	flightGroup singleflight.Group
+
+	// beforeFlight is a test seam invoked after the idempotency-cache miss and
+	// just before entering flightGroup.Do. nil in production.
+	beforeFlight func()
+	// afterBridge is a test seam invoked inside the flight right after the
+	// bridge call succeeded, before the verdict is recorded. nil in production.
+	afterBridge func()
 }
 
 func NewVersionDiffScanner(db *config.GateDB, cs cache.CacheStore, cfg config.VersionDiffConfig) (*VersionDiffScanner, error) {
@@ -143,6 +153,93 @@ func (s *VersionDiffScanner) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
+// mavenPreviousCandidates bounds how many earlier rows of a Maven package
+// lookupPrevious inspects for files of the same kind.
+const mavenPreviousCandidates = 50
+
+// previousCandidate is an earlier artifact of the same package that can serve
+// as the diff baseline.
+type previousCandidate struct {
+	id, sha, version string
+}
+
+// lookupPrevious returns the earlier CLEAN/SUSPICIOUS artifacts of the same
+// package to diff against, newest first, or sql.ErrNoRows when there is none.
+// It reads only the database: the baseline blob is fetched later, on the real
+// diff path (after the idempotency cache, the size guard), so an object-store
+// download is not paid for a scan that never diffs.
+//
+// A Maven package has several files per version (main jar, -sources.jar,
+// -javadoc.jar, natives), each with its own artifact ID (#411). Diffing a
+// -sources.jar against the main jar is meaningless and invites false
+// positives, so for Maven only earlier files of the same kind (classifier +
+// extension, model.MavenID.FileKind) qualify, up to mavenPreviousCandidates of
+// them; the diff path uses the newest one whose blob is still cached. Legacy
+// GAV IDs without a filename have no known kind and are never a baseline.
+// Other ecosystems get the single newest row.
+func (s *VersionDiffScanner) lookupPrevious(ctx context.Context, artifact scanner.Artifact) ([]previousCandidate, error) {
+	const q = `SELECT a.id, a.sha256, a.version FROM artifacts a
+		 JOIN artifact_status s ON a.id = s.artifact_id
+		 WHERE a.ecosystem = ? AND a.name = ? AND a.id != ?
+		   AND s.status IN ('CLEAN', 'SUSPICIOUS')
+		 ORDER BY a.cached_at DESC`
+	eco := string(artifact.Ecosystem)
+	if !model.IsMavenEcosystem(eco) {
+		var c previousCandidate
+		if err := s.db.QueryRowContext(ctx, q+` LIMIT 1`, eco, artifact.Name, artifact.ID).Scan(&c.id, &c.sha, &c.version); err != nil {
+			return nil, err
+		}
+		return []previousCandidate{c}, nil
+	}
+
+	self, ok := model.ParseMavenArtifactID(artifact.ID)
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	rows, err := s.db.QueryContext(ctx, q+fmt.Sprintf(` LIMIT %d`, mavenPreviousCandidates), eco, artifact.Name, artifact.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cands []previousCandidate
+	for rows.Next() {
+		var c previousCandidate
+		if err := rows.Scan(&c.id, &c.sha, &c.version); err != nil {
+			return nil, err
+		}
+		if m, ok := model.ParseMavenArtifactID(c.id); ok && m.FileKind() == self.FileKind() {
+			cands = append(cands, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(cands) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return cands, nil
+}
+
+// fetchBaseline returns the cached blob of the newest candidate that has one.
+// A candidate whose blob is not cached (evicted, or copied by migration 047
+// without one) is skipped; any other cache error stops the search. ok=false
+// means no candidate blob could be read, err says why. The path is the
+// backend's: the local cache file itself, or an object-store temp file the
+// backend removes after a few minutes, so the caller must not delete it.
+func (s *VersionDiffScanner) fetchBaseline(ctx context.Context, cands []previousCandidate) (c previousCandidate, path string, ok bool, err error) {
+	for _, c := range cands {
+		p, gerr := s.cache.Get(ctx, c.id)
+		if gerr == nil {
+			return c, p, true, nil
+		}
+		if !errors.Is(gerr, cache.ErrNotFound) {
+			return c, "", false, fmt.Errorf("cache get previous %s: %w", c.id, gerr)
+		}
+		err = fmt.Errorf("cache get previous %s: %w", c.id, gerr)
+	}
+	return previousCandidate{}, "", false, err
+}
+
 // Scan implements the full AI-driven version-diff flow described in the package doc.
 func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact) (scanner.ScanResult, error) {
 	start := time.Now()
@@ -163,15 +260,7 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 	defer cancel()
 
 	// 3. DB query: previous CLEAN/SUSPICIOUS version
-	var prevID, prevSHA256, prevVersion string
-	err := s.db.QueryRowContext(scanCtx,
-		`SELECT a.id, a.sha256, a.version FROM artifacts a
-		 JOIN artifact_status s ON a.id = s.artifact_id
-		 WHERE a.ecosystem = ? AND a.name = ? AND a.id != ?
-		   AND s.status IN ('CLEAN', 'SUSPICIOUS')
-		 ORDER BY a.cached_at DESC LIMIT 1`,
-		string(artifact.Ecosystem), artifact.Name, artifact.ID,
-	).Scan(&prevID, &prevSHA256, &prevVersion)
+	cands, err := s.lookupPrevious(scanCtx, artifact)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No previous version — genuinely nothing to diff. Do not insert a row.
 		return s.cleanResult(start, nil), nil
@@ -187,6 +276,8 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 			Msg("version-diff: previous-version lookup failed, returning retryable error")
 		return s.scanErrorResult(start, scanner.ErrKindRetryable, fmt.Sprintf("previous-version lookup failed: %v", err))
 	}
+
+	prevID := cands[0].id
 
 	// 4. DB idempotency cache lookup. Use the model name we expect plus an
 	//    "any prompt version" wildcard match — we want to hit cache for any
@@ -214,11 +305,22 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 		return s.scanErrorResult(start, scanner.ErrKindTerminal, "artifact exceeds max size")
 	}
 
-	// 6. cache.Get(prevID) + SHA256 verify
-	prevPath, err := s.cache.Get(scanCtx, prevID)
-	if err != nil {
-		return s.cleanResult(start, fmt.Errorf("cache get previous %s: %w", prevID, err)), nil
+	// 6. Fetch the baseline blob (only now, on the real diff path) + SHA256
+	// verify. For Maven a newer candidate without a cached blob is skipped in
+	// favour of an older cached one; if that one has its own idempotency row,
+	// it answers without a bridge call.
+	base, prevPath, ok, ferr := s.fetchBaseline(scanCtx, cands)
+	if !ok {
+		return s.cleanResult(start, ferr), nil
 	}
+	if base.id != prevID {
+		if cached, hit := s.lookupCache(scanCtx, artifact.ID, base.id); hit {
+			log.Debug().Str("artifact", artifact.ID).Str("prev", base.id).
+				Str("cached_verdict", cached.Verdict).Msg("version-diff: cache hit")
+			return s.toResult(start, cached, true), nil
+		}
+	}
+	prevID, prevSHA256, prevVersion := base.id, base.sha, base.version
 	if err := verifySHA256(prevPath, prevSHA256); err != nil {
 		return s.cleanResult(start, fmt.Errorf("sha256 mismatch for %s: %w", prevID, err)), nil
 	}
@@ -249,11 +351,21 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 		return s.scanErrorResult(start, scanner.ErrKindThrottled, "circuit open")
 	}
 
-	// 9. Coalesce concurrent same-pair scans through singleflight, then call
-	// the bridge. The first goroutine performs the LLM call; followers receive
-	// the same *pb.DiffScanResponse without making their own bridge call.
+	// 9. Coalesce concurrent same-pair scans through singleflight. The flight
+	// owns the whole check-call-persist sequence: it re-checks the idempotency
+	// cache, calls the bridge, and persists + audits BEFORE the flight key is
+	// released. Persisting after Do returned left a window where a follower
+	// that had already missed the cache (step 4) entered a fresh flight after
+	// the leader's had finished but before its row was written, and paid for a
+	// second LLM call. Followers that join the flight share the leader's result.
 	flightKey := artifact.ID + "|" + prevID
-	respIface, callErr, _ := s.flightGroup.Do(flightKey, func() (any, error) {
+	if s.beforeFlight != nil {
+		s.beforeFlight()
+	}
+	outIface, callErr, _ := s.flightGroup.Do(flightKey, func() (any, error) {
+		if cached, hit := s.lookupCache(scanCtx, artifact.ID, prevID); hit {
+			return &flightOutcome{cached: &cached}, nil
+		}
 		req := &pb.DiffScanRequest{
 			ArtifactId:         artifact.ID,
 			Ecosystem:          string(artifact.Ecosystem),
@@ -267,25 +379,43 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 			PreviousPathSha256: strings.ToLower(prevSHA256),
 			PromptVersion:      "", // bridge ignores this — it computes its own SHA from prompt file
 		}
-		return s.client.ScanArtifactDiff(scanCtx, req)
+		resp, err := s.client.ScanArtifactDiff(scanCtx, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil {
+			return nil, fmt.Errorf("unexpected nil response")
+		}
+		if s.afterBridge != nil {
+			s.afterBridge()
+		}
+		mapping := s.mapVerdict(resp)
+		if mapping.scanErr == nil {
+			s.recordVerdict(scanCtx, artifact, prevID, prevVersion, resp, mapping)
+		}
+		return &flightOutcome{resp: resp, mapping: mapping}, nil
 	})
 	if callErr != nil {
 		s.breaker.recordFailure(time.Now())
 		return s.cleanResult(start, fmt.Errorf("bridge call failed: %w", callErr)), nil
 	}
-	resp, ok := respIface.(*pb.DiffScanResponse)
-	if !ok || resp == nil {
+	out, ok := outIface.(*flightOutcome)
+	if !ok || out == nil {
 		s.breaker.recordFailure(time.Now())
-		return s.cleanResult(start, fmt.Errorf("bridge call: unexpected response type %T", respIface)), nil
+		return s.cleanResult(start, fmt.Errorf("bridge call: unexpected response type %T", outIface)), nil
+	}
+	if out.cached != nil {
+		log.Debug().Str("artifact", artifact.ID).Str("prev", prevID).
+			Str("cached_verdict", out.cached.Verdict).Msg("version-diff: cache hit (in flight)")
+		return s.toResult(start, *out.cached, true), nil
 	}
 	s.breaker.recordSuccess()
+	mapping := out.mapping
 
-	// 10. Verdict mapping
-	mapping := s.mapVerdict(resp)
-
-	// UNKNOWN (or unexpected) verdicts are scanner errors — return before any
-	// persistence so required-scanner fail-closed handling applies and the
-	// idempotency cache never stores an UNKNOWN row.
+	// UNKNOWN (or unexpected) verdicts are scanner errors — returned before any
+	// persistence (the flight skips recordVerdict) so required-scanner
+	// fail-closed handling applies and the idempotency cache never stores an
+	// UNKNOWN row.
 	if mapping.scanErr != nil {
 		return scanner.ScanResult{
 			Verdict:        scanner.VerdictClean,
@@ -296,40 +426,6 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 			ScannedAt:      start,
 			Error:          mapping.scanErr,
 		}, mapping.scanErr
-	}
-
-	// Observability: surface successful AI verdicts at INFO level so operators
-	// (and e2e tests) can confirm the bridge actually reached the LLM. UNKNOWN
-	// stays at the default DEBUG via the fail-open path below.
-	if !strings.EqualFold(resp.Verdict, "UNKNOWN") {
-		log.Info().
-			Str("artifact", artifact.ID).
-			Str("prev", prevID).
-			Str("ai_verdict", resp.Verdict).
-			Float32("ai_confidence", resp.Confidence).
-			Str("ai_model", resp.ModelUsed).
-			Int32("ai_tokens", resp.TokensUsed).
-			Bool("input_truncated", resp.InputTruncated).
-			Msg("version-diff: ai scan completed")
-	}
-
-	// 11. Persist (skip on UNKNOWN; also skip on SUSPICIOUS→CLEAN downgrade so
-	// a future prompt improvement can re-evaluate without being shadowed by
-	// a cached "downgraded CLEAN" row).
-	persisted := false
-	if mapping.persistRow {
-		persisted = s.persistRow(scanCtx, artifact, prevID, prevVersion, resp, mapping)
-	}
-
-	// 12. Audit log on downgrade. Only record if THIS goroutine was the one
-	// that persisted the row (prevents duplicate audit entries when N concurrent
-	// scans race; with singleflight only one goroutine reaches here, but we
-	// keep the gating for safety against ON CONFLICT no-ops on retries).
-	// Special case: low-confidence SUSPICIOUS→CLEAN downgrade is audited even
-	// though no row is persisted (mapping.persistRow=false), because the
-	// downgrade decision itself is the operationally significant signal.
-	if mapping.auditDowngrade && (persisted || !mapping.persistRow) {
-		s.writeDowngradeAudit(artifact.ID, mapping.originalVerdict, mapping.finalVerdict, resp.Confidence, mapping.auditReason)
 	}
 
 	// 13. Shadow mode override
@@ -352,6 +448,59 @@ func (s *VersionDiffScanner) Scan(ctx context.Context, artifact scanner.Artifact
 }
 
 // --- Helpers ---------------------------------------------------------------
+
+// flightOutcome is the shared result of one singleflight execution: either an
+// idempotency-cache hit found on the in-flight re-check, or a fresh bridge
+// response with its verdict mapping (already persisted/audited by the flight).
+type flightOutcome struct {
+	cached  *cachedRow
+	resp    *pb.DiffScanResponse
+	mapping verdictMapping
+}
+
+// recordVerdict runs once per flight (never per follower): it logs the AI
+// verdict, persists the idempotency row and writes the downgrade audit entry.
+func (s *VersionDiffScanner) recordVerdict(
+	ctx context.Context,
+	artifact scanner.Artifact,
+	prevID, prevVersion string,
+	resp *pb.DiffScanResponse,
+	mapping verdictMapping,
+) {
+	// Observability: surface successful AI verdicts at INFO level so operators
+	// (and e2e tests) can confirm the bridge actually reached the LLM.
+	log.Info().
+		Str("artifact", artifact.ID).
+		Str("prev", prevID).
+		Str("ai_verdict", resp.Verdict).
+		Float32("ai_confidence", resp.Confidence).
+		Str("ai_model", resp.ModelUsed).
+		Int32("ai_tokens", resp.TokensUsed).
+		Bool("input_truncated", resp.InputTruncated).
+		Msg("version-diff: ai scan completed")
+
+	// Persist (skip on SUSPICIOUS→CLEAN downgrade so a future prompt
+	// improvement can re-evaluate without being shadowed by a cached
+	// "downgraded CLEAN" row).
+	// The LLM call is already paid for, so the INSERT must not die with the
+	// leader's request context (client disconnect, scan timeout): otherwise
+	// the next scan of the pair pays for the same call again. Detach from
+	// cancellation but keep a short bound of its own.
+	persisted := false
+	if mapping.persistRow {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+		persisted = s.persistRow(persistCtx, artifact, prevID, prevVersion, resp, mapping)
+		cancel()
+	}
+
+	// Audit on downgrade only if this flight actually inserted the row (an ON
+	// CONFLICT no-op means another replica/retry already recorded it). The
+	// low-confidence SUSPICIOUS→CLEAN downgrade is audited even though no row
+	// is persisted, because the downgrade decision itself is the signal.
+	if mapping.auditDowngrade && (persisted || !mapping.persistRow) {
+		s.writeDowngradeAudit(artifact.ID, mapping.originalVerdict, mapping.finalVerdict, resp.Confidence, mapping.auditReason)
+	}
+}
 
 type cachedRow struct {
 	Verdict     string

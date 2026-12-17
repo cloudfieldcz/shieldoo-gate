@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -52,7 +53,25 @@ var (
 	ErrRateLimited = errors.New("project: lazy-create rate limit exceeded")
 	// ErrCapReached indicates the global max project count is reached.
 	ErrCapReached = errors.New("project: max project count reached")
+	// ErrProjectDisabled indicates the label resolves to a disabled project.
+	// Resolve returns it wrapped in a *DisabledError; the request is refused,
+	// never served under another project.
+	ErrProjectDisabled = errors.New("project: project is disabled")
 )
+
+// DisabledError is returned by Resolve when the label names a disabled
+// project. It carries the project so callers can audit the refusal against
+// it. errors.Is(err, ErrProjectDisabled) holds.
+type DisabledError struct {
+	Project *Project
+}
+
+func (e *DisabledError) Error() string {
+	return ErrProjectDisabled.Error() + ": " + strconv.Quote(e.Project.Label)
+}
+
+// Unwrap lets errors.Is match ErrProjectDisabled.
+func (e *DisabledError) Unwrap() error { return ErrProjectDisabled }
 
 // defaultLabelRegex matches lowercase labels of 1-64 chars: [a-z0-9_-], starting with alnum.
 var defaultLabelRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -79,6 +98,8 @@ func NormalizeLabel(raw string, re *regexp.Regexp) (string, bool) {
 type Service interface {
 	// Resolve normalizes the label and returns the matching project.
 	// identity is used for per-identity rate limiting on lazy-create.
+	// A disabled project is refused with a *DisabledError (ErrProjectDisabled);
+	// it is never re-created or replaced by the default project.
 	Resolve(ctx context.Context, rawLabel string, identity string) (*Project, error)
 
 	// RecordUsage tracks that project used artifactID. Non-blocking — debounced
@@ -96,7 +117,8 @@ type Service interface {
 	// Update patches display_name / description / enabled.
 	Update(id int64, displayName, description *string, enabled *bool) error
 
-	// Disable sets enabled=false (soft-disable, metadata only in v1.2).
+	// Disable sets enabled=false. Resolve then refuses the label (proxy
+	// requests get 403) and the project's ALLOW overrides stop applying.
 	Disable(id int64) error
 
 	// InvalidateCache evicts a label from the LRU (called after Update/Disable).
@@ -115,6 +137,11 @@ func WithContext(ctx context.Context, p *Project) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, ContextKey{}, p)
+}
+
+// WithoutProject returns a context on which FromContext returns nil.
+func WithoutProject(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ContextKey{}, (*Project)(nil))
 }
 
 // FromContext returns the project in ctx, or nil if absent.

@@ -13,11 +13,21 @@ const (
 	EventScanned         EventType = "SCANNED"
 	EventOverrideCreated EventType = "OVERRIDE_CREATED"
 	EventOverrideRevoked EventType = "OVERRIDE_REVOKED"
-	EventTagMutated      EventType = "TAG_MUTATED"
+	// EventOverrideRenamed records a data migration rewriting an override's
+	// package name in place (migration 048: legacy scoped npm names).
+	EventOverrideRenamed    EventType = "OVERRIDE_RENAMED"
+	EventTagMutated         EventType = "TAG_MUTATED"
 	EventRescanQueued       EventType = "RESCAN_QUEUED"
 	EventAllowedWithWarning EventType = "ALLOWED_WITH_WARNING"
 	EventIntegrityViolation EventType = "INTEGRITY_VIOLATION"
 	EventArtifactDeleted    EventType = "ARTIFACT_DELETED"
+	// EventServedUnderOverride records a soft-quarantined artifact served to a
+	// project through its ALLOW override (ADR-023).
+	EventServedUnderOverride EventType = "SERVED_UNDER_OVERRIDE"
+	// EventArtifactIDMigrated records a data migration that rewrote an
+	// artifact id (or the name of an override that keys on it); the row's
+	// artifact_id is the new id, metadata_json holds the old one (#414).
+	EventArtifactIDMigrated EventType = "ARTIFACT_ID_MIGRATED"
 )
 
 type AuditEntry struct {
@@ -45,7 +55,10 @@ const (
 	EventLicenseWarned       EventType = "LICENSE_WARNED"
 	EventLicenseCheckSkipped EventType = "LICENSE_CHECK_SKIPPED"
 	EventProjectNotFound     EventType = "PROJECT_NOT_FOUND"
-	EventSBOMGenerated       EventType = "SBOM_GENERATED"
+	// EventProjectDisabled records a proxy request refused because its
+	// project label names a disabled project (#417).
+	EventProjectDisabled EventType = "PROJECT_DISABLED"
+	EventSBOMGenerated   EventType = "SBOM_GENERATED"
 
 	// EventScannerVerdictDowngraded records when version-diff downgrades a scanner
 	// verdict (MALICIOUS → SUSPICIOUS, or SUSPICIOUS → CLEAN below MinConfidence).
@@ -56,18 +69,18 @@ const (
 
 // Vulnerability scan event types (action events written unconditionally to audit_log).
 const (
-	EventSBOMUploaded         EventType = "sbom_uploaded"
-	EventScanRunFailed        EventType = "scan_run_failed"
-	EventRescanTriggered      EventType = "rescan_triggered"
-	EventIgnoreCreated        EventType = "ignore_created"
-	EventIgnoreRevoked        EventType = "ignore_revoked"
-	EventIgnoreExpired        EventType = "ignore_expired"
-	EventAIDraftCalled        EventType = "ai_draft_called"
-	EventAIDraftAccepted      EventType = "ai_draft_accepted"
-	EventAnomalyAcknowledged  EventType = "anomaly_acknowledged"
-	EventAPIKeyScopeChanged   EventType = "api_key_scope_changed"
-	EventSuperTokenUsed       EventType = "super_token_used"
-	EventRepoURLChanged       EventType = "repo_url_changed"
+	EventSBOMUploaded           EventType = "sbom_uploaded"
+	EventScanRunFailed          EventType = "scan_run_failed"
+	EventRescanTriggered        EventType = "rescan_triggered"
+	EventIgnoreCreated          EventType = "ignore_created"
+	EventIgnoreRevoked          EventType = "ignore_revoked"
+	EventIgnoreExpired          EventType = "ignore_expired"
+	EventAIDraftCalled          EventType = "ai_draft_called"
+	EventAIDraftAccepted        EventType = "ai_draft_accepted"
+	EventAnomalyAcknowledged    EventType = "anomaly_acknowledged"
+	EventAPIKeyScopeChanged     EventType = "api_key_scope_changed"
+	EventSuperTokenUsed         EventType = "super_token_used"
+	EventRepoURLChanged         EventType = "repo_url_changed"
 	EventSBOMIntegrityViolation EventType = "sbom_integrity_violation"
 
 	// EventAPIKeyRenamed records an API key edit that changed only the name; an edit
@@ -90,12 +103,22 @@ const (
 	// and an operator whose pipeline pages on scan_run_failed must not be paged by it.
 	// MetadataJSON shape: {"stuck_status":"running","age":"2160h0m0s"}
 	EventScanRunReaped EventType = "scan_run_reaped"
+
+	// EventVulnNotificationSent records one per-project e-mail about new CRITICAL findings
+	// from a scheduled rescan. Recipient addresses are deliberately not stored.
+	// MetadataJSON shape: {"recipient_count":2,"finding_count":3,"scan_run_ids":[41,42],
+	// "component_ids":[3,4]}
+	EventVulnNotificationSent EventType = "vuln_notification_sent"
+
+	// EventNotificationRecipientsChanged records an edit of a project's notification
+	// recipient list. MetadataJSON shape: {"added":1,"removed":0,"total":3}
+	EventNotificationRecipientsChanged EventType = "notification_recipients_changed"
 )
 
 // Vulnerability scan alert event types (consumed by the alerter; opt-in via Settings → Alerting).
 const (
-	EventScanNewCritical    EventType = "scan.new_critical"
-	EventScanNewHigh        EventType = "scan.new_high"
-	EventScanAnomaly        EventType = "scan.anomaly_detected"
-	EventScanIgnoreExpired  EventType = "ignore.expired"
+	EventScanNewCritical   EventType = "scan.new_critical"
+	EventScanNewHigh       EventType = "scan.new_high"
+	EventScanAnomaly       EventType = "scan.anomaly_detected"
+	EventScanIgnoreExpired EventType = "ignore.expired"
 )

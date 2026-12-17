@@ -374,7 +374,7 @@ func (a *RubyGemsAdapter) handleTyposquatPreScan(w http.ResponseWriter, r *http.
 	// override scope is name-based and a single row represents all versions).
 	artifactID := fmt.Sprintf("%s:%s:%s", string(scanner.EcosystemRubyGems), name, adapter.TyposquatPlaceholderVersion)
 
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	if a.policyEngine != nil {
@@ -560,24 +560,15 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
-			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
-				EventType:  model.EventBlocked,
-				ArtifactID: artifactID,
-				ClientIP:   r.RemoteAddr,
-				UserAgent:  r.UserAgent(),
-				Reason:     "quarantined (cached)",
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
-		// SHA256 integrity verification — FAIL-CLOSED.
-		if err := adapter.VerifyCacheIntegrity(a.db, artifactID, cachedPath); err != nil {
-			log.Error().Err(err).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
+		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
+		// a mismatch is re-checked under the artifact lock (#416).
+		var integrityErr error
+		if cachedPath, integrityErr = adapter.VerifyCacheHitIntegrity(ctx, a.db, a.cache, artifactID, cachedPath); integrityErr != nil {
+			log.Error().Err(integrityErr).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "integrity_violation",
 				Artifact: artifactID,
@@ -620,12 +611,8 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -642,6 +629,11 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		http.ServeFile(w, r, cachedPath)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 
@@ -711,6 +703,9 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 
 	// 6. Policy evaluation.
 	policyResult := a.policyEngine.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -727,8 +722,7 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -744,8 +738,7 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -761,8 +754,10 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+		if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+			log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("rubygems: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -773,12 +768,15 @@ func (a *RubyGemsAdapter) downloadScanServe(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 	}
 
 	// 8. Allow — cache artifact and serve.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
-	_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+	if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+		log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("rubygems: cache put failed; artifact will be re-fetched and re-scanned on next request")
+	}
+	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 		EventType:  model.EventServed,

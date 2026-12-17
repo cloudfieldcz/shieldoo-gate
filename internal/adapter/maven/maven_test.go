@@ -151,8 +151,10 @@ func TestMavenAdapter_ParsePath_InvalidCharacters(t *testing.T) {
 }
 
 func TestMavenAdapter_ArtifactID_Format(t *testing.T) {
-	id := mavenArtifactID("org.apache.commons", "commons-lang3", "3.14.0")
-	assert.Equal(t, "maven:org.apache.commons:commons-lang3:3.14.0", id)
+	p, err := parseMavenPath("org/apache/commons/commons-lang3/3.14.0/commons-lang3-3.14.0-sources.jar")
+	require.NoError(t, err)
+	assert.Equal(t, "maven:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar", mavenArtifactID("maven", p))
+	assert.Equal(t, "maven__corp:org.apache.commons:commons-lang3:3.14.0:commons-lang3-3.14.0-sources.jar", mavenArtifactID("maven__corp", p))
 }
 
 func TestMavenAdapter_Ecosystem_ReturnsMaven(t *testing.T) {

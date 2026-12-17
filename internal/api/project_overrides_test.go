@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -70,6 +71,64 @@ func TestCreateProjectOverride_Allow_PersistsAndAudits(t *testing.T) {
 		`SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND project_id = ?`,
 		string(model.EventOverrideCreated), projectID))
 	assert.Equal(t, 1, auditCount)
+}
+
+// assertCreatedOverrideIDMatchesRow posts a project override and checks the
+// response id is the real row id, also echoed in the OVERRIDE_CREATED audit
+// metadata.
+func assertCreatedOverrideIDMatchesRow(t *testing.T, srv *api.Server, db *config.GateDB, projectID int64) {
+	t.Helper()
+	body := map[string]string{
+		"ecosystem": "npm",
+		"name":      "id-check",
+		"scope":     "package",
+		"kind":      "deny",
+		"reason":    "id regression",
+	}
+	resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", projectID), body)
+	require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+
+	var got struct {
+		ID int64 `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &got))
+
+	var rowID int64
+	require.NoError(t, db.Get(&rowID,
+		`SELECT id FROM policy_overrides WHERE project_id = ? AND name = 'id-check' AND revoked = FALSE`, projectID))
+	require.NotZero(t, rowID)
+	assert.Equal(t, rowID, got.ID, "response id must be the inserted row id")
+
+	var meta string
+	require.NoError(t, db.Get(&meta,
+		`SELECT metadata_json FROM audit_log WHERE event_type = ? AND project_id = ? ORDER BY id DESC LIMIT 1`,
+		string(model.EventOverrideCreated), projectID))
+	assert.Contains(t, meta, fmt.Sprintf(`"override_id":%d`, rowID))
+}
+
+func TestCreateProjectOverride_SQLite_ReturnsRowID(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	assertCreatedOverrideIDMatchesRow(t, srv, db, seedProject(t, svc, "id-sqlite"))
+}
+
+// TestCreateProjectOverride_Postgres_ReturnsRowID runs against a real
+// PostgreSQL when SGW_TEST_POSTGRES_DSN is set (lib/pq does not support
+// LastInsertId, so the handler must use INSERT ... RETURNING id).
+func TestCreateProjectOverride_Postgres_ReturnsRowID(t *testing.T) {
+	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	db, err := config.InitDB(config.DatabaseConfig{Backend: "postgres", Postgres: config.PostgresConfig{DSN: dsn}})
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	srv := api.NewServer(db, nil, nil, nil)
+	svc, err := project.NewService(project.Config{Mode: project.ModeStrict}, db)
+	require.NoError(t, err)
+	t.Cleanup(svc.Stop)
+	srv.SetProjectService(svc)
+
+	assertCreatedOverrideIDMatchesRow(t, srv, db, seedProject(t, svc, fmt.Sprintf("id-pg-%d", time.Now().UnixNano())))
 }
 
 func TestCreateProjectOverride_VersionScopeRequiresVersion(t *testing.T) {
@@ -380,4 +439,73 @@ func doJSON(t *testing.T, srv *api.Server, method, path string, body any) *httpt
 	encoded, err := json.Marshal(body)
 	require.NoError(t, err)
 	return doRequest(t, srv, method, path, encoded)
+}
+
+func TestListProjectOverrides_AutoAddedFilter_ReturnsOnlyMigrationCopies(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	a := seedProject(t, svc, "acme")
+
+	resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", a),
+		map[string]string{"ecosystem": "npm", "name": "own-pkg", "scope": "package", "kind": "allow", "reason": "own"})
+	require.Equal(t, http.StatusCreated, resp.Code)
+	// A copy written by migration 041 (reason carries the marker).
+	_, err := db.Exec(
+		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
+		 VALUES ('npm', 'copied-pkg', '', 'package', ?, 'allow', ?, 'alice', ?, FALSE)`,
+		a, "manual release"+api.AutoAddedOverrideReasonMarker, time.Now().UTC())
+	require.NoError(t, err)
+
+	var got struct {
+		Items []map[string]any `json:"items"`
+	}
+	resp = doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides?auto_added=true", a), nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &got))
+	require.Len(t, got.Items, 1)
+	assert.Equal(t, "copied-pkg", got.Items[0]["name"])
+	assert.Equal(t, "alice", got.Items[0]["created_by"])
+
+	resp = doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides", a), nil)
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &got))
+	assert.Len(t, got.Items, 2, "no filter returns everything")
+}
+
+func TestListProjectOverrides_InvalidAutoAdded_Returns400(t *testing.T) {
+	srv, _, svc := newTestServerWithProjects(t)
+	a := seedProject(t, svc, "acme")
+
+	resp := doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides?auto_added=maybe", a), nil)
+	assert.Equal(t, http.StatusBadRequest, resp.Code)
+
+	resp = doRequest(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/overrides?auto_added=1", a), nil)
+	assert.Equal(t, http.StatusOK, resp.Code, "ParseBool forms are accepted")
+}
+
+// Refs #406: NuGet versions are case-insensitive; a version-scoped override
+// typed as `2.0.0-RC1` is stored in the canonical lowercase form the NuGet
+// adapter uses for artifact IDs. npm keeps the version as typed.
+func TestCreateProjectOverride_NuGetRCVersion_StoredCanonical(t *testing.T) {
+	srv, db, svc := newTestServerWithProjects(t)
+	projectID := seedProject(t, svc, "acme")
+
+	for _, eco := range []string{"nuget", "npm"} {
+		body := map[string]string{
+			"ecosystem": eco, "name": "Foo.Lib", "version": "2.0.0-RC1",
+			"scope": "version", "kind": "allow", "reason": "rc approved",
+		}
+		resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", projectID), body)
+		require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+	}
+	var nugetVersion, npmVersion string
+	require.NoError(t, db.Get(&nugetVersion, `SELECT version FROM policy_overrides WHERE ecosystem = 'nuget' AND project_id = ?`, projectID))
+	require.NoError(t, db.Get(&npmVersion, `SELECT version FROM policy_overrides WHERE ecosystem = 'npm' AND project_id = ?`, projectID))
+	assert.Equal(t, "2.0.0-rc1", nugetVersion)
+	assert.Equal(t, "2.0.0-RC1", npmVersion)
+
+	// The other casing is a duplicate of the same override.
+	resp := doJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/overrides", projectID), map[string]string{
+		"ecosystem": "nuget", "name": "foo.lib", "version": "2.0.0-rc1",
+		"scope": "version", "kind": "allow", "reason": "again",
+	})
+	assert.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
 }

@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"time"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
@@ -16,11 +17,9 @@ import (
 // Compile-time interface check.
 var _ cache.CacheStore = (*LocalCacheStore)(nil)
 
-// validNameRe matches safe artifact name components (no path traversal characters).
-var validNameRe = regexp.MustCompile(`^[a-zA-Z0-9._\-]+$`)
-
 // LocalCacheStore stores cached artifacts on the local filesystem.
-// Layout: {basePath}/{ecosystem}/{name}/{version}/{filename}
+// Layout: {basePath}/{seg1}/{seg2}/.../{segN}/artifact[.ext], one directory
+// per artifact ID segment, each encoded with encodeSegment (see encoding.go).
 type LocalCacheStore struct {
 	basePath  string
 	maxSizeGB int64
@@ -35,37 +34,31 @@ func NewLocalCacheStore(basePath string, maxSizeGB int64) (*LocalCacheStore, err
 	return &LocalCacheStore{basePath: basePath, maxSizeGB: maxSizeGB}, nil
 }
 
-// parseArtifactID splits "eco:name:version[:filename]" into its components.
-// filename is empty string for 3-segment IDs.
-func parseArtifactID(artifactID string) (eco, name, version, filename string, err error) {
-	parts := strings.SplitN(artifactID, ":", 4)
-	if len(parts) < 3 {
-		return "", "", "", "", fmt.Errorf("local cache: invalid artifact ID %q: expected eco:name:version[:filename]", artifactID)
+// artifactSegments splits an artifact ID into its key segments
+// (cache.ArtifactKeySegments) and maps every segment to its on-disk directory
+// name with encodeSegment. The result is injective and every element is a
+// single safe path element, so the joined path can never leave the cache root
+// or alias another ID's directory.
+func artifactSegments(artifactID string) ([]string, error) {
+	segments, err := cache.ArtifactKeySegments(artifactID)
+	if err != nil {
+		return nil, fmt.Errorf("local cache: %w", err)
 	}
-	if len(parts) == 4 {
-		return parts[0], parts[1], parts[2], parts[3], nil
+	encoded := make([]string, len(segments))
+	for i, seg := range segments {
+		enc, err := encodeSegment(seg)
+		if err != nil {
+			return nil, err
+		}
+		encoded[i] = enc
 	}
-	return parts[0], parts[1], parts[2], "", nil
+	return encoded, nil
 }
 
-// validateName returns an error if a name component is unsafe.
-func validateName(s string) error {
-	if strings.Contains(s, "..") || strings.ContainsAny(s, "/\\") {
-		return fmt.Errorf("local cache: invalid name component %q: contains path traversal", s)
-	}
-	if !validNameRe.MatchString(s) {
-		return fmt.Errorf("local cache: invalid name component %q: does not match allowed characters", s)
-	}
-	return nil
-}
-
-// artifactDir returns the directory path for the given eco/name/version[/filename].
-// When filename is non-empty, it adds an extra directory level for platform variants.
-func (s *LocalCacheStore) artifactDir(eco, name, version, filename string) string {
-	if filename != "" {
-		return filepath.Join(s.basePath, eco, name, version, filename)
-	}
-	return filepath.Join(s.basePath, eco, name, version)
+// artifactDir returns the directory holding the artifact's file: one
+// directory level per ID segment (eco/name/version[/filename...]).
+func (s *LocalCacheStore) artifactDir(segments []string) string {
+	return filepath.Join(append([]string{s.basePath}, segments...)...)
 }
 
 // copyFile atomically copies src to dst via a temp file then rename.
@@ -105,26 +98,17 @@ func copyFile(src, dst string) error {
 // Get returns the local filesystem path of a cached artifact.
 // It returns cache.ErrNotFound if no file exists for the given artifactID.
 //
-// SECURITY: validates every name component against validateName before joining
+// SECURITY: encodes every name component with encodeSegment before joining
 // into a filesystem path. Put already does this; doing it here too prevents a
 // caller that read an artifact ID from the database (e.g. backfill loops) from
 // smuggling traversal sequences if a future writer ever forgets to validate.
 func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, error) {
-	eco, name, version, filename, err := parseArtifactID(artifactID)
+	segments, err := artifactSegments(artifactID)
 	if err != nil {
 		return "", err
 	}
-	components := []string{eco, name, version}
-	if filename != "" {
-		components = append(components, filename)
-	}
-	for _, component := range components {
-		if err := validateName(component); err != nil {
-			return "", err
-		}
-	}
 
-	dir := s.artifactDir(eco, name, version, filename)
+	dir := s.artifactDir(segments)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -133,73 +117,170 @@ func (s *LocalCacheStore) Get(_ context.Context, artifactID string) (string, err
 		return "", fmt.Errorf("local cache: reading directory %s: %w", dir, err)
 	}
 
+	// The artifact's file is "artifact[.ext]" (see finalName). Directories
+	// written before #413 hold one file with a random temp basename; a single
+	// such file is still served. Anything ambiguous (several candidates) is a
+	// miss, so the adapter re-fetches and Put leaves exactly one file.
+	var canonical, legacy []string
 	for _, e := range entries {
-		if !e.IsDir() {
-			return filepath.Join(dir, e.Name()), nil
+		if e.IsDir() || isTempName(e.Name()) {
+			continue
 		}
+		if isFinalName(e.Name()) {
+			canonical = append(canonical, e.Name())
+		} else {
+			legacy = append(legacy, e.Name())
+		}
+	}
+	switch {
+	case len(canonical) == 1:
+		return filepath.Join(dir, canonical[0]), nil
+	case len(canonical) == 0 && len(legacy) == 1:
+		return filepath.Join(dir, legacy[0]), nil
 	}
 	return "", cache.ErrNotFound
 }
 
-// Put copies localPath into the cache at the appropriate layout path.
-// All name components are validated to prevent path traversal attacks.
-func (s *LocalCacheStore) Put(_ context.Context, artifact scanner.Artifact, localPath string) error {
-	eco := string(artifact.Ecosystem)
-	name := artifact.Name
-	version := artifact.Version
+// finalBase is the deterministic file name of a cached artifact inside its
+// ID directory. Re-putting an ID renames over the same name atomically.
+const finalBase = "artifact"
 
-	_, _, _, filenameFromID, err := parseArtifactID(artifact.ID)
+// finalName returns finalBase plus the extension of the source file (kept so
+// http.ServeFile picks the same Content-Type as before). Extensions outside
+// [a-z0-9]{1,16} are dropped.
+func finalName(localPath string) string {
+	ext := filepath.Ext(localPath)
+	if len(ext) < 2 || len(ext) > 17 {
+		return finalBase
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return finalBase
+		}
+	}
+	return finalBase + ext
+}
+
+// isFinalName reports whether name is a name finalName can produce.
+func isFinalName(name string) bool {
+	return name == finalBase || strings.HasPrefix(name, finalBase+".")
+}
+
+// isTempName reports whether a directory entry is a temp file (".tmp-" from
+// copyFile, ".blob-tmp-" from PutBlob). Final names never start with '.', so
+// Get, List and the cleanup in Put never touch a file that is still being
+// written or was orphaned by a crash (#413).
+func isTempName(name string) bool {
+	return strings.HasPrefix(name, ".")
+}
+
+// RemoveStaleTemps deletes temp files (".tmp-*", ".blob-tmp-*") under the cache root
+// whose modification time is older than maxAge, left behind by a crash
+// mid-write. Fresh temp files belong to writes in progress and are kept. It
+// returns the number of files removed.
+func (s *LocalCacheStore) RemoveStaleTemps(maxAge time.Duration) (int, error) {
+	cutoff := time.Now().Add(-maxAge)
+	removed := 0
+	err := filepath.WalkDir(s.basePath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() || !(strings.HasPrefix(d.Name(), ".tmp-") || strings.HasPrefix(d.Name(), ".blob-tmp-")) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil // vanished meanwhile (rename finished)
+		}
+		if info.ModTime().Before(cutoff) {
+			if err := os.Remove(path); err == nil {
+				removed++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return removed, fmt.Errorf("local cache: removing stale temp files: %w", err)
+	}
+	return removed, nil
+}
+
+// Put copies localPath into the cache at the appropriate layout path.
+// All name components are encoded (encodeSegment) to prevent path traversal.
+//
+// Every path segment comes from artifact.ID, parsed exactly as Get, Delete and
+// List parse it; artifact.Name and artifact.Version are ignored. A Maven ID is
+// maven[__<index>]:group:artifact:version with Name "group:artifact", so
+// building the path from Name stored Maven where Get never looked (#402).
+func (s *LocalCacheStore) Put(_ context.Context, artifact scanner.Artifact, localPath string) error {
+	segments, err := artifactSegments(artifact.ID)
 	if err != nil {
 		return err
 	}
 
-	components := []string{eco, name, version}
-	if filenameFromID != "" {
-		components = append(components, filenameFromID)
+	dir := s.artifactDir(segments)
+	name := finalName(localPath)
+	if err := copyFile(localPath, filepath.Join(dir, name)); err != nil {
+		return err
 	}
-	for _, component := range components {
-		if err := validateName(component); err != nil {
-			return err
+
+	// Remove every other regular file of this ID: legacy random-named files
+	// and a final file with another extension. Temp files of concurrent
+	// writes and subdirectories of longer IDs are left alone.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("local cache: reading directory %s: %w", dir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || isTempName(e.Name()) || e.Name() == name {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("local cache: removing stale file %s: %w", filepath.Join(dir, e.Name()), err)
 		}
 	}
-
-	dir := s.artifactDir(eco, name, version, filenameFromID)
-	filename := filepath.Base(localPath)
-	if filename == "." || filename == "" {
-		filename = name + "-" + version
-	}
-
-	dst := filepath.Join(dir, filename)
-	return copyFile(localPath, dst)
+	return nil
 }
 
-// Delete removes the artifact directory and all its contents.
-// For 4-segment IDs, only the filename subdirectory is removed, not the entire version directory.
+// Delete removes the artifact's own files. Directories of longer IDs nested
+// under the artifact's directory (per-file IDs under a name:version ID) are
+// left alone.
 //
-// SECURITY: validates every name component against validateName before joining
+// SECURITY: encodes every name component with encodeSegment before joining
 // into a filesystem path, mirroring Get/Put. The current caller resolves the ID
 // from the artifacts table (already validated at Put time), but re-validating
 // here keeps RemoveAll from becoming a traversal sink if a future caller ever
 // passes an unvalidated ID.
 func (s *LocalCacheStore) Delete(_ context.Context, artifactID string) error {
-	eco, name, version, filename, err := parseArtifactID(artifactID)
+	segments, err := artifactSegments(artifactID)
 	if err != nil {
 		return err
 	}
-	components := []string{eco, name, version}
-	if filename != "" {
-		components = append(components, filename)
+
+	// Remove only the artifact's own files. Subdirectories belong to longer
+	// IDs that extend this one (a per-file Maven or PyPI ID under a GAV /
+	// name:version ID) and must survive.
+	dir := s.artifactDir(segments)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("local cache: reading directory %s: %w", dir, err)
 	}
-	for _, component := range components {
-		if err := validateName(component); err != nil {
-			return err
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("local cache: removing %s: %w", filepath.Join(dir, e.Name()), err)
 		}
 	}
-
-	dir := s.artifactDir(eco, name, version, filename)
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("local cache: removing %s: %w", dir, err)
-	}
+	_ = os.Remove(dir) // succeeds only when empty
 	return nil
 }
 
@@ -212,7 +293,7 @@ func (s *LocalCacheStore) List(_ context.Context, filter cache.CacheFilter) ([]s
 		if err != nil {
 			return err
 		}
-		if info.IsDir() {
+		if info.IsDir() || isTempName(info.Name()) {
 			return nil
 		}
 
@@ -221,27 +302,31 @@ func (s *LocalCacheStore) List(_ context.Context, filter cache.CacheFilter) ([]s
 			return err
 		}
 
+		// <seg1>/.../<segN>/<file>: decode every directory name back to
+		// its ID segment. Names encodeSegment cannot produce (blob store
+		// paths, directories of the pre-#413 layout with uppercase letters)
+		// are skipped.
 		parts := strings.Split(filepath.ToSlash(rel), "/")
-		if len(parts) < 3 {
+		if len(parts) < 4 {
 			return nil
 		}
-		eco, name := parts[0], parts[1]
+		segs := make([]string, len(parts)-1)
+		for i, p := range parts[:len(parts)-1] {
+			dec, ok := decodeSegment(p)
+			if !ok {
+				return nil
+			}
+			segs[i] = dec
+		}
 
-		if filter.Ecosystem != "" && filter.Ecosystem != eco {
+		if filter.Ecosystem != "" && filter.Ecosystem != segs[0] {
 			return nil
 		}
-		if filter.Name != "" && filter.Name != name {
+		if filter.Name != "" && filter.Name != segs[1] {
 			return nil
 		}
 
-		var id string
-		if len(parts) >= 5 {
-			// 4-segment layout: eco/name/version/filename/cachefile
-			id = eco + ":" + name + ":" + parts[2] + ":" + parts[3]
-		} else {
-			// 3-segment layout: eco/name/version/cachefile
-			id = eco + ":" + name + ":" + parts[2]
-		}
+		id := strings.Join(segs, ":")
 
 		if !seen[id] {
 			seen[id] = true

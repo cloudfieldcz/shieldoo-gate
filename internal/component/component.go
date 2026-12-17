@@ -142,6 +142,12 @@ var (
 	// caller has nothing to do differently. Splitting them would add a sentinel that no
 	// call site could act on.
 	ErrScanRunTerminal = errors.New("component: scan run no longer open")
+	// ErrReplaySuperseded is returned by ScanService.Replay and
+	// Store.CreateReplayScanRun when the replayed run is no longer the
+	// component's newest scan: last_scan_id moved, or another run is pending,
+	// running, or finished above it. Replaying the old SBOM would publish it
+	// over the newer one, so no run is created (#423).
+	ErrReplaySuperseded = errors.New("component: replay superseded by a newer scan")
 )
 
 // componentNameRegex mirrors NormalizeLabel from the project package, slightly extended
@@ -229,6 +235,12 @@ type ScanService interface {
 	// order, so id-based cursors are stable across calls.
 	ListByComponent(ctx context.Context, componentID int64, cursor int64, limit int) ([]*ScanRun, error)
 	GetSBOM(ctx context.Context, runID int64) (data []byte, err error)
+	// Replay re-submits the SBOM of sourceRunID (SHA-256 re-verified on read) as a
+	// new pending run of componentID. The run is created only while sourceRunID
+	// is still the component's last_scan_id and no other run is pending, running
+	// or done above it, checked under the component row lock; otherwise it
+	// returns ErrReplaySuperseded and creates nothing.
+	Replay(ctx context.Context, componentID, sourceRunID int64, trigger, byEmail string) (*ScanRun, error)
 	Findings(ctx context.Context, runID int64) ([]*ScanFinding, error)
 }
 
@@ -240,6 +252,10 @@ type IgnoreService interface {
 	Get(ctx context.Context, id int64) (*Ignore, error)
 	ListActive(ctx context.Context, componentID int64) ([]*Ignore, error)
 	ListExpired(ctx context.Context, now time.Time) ([]*Ignore, error)
+	// ExpireDue revokes every ignore whose expires_at is at or before now, clears its
+	// suppression on the component's latest done run and writes one ignore_expired
+	// audit row per revoked ignore. Returns how many ignores it revoked.
+	ExpireDue(ctx context.Context, now time.Time) (int, error)
 	// ListRecentRevoked returns ignores revoked within the last `since` duration
 	// for the given component. Used by the UI to render an "expired ignores" pane
 	// where each row offers a Restore action that re-creates the ignore.

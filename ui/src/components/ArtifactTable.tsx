@@ -14,6 +14,12 @@ interface ArtifactTableProps {
 // licenses. Showing them all inline blows up row height and hides every other
 // row off-screen. Cap at MAX_VISIBLE_LICENSES with a "+N" tooltip overflow.
 const MAX_VISIBLE_LICENSES = 4
+// Same overflow treatment for components (one artifact can sit in many).
+const MAX_VISIBLE_COMPONENTS = 3
+
+function componentLabel(c: { project_label: string; name: string; display_name?: string }): string {
+  return `${c.project_label}/${c.display_name || c.name}`
+}
 
 function formatVersion(version: string): string {
   if (version === '*') return ''
@@ -34,7 +40,7 @@ export default function ArtifactTable({ artifacts, onRowClick, selectedId }: Art
       <table className="min-w-full divide-y divide-gray-200">
         <thead className="bg-gray-50">
           <tr>
-            {['Ecosystem', 'Name', 'Version', 'Licenses', 'Status', 'Size', 'Cached At'].map((col) => (
+            {['Ecosystem', 'Name', 'Version', 'Licenses', 'Components', 'Status', 'Size', 'Cached At'].map((col) => (
               <th
                 key={col}
                 className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider"
@@ -90,6 +96,31 @@ export default function ArtifactTable({ artifacts, onRowClick, selectedId }: Art
                         title={a.licenses.slice(MAX_VISIBLE_LICENSES).join(', ')}
                       >
                         +{a.licenses.length - MAX_VISIBLE_LICENSES}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-xs text-gray-300">—</span>
+                )}
+              </td>
+              <td className="px-4 py-3 text-sm">
+                {a.components?.length ? (
+                  <div className="flex flex-wrap gap-1 items-center">
+                    {a.components.slice(0, MAX_VISIBLE_COMPONENTS).map((c) => (
+                      <span
+                        key={c.id}
+                        className="inline-block max-w-[12rem] truncate px-1.5 py-0.5 rounded text-xs font-mono bg-violet-50 text-violet-700 border border-violet-200"
+                        title={componentLabel(c)}
+                      >
+                        {componentLabel(c)}
+                      </span>
+                    ))}
+                    {a.components.length > MAX_VISIBLE_COMPONENTS && (
+                      <span
+                        className="inline-block px-1.5 py-0.5 rounded text-xs font-mono bg-gray-100 text-gray-600 border border-gray-200 cursor-help"
+                        title={a.components.slice(MAX_VISIBLE_COMPONENTS).map(componentLabel).join(', ')}
+                      >
+                        +{a.components.length - MAX_VISIBLE_COMPONENTS}
                       </span>
                     )}
                   </div>

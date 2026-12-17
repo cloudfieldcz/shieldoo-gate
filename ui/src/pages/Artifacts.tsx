@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { artifactsApi } from '../api/client'
+import { vulnApi } from '../api/vulnerabilities'
 import type { ArtifactWithStatus } from '../api/types'
 import ArtifactTable from '../components/ArtifactTable'
 import ArtifactDetailPanel from '../components/ArtifactDetailPanel'
@@ -10,6 +11,9 @@ import { ECOSYSTEMS } from '../constants/ecosystems'
 const STATUSES = ['', 'CLEAN', 'SUSPICIOUS', 'QUARANTINED', 'PENDING_SCAN']
 const PER_PAGE = 20
 
+/** Max components loaded for the Component filter. */
+const COMPONENT_FILTER_LIMIT = 500
+
 export default function Artifacts() {
   const [searchParams] = useSearchParams()
   const [page, setPage] = useState(1)
@@ -17,6 +21,7 @@ export default function Artifacts() {
   const [status, setStatus] = useState('')
   const [name, setName] = useState(searchParams.get('name') ?? '')
   const [version, setVersion] = useState(searchParams.get('version') ?? '')
+  const [componentId, setComponentId] = useState(searchParams.get('component_id') ?? '')
   const [debouncedName, setDebouncedName] = useState(searchParams.get('name') ?? '')
   const [debouncedVersion, setDebouncedVersion] = useState(searchParams.get('version') ?? '')
   const [selected, setSelected] = useState<ArtifactWithStatus | null>(null)
@@ -37,13 +42,37 @@ export default function Artifacts() {
   useEffect(() => {
     setPage(1)
     setSelected(null)
-  }, [ecosystem, status, debouncedName, debouncedVersion])
+  }, [ecosystem, status, debouncedName, debouncedVersion, componentId])
 
   const listQuery = useQuery({
-    queryKey: ['artifacts', page, ecosystem, status, debouncedName, debouncedVersion],
-    queryFn: () => artifactsApi.list(page, PER_PAGE, ecosystem || undefined, status || undefined, debouncedName || undefined, debouncedVersion || undefined),
+    queryKey: ['artifacts', page, ecosystem, status, debouncedName, debouncedVersion, componentId],
+    queryFn: () =>
+      artifactsApi.list(
+        page,
+        PER_PAGE,
+        ecosystem || undefined,
+        status || undefined,
+        debouncedName || undefined,
+        debouncedVersion || undefined,
+        componentId ? Number(componentId) : undefined,
+      ),
     retry: 1,
   })
+
+  // Filter options. Vuln scan may be disabled (endpoint missing) — then the
+  // filter is simply not rendered.
+  const componentsQuery = useQuery({
+    queryKey: ['artifact-filter-components'],
+    queryFn: () => vulnApi.list({ limit: COMPONENT_FILTER_LIMIT }),
+    retry: false,
+    staleTime: 60_000,
+  })
+  // The API returns at most COMPONENT_FILTER_LIMIT rows; a full page means
+  // the dropdown may be missing components, so say so.
+  const componentsTruncated = (componentsQuery.data?.items.length ?? 0) >= COMPONENT_FILTER_LIMIT
+  const componentOptions = (componentsQuery.data?.items ?? []).filter((c) => c.enabled).sort((a, b) =>
+    `${a.project_label}/${a.name}`.localeCompare(`${b.project_label}/${b.name}`),
+  )
 
   const artifacts = listQuery.data?.data ?? []
   const total = listQuery.data?.total ?? 0
@@ -82,6 +111,27 @@ export default function Artifacts() {
             <option key={s} value={s}>{s}</option>
           ))}
         </select>
+
+        {(componentOptions.length > 0 || componentId) && (
+          <select
+            aria-label="Component"
+            className="border border-gray-300 rounded-md px-3 py-1.5 text-sm text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 max-w-xs"
+            value={componentId}
+            onChange={(e) => setComponentId(e.target.value)}
+          >
+            <option value="">All Components</option>
+            {componentOptions.map((c) => (
+              <option key={c.id} value={String(c.id)}>
+                {c.project_label}/{c.display_name || c.name}
+              </option>
+            ))}
+          </select>
+        )}
+        {componentsTruncated && (
+          <span className="text-xs text-amber-700" data-testid="component-filter-truncated">
+            Component list is truncated to the first {COMPONENT_FILTER_LIMIT} components.
+          </span>
+        )}
 
         <input
           type="text"

@@ -1,6 +1,8 @@
 package docker
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -54,6 +56,33 @@ func GetRepository(db *config.GateDB, registry, name string) (*DockerRepository,
 		return nil, err // includes sql.ErrNoRows verbatim for the caller to classify
 	}
 	return &repo, nil
+}
+
+// GetKnownInternalRepository returns the internal repository for name only
+// when it holds content: at least one tag (docker_tags), upload
+// (docker_blob_uploads) or blob ref (docker_blob_refs). A known internal
+// repository is answered from the internal store and never falls through to
+// the upstream registry. An internal row without content (gates before #414
+// created one on every manifest GET of a push-allowed name such as
+// bitnami/redis) is not known: it returns sql.ErrNoRows, so the name keeps
+// resolving upstream.
+func GetKnownInternalRepository(ctx context.Context, db *config.GateDB, name string) (*DockerRepository, error) {
+	repo, err := GetRepository(db, "", name)
+	if err != nil {
+		return nil, err
+	}
+	var has int
+	if err := db.GetContext(ctx, &has, db.Rebind(`SELECT CASE WHEN
+		    EXISTS (SELECT 1 FROM docker_tags WHERE repo_id = ?)
+		 OR EXISTS (SELECT 1 FROM docker_blob_uploads WHERE repo_id = ?)
+		 OR EXISTS (SELECT 1 FROM docker_blob_refs WHERE repo_id = ?)
+		THEN 1 ELSE 0 END`), repo.ID, repo.ID, repo.ID); err != nil {
+		return nil, fmt.Errorf("docker: checking content of repository %d: %w", repo.ID, err)
+	}
+	if has == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return repo, nil
 }
 
 // GetRepositoryByID returns a single repository by its ID.

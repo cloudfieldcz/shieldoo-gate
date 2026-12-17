@@ -577,7 +577,7 @@ func TestDockerAdapter_TagsList_TyposquatName_Returns403BeforeUpstream(t *testin
 	var count int
 	require.NoError(t, db.QueryRow(
 		`SELECT COUNT(*) FROM audit_log WHERE event_type = 'BLOCKED' AND artifact_id = ?`,
-		"docker:docker_io_library_nginxx:*").Scan(&count))
+		"docker:_pull_docker.io_slibrary_snginxx:*").Scan(&count))
 	assert.Equal(t, 1, count, "a blocked tag listing is audited like a blocked pull")
 }
 

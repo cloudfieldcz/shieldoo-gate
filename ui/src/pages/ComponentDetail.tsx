@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Pencil } from 'lucide-react'
+import { Pencil, AlertTriangle } from 'lucide-react'
 import { vulnApi, aiApi, type ScanFinding, type Ignore, type Component, type ScanRun } from '../api/vulnerabilities'
 import SeverityChip from '../components/vuln/SeverityChip'
 import { severityRank } from '../components/vuln/severity'
@@ -11,6 +11,7 @@ import ScannerPill from '../components/vuln/ScannerPill'
 import IgnoreModal from '../components/vuln/IgnoreModal'
 import IntegrationGuide from '../components/vuln/IntegrationGuide'
 import ComponentEditModal from '../components/vuln/ComponentEditModal'
+import { extractError } from '../components/apikeys/errors'
 
 type Tab = 'active' | 'ignored' | 'history' | 'integration'
 
@@ -22,6 +23,7 @@ export default function ComponentDetail() {
   const [modalFinding, setModalFinding] = useState<ScanFinding | null>(null)
   const [restoreFromIgnore, setRestoreFromIgnore] = useState<Ignore | null>(null)
   const [editOpen, setEditOpen] = useState(false)
+  const [rescanError, setRescanError] = useState('')
 
   const { data: comp } = useQuery({
     queryKey: ['vuln', 'component', componentID],
@@ -32,6 +34,8 @@ export default function ComponentDetail() {
     queryKey: ['vuln', 'component', componentID, 'scans'],
     queryFn: () => vulnApi.scans(componentID),
     enabled: Number.isFinite(componentID),
+    // Poll while the newest run is in flight so "Rescan now" re-enables when it ends.
+    refetchInterval: (query) => (isInFlight(query.state.data?.[0]) ? 5000 : false),
   })
   const lastScanID = scans[0]?.id
   const { data: findings = [] } = useQuery({
@@ -54,8 +58,16 @@ export default function ComponentDetail() {
 
   const rescanMutation = useMutation({
     mutationFn: () => vulnApi.rescan(componentID),
+    onMutate: () => setRescanError(''),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['vuln', 'component', componentID] }),
+    // 409: a scan is in flight or a newer SBOM was scanned (#423); the server
+    // message says which and what to do. Other errors show the server text too.
+    onError: (e) => {
+      setRescanError(extractError(e, 'Rescan failed.'))
+      queryClient.invalidateQueries({ queryKey: ['vuln', 'component', componentID] })
+    },
   })
+  const scanInFlight = isInFlight(scans[0])
   const revokeMutation = useMutation({
     mutationFn: (ig: Ignore) => vulnApi.revokeIgnore(componentID, ig.id),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['vuln', 'component', componentID, 'ignores'] }),
@@ -100,13 +112,20 @@ export default function ComponentDetail() {
             </button>
             <button
               onClick={() => rescanMutation.mutate()}
-              disabled={rescanMutation.isPending}
+              disabled={rescanMutation.isPending || scanInFlight}
+              title={scanInFlight ? 'A scan of this component is in progress' : undefined}
               className="px-3 py-1.5 text-sm bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
             >
-              {rescanMutation.isPending ? 'Rescanning…' : 'Rescan now'}
+              {rescanMutation.isPending || scanInFlight ? 'Rescanning…' : 'Rescan now'}
             </button>
           </div>
         </div>
+        {rescanError && (
+          <div role="alert" className="mt-3 flex items-start gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">
+            <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+            <span>{rescanError}</span>
+          </div>
+        )}
         {(comp.description || comp.repo_url) && (
           <div className="mt-3 text-xs text-gray-600 space-y-0.5">
             {comp.description && <div>{comp.description}</div>}
@@ -417,4 +436,8 @@ function ScanHistoryTable({ scans }: { scans: ScanRun[] }) {
       </table>
     </div>
   )
+}
+
+function isInFlight(run: ScanRun | undefined): boolean {
+  return run?.status === 'pending' || run?.status === 'running'
 }

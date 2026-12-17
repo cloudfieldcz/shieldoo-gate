@@ -76,7 +76,7 @@ func NewDockerAdapter(
 	}
 	if cfg.Push.Enabled {
 		a.blobStore = NewBlobStore(blobBackend, "docker-push")
-		a.pushHandler = newPushHandler(a.blobStore)
+		a.pushHandler = newPushHandler(a.blobStore, db)
 	}
 	a.router = a.buildRouter()
 	return a
@@ -105,7 +105,7 @@ func NewDockerAdapterWithPush(
 		blobStore:  blobStore,
 	}
 	if cfg.Push.Enabled && blobStore != nil {
-		a.pushHandler = newPushHandler(blobStore)
+		a.pushHandler = newPushHandler(blobStore, db)
 	}
 	a.router = a.buildRouter()
 	return a
@@ -260,10 +260,8 @@ func (a *DockerAdapter) handleV2Wildcard(w http.ResponseWriter, r *http.Request)
 // Parses paths for blob uploads and manifest puts.
 func (a *DockerAdapter) handleV2WildcardWrite(w http.ResponseWriter, r *http.Request) {
 	if a.pushHandler == nil || !a.cfg.Push.Enabled {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:  "push disabled",
-			Reason: "push support is not enabled on this proxy",
-		})
+		writeRegistryError(w, http.StatusForbidden, "DENIED", "requested access to the resource is denied",
+			"push is not enabled on this proxy")
 		return
 	}
 
@@ -283,10 +281,7 @@ func (a *DockerAdapter) handleV2WildcardWrite(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if !a.resolver.IsPushAllowed(name) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:  "push not allowed",
-				Reason: fmt.Sprintf("push to upstream namespace %q is forbidden", name),
-			})
+			writePushDenied(w, name)
 			return
 		}
 
@@ -320,10 +315,7 @@ func (a *DockerAdapter) handleV2WildcardWrite(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if !a.resolver.IsPushAllowed(name) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:  "push not allowed",
-				Reason: fmt.Sprintf("push to upstream namespace %q is forbidden", name),
-			})
+			writePushDenied(w, name)
 			return
 		}
 		a.handleManifestPut(w, r, name, ref)
@@ -381,17 +373,6 @@ func (a *DockerAdapter) handleV2WildcardHead(w http.ResponseWriter, r *http.Requ
 	blobsIdx := strings.LastIndex(wildcardPath, "/blobs/")
 	if blobsIdx > 0 {
 		digest := wildcardPath[blobsIdx+len("/blobs/"):]
-
-		// Check if this is a push blob (internal namespace) with a push handler.
-		if a.pushHandler != nil && a.cfg.Push.Enabled {
-			name := wildcardPath[:blobsIdx]
-			if a.resolver.IsPushAllowed(name) {
-				a.pushHandler.handleBlobHead(w, r, digest)
-				return
-			}
-		}
-
-		// Fall through to upstream proxy for pull-through HEAD.
 		name := wildcardPath[:blobsIdx]
 		if err := validateDockerName(name); err != nil {
 			adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{
@@ -400,6 +381,15 @@ func (a *DockerAdapter) handleV2WildcardHead(w http.ResponseWriter, r *http.Requ
 			})
 			return
 		}
+
+		// A push-allowed name answers from the internal store, scoped to the
+		// repository (handleBlobHead).
+		if a.pushHandler != nil && a.cfg.Push.Enabled && a.resolver.IsPushAllowed(name) {
+			a.pushHandler.handleBlobHead(w, r, name, digest)
+			return
+		}
+
+		// Fall through to upstream proxy for pull-through HEAD.
 		registry, imagePath, upstreamURL, err := a.resolver.Resolve(name)
 		if err != nil {
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
@@ -430,8 +420,46 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 	// Compute digest.
 	h := sha256.Sum256(body)
 	manifestDigest := "sha256:" + hex.EncodeToString(h[:])
+	// A PUT by digest must carry exactly that content.
+	if looksLikeManifestDigest(ref) && ref != manifestDigest {
+		writeRegistryError(w, http.StatusBadRequest, "DIGEST_INVALID", "provided digest did not match uploaded content", manifestDigest)
+		return
+	}
 
-	// Ensure repository exists.
+	// Every referenced blob (config, layers, child manifests) must have been
+	// uploaded to this repository. The blob store is global, so without this a
+	// manifest could mount another repository's layer by digest (#414). The
+	// repository row is created only once the manifest passes this check, so a
+	// rejected PUT leaves no content-less internal row behind.
+	refDigests := parseManifestBlobDigests(body)
+	if len(refDigests) > MaxManifestBlobRefs {
+		writeRegistryError(w, http.StatusBadRequest, "MANIFEST_INVALID", "manifest invalid",
+			fmt.Sprintf("%v: %d > %d", ErrTooManyBlobRefs, len(refDigests), MaxManifestBlobRefs))
+		return
+	}
+	if len(refDigests) > 0 {
+		var missing []string
+		existing, err := GetRepository(a.db, "", name)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			missing = refDigests
+		case err != nil:
+			log.Error().Err(err).Str("name", name).Msg("docker push: repo lookup failed")
+			http.Error(w, "internal error", http.StatusServiceUnavailable)
+			return
+		default:
+			missing, err = MissingRepoBlobs(r.Context(), a.db, existing.ID, refDigests)
+			if err != nil {
+				log.Error().Err(err).Str("name", name).Msg("docker push: failed to check referenced blobs")
+				http.Error(w, "internal error", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if len(missing) > 0 {
+			writeRegistryError(w, http.StatusBadRequest, "MANIFEST_BLOB_UNKNOWN", "blob unknown to registry", missing[0])
+			return
+		}
+	}
 	repo, err := EnsureRepository(a.db, "", name, true)
 	if err != nil {
 		log.Error().Err(err).Str("name", name).Msg("docker push: failed to ensure repository")
@@ -446,6 +474,12 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 	if err := a.pushHandler.blobStore.Put(mctx, manifestDigest, body); err != nil {
 		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker push: failed to store manifest blob")
 		http.Error(w, "failed to store manifest", http.StatusInternalServerError)
+		return
+	}
+	// A manifest list may reference this manifest as a child.
+	if err := RecordBlobUpload(mctx, a.db, repo.ID, manifestDigest); err != nil {
+		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker push: failed to record manifest upload")
+		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
@@ -484,6 +518,9 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 
 	// Policy evaluation.
 	policyResult := a.policyEng.EvaluateReport(pctx, scanArtifact, scanReport)
+	// The stored status comes from the shared verdict, never from an override (ADR-023).
+	pushStatus, pushReason, pushAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "push", r.RemoteAddr, r.UserAgent())
 	}
@@ -503,8 +540,7 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
 		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "blocked",
 			Artifact: artifactID,
@@ -519,8 +555,7 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		})
 		return
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, pushStatus, pushReason, pushAt, scanResults)
 		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "quarantined",
 			Artifact: artifactID,
@@ -536,7 +571,11 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusClean, "", nil, scanResults)
+		if err := a.commitPushedManifest(repo.ID, ref, artifactID, manifestDigest, body, scanArtifact, pushStatus, pushReason, pushAt, scanResults); err != nil {
+			log.Error().Err(err).Str("artifact", artifactID).Msg("docker push: failed to commit manifest")
+			http.Error(w, "failed to record manifest", http.StatusInternalServerError)
+			return
+		}
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -544,8 +583,6 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 			UserAgent:  r.UserAgent(),
 			Reason:     policyResult.Reason,
 		})
-		_ = UpsertTag(a.db, repo.ID, ref, manifestDigest, artifactID)
-		a.recordManifestBlobRefs(repo.ID, artifactID, manifestDigest, body)
 
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
 		w.Header().Set("Docker-Content-Digest", manifestDigest)
@@ -554,14 +591,88 @@ func (a *DockerAdapter) handleManifestPut(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Allow — persist artifact as clean and create/update tag.
-	_ = a.persistArtifact(artifactID, scanArtifact, hex.EncodeToString(h[:]), body, model.StatusClean, "", nil, scanResults)
-	_ = UpsertTag(a.db, repo.ID, ref, manifestDigest, artifactID)
-	a.recordManifestBlobRefs(repo.ID, artifactID, manifestDigest, body)
+	// Allow — record refs, status and tag (commitPushedManifest).
+	if err := a.commitPushedManifest(repo.ID, ref, artifactID, manifestDigest, body, scanArtifact, pushStatus, pushReason, pushAt, scanResults); err != nil {
+		log.Error().Err(err).Str("artifact", artifactID).Msg("docker push: failed to commit manifest")
+		http.Error(w, "failed to record manifest", http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Docker-Content-Digest", manifestDigest)
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/manifests/%s", name, ref))
 	w.WriteHeader(http.StatusCreated)
+}
+
+// commitPushedManifest records an allowed pushed manifest: its layer refs, its
+// tag, and its artifact + shared status. Any failure aborts the push (the
+// caller answers 500) and every intermediate state fails closed:
+//   - A clean shared status on an existing artifact id (tag move, re-push):
+//     refs, then tag, then status. Until the status is
+//     written, the new manifest and its layers sit under the previous status
+//     of the tag's artifact id; when that was blocking, they stay blocked. The
+//     old manifest's layers leave the ref set, and the tag leaves the old
+//     manifest, before the status can turn clean (#414). A new artifact id
+//     (new tag) has no previous status: refs, status, tag.
+//   - A non-clean shared status (served to the pushing project through an
+//     ALLOW override): status, then refs, then tag, so neither the new refs
+//     nor the tag ever sit under a previous clean status.
+//
+// A failed tag move leaves the tag on the old manifest.
+func (a *DockerAdapter) commitPushedManifest(repoID int64, ref, artifactID, manifestDigest string, body []byte, sa scanner.Artifact, status model.Status, reason string, at *time.Time, scanResults []scanner.ScanResult) error {
+	refs := append(parseManifestBlobDigests(body), manifestDigest)
+	persist := func() error {
+		return a.persistArtifact(artifactID, sa, sa.SHA256, body, status, reason, at, scanResults)
+	}
+	recordRefs := func() error { return RecordBlobRefs(a.db, repoID, artifactID, refs) }
+	tag := func() error { return UpsertTag(a.db, repoID, ref, manifestDigest, artifactID) }
+	var steps []func() error
+	switch {
+	case status != model.StatusClean:
+		steps = []func() error{persist, recordRefs, tag}
+	default:
+		// docker_tags.artifact_id references artifacts(id): a brand-new tag
+		// needs the artifact row first. It has no previous status to fail
+		// open under, so refs → status → tag is safe there.
+		var existing int
+		if err := a.db.Get(&existing, a.db.Rebind(`SELECT COUNT(*) FROM artifacts WHERE id = ?`), artifactID); err != nil {
+			return fmt.Errorf("docker push: checking %s: %w", artifactID, err)
+		}
+		steps = []func() error{recordRefs, tag, persist}
+		if existing == 0 {
+			steps = []func() error{recordRefs, persist, tag}
+		}
+	}
+	for _, step := range steps {
+		if err := step(); err != nil {
+			return fmt.Errorf("docker push: committing %s: %w", artifactID, err)
+		}
+	}
+	return nil
+}
+
+// writePushDenied refuses a push to a name that is not an internal push target
+// (an upstream registry namespace, or a name that resolves to a Docker Hub
+// official image) with the distribution-spec DENIED error.
+func writePushDenied(w http.ResponseWriter, name string) {
+	writeRegistryError(w, http.StatusForbidden, "DENIED", "requested access to the resource is denied",
+		fmt.Sprintf("push to %q is forbidden: the name resolves to an upstream registry image (bare names and library/ resolve to Docker Hub official images); push to an internal namespace such as myteam/app", name))
+}
+
+// writeRegistryError writes a distribution-spec error body
+// {"errors":[{"code","message","detail"}]} with the given status. Used for
+// push errors such as MANIFEST_BLOB_UNKNOWN (a manifest references a blob not
+// uploaded to the repository), DIGEST_INVALID, MANIFEST_INVALID and
+// MANIFEST_UNKNOWN.
+func writeRegistryError(w http.ResponseWriter, status int, code, message, detail string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"errors": []map[string]string{{
+			"code":    code,
+			"message": message,
+			"detail":  detail,
+		}},
+	})
 }
 
 // serveBackendTimeout bounds blobstore reads on the serve path so a slow or hung
@@ -582,82 +693,114 @@ func classifyServeError(err error) (fallThrough bool) {
 func looksLikeManifestDigest(ref string) bool { return strings.Contains(ref, ":") }
 
 // resolveInternalManifest maps a manifest reference (named tag OR digest) for an
-// internal repo to its manifest digest and the artifact id used for the quarantine
-// gate. The docker pull client resolves a tag and then re-fetches the manifest BY
+// internal repo to its manifest digest and the artifact ids that reference it.
+// The docker pull client resolves a tag and then re-fetches the manifest BY
 // DIGEST, so both forms must resolve internally — a digest miss here previously
 // fell through to upstream and broke pulls of pushed images.
 //
-// found=false → not a known internal manifest (caller falls through). When the
-// resolved manifest is quarantined, quarantineStatus is non-nil and the caller
-// must deny. A digest reference is treated as quarantined if ANY tag pointing at
-// it is quarantined.
-func (a *DockerAdapter) resolveInternalManifest(repo *DockerRepository, name, ref string) (manifestDigest, artifactID string, quarantineStatus *model.ArtifactStatus, found bool, err error) {
+// found=false → not a known internal manifest (caller falls through). A digest
+// reference yields one artifact id per tag pointing at it; the caller gates on
+// all of them (refuseInternalManifest), so a digest is refused if ANY tag
+// pointing at it is refused.
+func (a *DockerAdapter) resolveInternalManifest(repo *DockerRepository, name, ref string) (manifestDigest string, artifactIDs []string, found bool, err error) {
 	safeName := MakeSafeName("", name)
-
-	// Build the (digest, candidate artifact id) set to gate on.
-	type candidate struct{ digest, aid string }
-	var candidates []candidate
 	if looksLikeManifestDigest(ref) {
 		tags, terr := GetTagByDigest(a.db, repo.ID, ref)
 		if terr != nil {
-			return "", "", nil, false, terr
+			return "", nil, false, terr
 		}
 		if len(tags) == 0 {
-			return "", "", nil, false, nil // digest not pushed here → fall through
+			return "", nil, false, nil // digest not pushed here → fall through
 		}
-		manifestDigest = ref
 		for _, t := range tags {
-			candidates = append(candidates, candidate{ref, fmt.Sprintf("docker:%s:%s", safeName, t.Tag)})
+			artifactIDs = append(artifactIDs, fmt.Sprintf("docker:%s:%s", safeName, t.Tag))
 		}
-	} else {
-		tag, terr := GetTag(a.db, repo.ID, ref)
-		if terr != nil {
-			return "", "", nil, false, nil // tag not found → fall through
-		}
-		manifestDigest = tag.ManifestDigest
-		candidates = append(candidates, candidate{tag.ManifestDigest, fmt.Sprintf("docker:%s:%s", safeName, ref)})
+		return ref, artifactIDs, true, nil
 	}
-	artifactID = candidates[0].aid
+	tag, terr := GetTag(a.db, repo.ID, ref)
+	if terr != nil {
+		return "", nil, false, nil // tag not found → fall through
+	}
+	return tag.ManifestDigest, []string{fmt.Sprintf("docker:%s:%s", safeName, ref)}, true, nil
+}
 
-	// Quarantine gate across every artifact that references this manifest.
-	for _, c := range candidates {
-		status, serr := adapter.GetArtifactStatus(a.db, c.aid)
-		if serr != nil {
-			return manifestDigest, c.aid, nil, true, serr
+// refuseInternalManifest runs the pull-through cache-hit serve gates on every
+// artifact id that references a pushed manifest and writes the refusal; it
+// returns true when the request was refused (#397):
+//   - adapter.QuarantineBlocks: hard quarantine, soft quarantine without a
+//     project ALLOW override, PENDING_SCAN, project DENY on a quarantined row;
+//     answered by adapter.WriteQuarantineRefusal (403, or 503 + Retry-After
+//     for a scanner outage);
+//   - adapter.CheckCacheHitLicensePolicy: project DENY override on a clean row
+//     and the requesting project's license policy (403).
+//
+// A status read error fails closed with 503. auditRefusal writes a BLOCKED
+// row for a quarantine refusal (GET only; HEAD probes are not audited, as on
+// the pull-through path).
+func (a *DockerAdapter) refuseInternalManifest(w http.ResponseWriter, r *http.Request, artifactIDs []string, auditRefusal bool) bool {
+	ctx := r.Context()
+	for _, aid := range artifactIDs {
+		status, err := adapter.GetArtifactStatus(a.db, aid)
+		if err != nil {
+			log.Error().Err(err).Str("artifact", aid).Msg("docker: failed to check internal artifact status, refusing to serve")
+			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
+			return true
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			return manifestDigest, c.aid, status, true, nil
+		if adapter.QuarantineBlocks(ctx, a.db, a.policyEng, aid, status) {
+			pending := adapter.WriteQuarantineRefusal(ctx, w, a.policyEng, aid, status)
+			if auditRefusal {
+				_ = adapter.WriteAuditLogCtx(ctx, a.db, model.AuditEntry{
+					EventType:  model.EventBlocked,
+					ArtifactID: aid,
+					ClientIP:   r.RemoteAddr,
+					UserAgent:  r.UserAgent(),
+					Reason:     adapter.CachedRefusalReason(pending),
+				})
+			}
+			return true
 		}
 	}
-	return manifestDigest, artifactID, nil, true, nil
+	for _, aid := range artifactIDs {
+		if adapter.CheckCacheHitLicensePolicy(w, ctx, a.policyEng, a.db, aid) {
+			return true
+		}
+	}
+	return false
 }
 
 // serveInternalManifest tries to serve a manifest for an internally-pushed image.
-// Returns true if the manifest was served (or an error response was written), false to fall through to upstream.
+// Returns true if it wrote a response, false only for a repository that is not
+// a known internal one (the caller falls through to upstream). A known
+// internal repository answers 404 MANIFEST_UNKNOWN for an unknown tag/digest
+// and never falls through, like serveInternalBlob.
 func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Request, name, ref string) bool {
-	// Look up the internal repository.
-	repo, err := EnsureRepository(a.db, "", name, true)
+	// Read-only lookup: a repository that is not a known internal one
+	// (GetKnownInternalRepository) falls through to upstream; a known one
+	// never does (like serveInternalBlob).
+	repo, err := GetKnownInternalRepository(r.Context(), a.db, name)
 	if err != nil {
-		return false
+		if errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+		log.Error().Err(err).Str("name", name).Msg("docker: repo lookup failed, failing closed")
+		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
+		return true
 	}
 
-	manifestDigest, artifactID, qstatus, found, err := a.resolveInternalManifest(repo, name, ref)
+	manifestDigest, artifactIDs, found, err := a.resolveInternalManifest(repo, name, ref)
 	if err != nil {
-		log.Error().Err(err).Str("artifact", artifactID).Msg("docker: failed to resolve internal manifest")
+		log.Error().Err(err).Str("name", name).Str("ref", ref).Msg("docker: failed to resolve internal manifest")
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return true
 	}
 	if !found {
-		return false // not an internal image → fall through to upstream
-	}
-	if qstatus != nil {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   qstatus.QuarantineReason,
-		})
+		writeRegistryError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown", ref)
 		return true
 	}
+	if a.refuseInternalManifest(w, r, artifactIDs, true) {
+		return true
+	}
+	artifactID := artifactIDs[0]
 
 	// Fetch manifest from BlobStore.
 	// Note: BlobStore is content-addressable (digest-keyed), so integrity
@@ -669,8 +812,9 @@ func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Req
 	manifestBytes, err := a.pushHandler.blobStore.Get(mctx, manifestDigest)
 	if err != nil {
 		if classifyServeError(err) {
-			log.Debug().Err(err).Str("digest", manifestDigest).Msg("docker: internal manifest absent, falling through")
-			return false
+			log.Warn().Err(err).Str("digest", manifestDigest).Msg("docker: internal manifest bytes absent")
+			writeRegistryError(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown", ref)
+			return true
 		}
 		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker: backend error serving internal manifest, failing closed")
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
@@ -702,28 +846,33 @@ func (a *DockerAdapter) serveInternalManifest(w http.ResponseWriter, r *http.Req
 // never creates a repo row, so a HEAD existence probe for a pull-through name has
 // no side effects.
 func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http.Request, name, ref string) bool {
-	repo, err := GetRepository(a.db, "", name)
+	repo, err := GetKnownInternalRepository(r.Context(), a.db, name)
 	if err != nil {
-		return false // not a known internal repo (incl. sql.ErrNoRows) → fall through
+		if errors.Is(err, sql.ErrNoRows) {
+			return false // not a known internal repo → fall through
+		}
+		log.Error().Err(err).Str("name", name).Msg("docker HEAD: repo lookup failed, failing closed")
+		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
+		return true
 	}
 
-	manifestDigest, artifactID, qstatus, found, err := a.resolveInternalManifest(repo, name, ref)
+	manifestDigest, artifactIDs, found, err := a.resolveInternalManifest(repo, name, ref)
 	if err != nil {
-		log.Error().Err(err).Str("artifact", artifactID).Msg("docker HEAD: failed to resolve internal manifest")
+		log.Error().Err(err).Str("name", name).Str("ref", ref).Msg("docker HEAD: failed to resolve internal manifest")
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return true
 	}
 	if !found {
-		return false // tag/digest not pushed here → fall through
-	}
-	if qstatus != nil {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   qstatus.QuarantineReason,
-		})
+		// A known internal repository never falls through to upstream; the
+		// push client then PUTs the new tag.
+		w.WriteHeader(http.StatusNotFound)
 		return true
 	}
+	// Same gates as GET: HEAD and GET must agree (security invariant 1).
+	if a.refuseInternalManifest(w, r, artifactIDs, false) {
+		return true
+	}
+	artifactID := artifactIDs[0]
 
 	// Content-addressed digest key — integrity is inherent. Only genuine absence
 	// may fall through; any backend/transport error fails closed.
@@ -732,8 +881,9 @@ func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http
 	manifestBytes, err := a.pushHandler.blobStore.Get(mctx, manifestDigest)
 	if err != nil {
 		if classifyServeError(err) {
-			log.Debug().Err(err).Str("digest", manifestDigest).Msg("docker HEAD: internal manifest absent, falling through")
-			return false
+			log.Warn().Err(err).Str("digest", manifestDigest).Msg("docker HEAD: internal manifest bytes absent")
+			w.WriteHeader(http.StatusNotFound)
+			return true
 		}
 		log.Error().Err(err).Str("digest", manifestDigest).Msg("docker HEAD: backend error, failing closed")
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
@@ -750,11 +900,11 @@ func (a *DockerAdapter) serveInternalManifestHead(w http.ResponseWriter, r *http
 }
 
 // serveInternalBlob serves a pushed layer/config blob by digest, gated by the
-// docker_blob_refs table: a blob is servable only if referenced by a
-// non-quarantined manifest in this internal repo. Returns true if it handled the
-// response (served, 404, or 503).
+// docker_blob_refs table: a blob is servable only if referenced by a manifest
+// in this internal repo that the requesting project may pull (BlobServable).
+// Returns true if it handled the response (served, 404, or 503).
 func (a *DockerAdapter) serveInternalBlob(w http.ResponseWriter, r *http.Request, name, digest string) bool {
-	repo, err := GetRepository(a.db, "", name) // read-only lookup, no INSERT
+	repo, err := GetKnownInternalRepository(r.Context(), a.db, name) // read-only, content required
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false // not an internal repo — let normal resolution proceed
@@ -763,7 +913,7 @@ func (a *DockerAdapter) serveInternalBlob(w http.ResponseWriter, r *http.Request
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
 		return true
 	}
-	servable, err := BlobServable(r.Context(), a.db, repo.ID, digest)
+	servable, err := BlobServable(r.Context(), a.db, a.policyEng, repo.ID, digest)
 	if err != nil {
 		log.Error().Err(err).Str("digest", digest).Msg("docker: blob authz check failed, failing closed")
 		http.Error(w, "internal storage error", http.StatusServiceUnavailable)
@@ -825,24 +975,22 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
+			pending := adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEng, artifactID, status)
 			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 				EventType:  model.EventBlocked,
 				ArtifactID: artifactID,
 				ClientIP:   r.RemoteAddr,
 				UserAgent:  r.UserAgent(),
-				Reason:     "quarantined (cached)",
+				Reason:     adapter.CachedRefusalReason(pending),
 			})
 			return
 		}
-		// SHA256 integrity verification — FAIL-CLOSED.
-		if err := adapter.VerifyCacheIntegrity(a.db, artifactID, cachedPath); err != nil {
-			log.Error().Err(err).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
+		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
+		// a mismatch is re-checked under the artifact lock (#416).
+		var integrityErr error
+		if cachedPath, integrityErr = adapter.VerifyCacheHitIntegrity(ctx, a.db, a.cache, artifactID, cachedPath); integrityErr != nil {
+			log.Error().Err(integrityErr).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "integrity_violation",
 				Artifact: artifactID,
@@ -895,12 +1043,8 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEng, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -925,6 +1069,11 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		w.Header().Set("Content-Type", detectManifestContentType(manifestBytes))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(manifestBytes)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 
@@ -1034,6 +1183,9 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 
 	// 8. Policy evaluation.
 	policyResult := a.policyEng.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -1050,8 +1202,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -1067,8 +1218,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -1084,7 +1234,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -1109,7 +1259,9 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 				SizeBytes:   int64(len(manifestBytes)),
 				UpstreamURL: scanArtifact.UpstreamURL,
 			}
-			_ = a.cache.Put(pctx, cacheArtifact, manifestTmp)
+			if err := a.cache.Put(pctx, cacheArtifact, manifestTmp); err != nil {
+				log.Warn().Err(err).Str("artifact", cacheArtifact.ID).Msg("docker: cache put failed; artifact will be re-fetched and re-scanned on next request")
+			}
 		}
 
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
@@ -1122,6 +1274,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.Copy(w, bytes.NewReader(manifestBytes))
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, scanArtifact.LocalPath, a.db, a.policyEng)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 	}
 
@@ -1144,8 +1297,10 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 			SizeBytes:   int64(len(manifestBytes)),
 			UpstreamURL: scanArtifact.UpstreamURL,
 		}
-		_ = a.cache.Put(pctx, cacheArtifact, manifestTmp)
-		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, model.StatusClean, "", nil, scanResults)
+		if err := a.cache.Put(pctx, cacheArtifact, manifestTmp); err != nil {
+			log.Warn().Err(err).Str("artifact", cacheArtifact.ID).Msg("docker: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
+		_ = a.persistArtifact(artifactID, scanArtifact, manifestSHA, manifestBytes, sharedStatus, sharedReason, sharedAt, scanResults)
 	}
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
@@ -1480,7 +1635,7 @@ func (a *DockerAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request,
 	// the full runtime ID (typosquat is name-based; one row covers all tags).
 	artifactID := fmt.Sprintf("docker:%s:%s", safeName, adapter.TyposquatPlaceholderVersion)
 
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	if a.policyEng != nil {
@@ -1598,17 +1753,31 @@ func (a *DockerAdapter) handleManifestHead(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 		return
 	}
-	if status != nil && status.Status == model.StatusQuarantined {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   status.QuarantineReason,
-		})
+	if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEng, artifactID, status) {
+		adapter.WriteQuarantineRefusal(r.Context(), w, a.policyEng, artifactID, status)
 		return
+	}
+	// A project DENY override blocks HEAD the same way it blocks GET.
+	if a.policyEng != nil {
+		if hit, ok := a.policyEng.LookupOverrideForArtifact(r.Context(), artifactID); ok && hit.Kind == policy.OverrideKindDeny {
+			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
+				Error:    "blocked",
+				Artifact: artifactID,
+				Reason:   fmt.Sprintf("project policy override (deny) [override_id=%d]", hit.ID),
+			})
+			return
+		}
 	}
 
 	// Cache hit: synthesize headers from the stored manifest body.
 	if cachedPath, cacheErr := a.cache.Get(r.Context(), artifactID); cacheErr == nil {
+		// Same project license decision as the GET cache-hit path (security
+		// invariant 1: HEAD and GET must agree). A cache miss is proxied
+		// upstream; the following GET runs the scan pipeline, which applies
+		// the license policy to the fresh SBOM.
+		if adapter.CheckCacheHitLicensePolicy(w, r.Context(), a.policyEng, a.db, artifactID) {
+			return
+		}
 		manifestBytes, readErr := os.ReadFile(cachedPath)
 		if readErr == nil {
 			sum := sha256.Sum256(manifestBytes)

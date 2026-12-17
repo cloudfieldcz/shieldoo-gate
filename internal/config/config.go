@@ -47,6 +47,15 @@ type VulnScanConfig struct {
 	Scanners                VulnScannersConfig       `mapstructure:"scanners"`
 	Alerts                  VulnAlertsConfig         `mapstructure:"alerts"`
 	RateLimit               VulnRateLimitConfig      `mapstructure:"rate_limit"`
+	Notifications           VulnNotificationsConfig  `mapstructure:"notifications"`
+}
+
+// VulnNotificationsConfig controls per-project e-mail about new CRITICAL findings from
+// the scheduled rescan. SMTP connection settings come from alerts.email (host, port,
+// from, credentials, TLS); alerts.email.enabled does not have to be on.
+type VulnNotificationsConfig struct {
+	Enabled   bool   `mapstructure:"enabled"`
+	UIBaseURL string `mapstructure:"ui_base_url"` // admin UI origin for links, e.g. https://gate.example.com
 }
 
 type VulnRescanConfig struct {
@@ -184,8 +193,12 @@ type AuthConfig struct {
 	// Must be registered in the IdP client's allowed post-logout redirect URIs. Empty → "/".
 	PostLogoutRedirectURL string   `mapstructure:"post_logout_redirect_url"`
 	Scopes                []string `mapstructure:"scopes"`
-	// SessionTTL is the admin UI session lifetime (e.g. "15m"). Default 15m.
+	// SessionTTL is the admin UI idle timeout (e.g. "15m"). Default 15m. The UI slides
+	// it while the user is active, up to SessionMaxLifetime.
 	SessionTTL string `mapstructure:"session_ttl"`
+	// SessionMaxLifetime is the absolute admin UI session lifetime measured from login
+	// (e.g. "12h"). Default 12h. Must be >= the idle TTL.
+	SessionMaxLifetime string `mapstructure:"session_max_lifetime"`
 	// CookieInsecure drops the Secure attribute from auth cookies. Explicit opt-out
 	// for local HTTP dev ONLY — default false keeps cookies Secure in production.
 	CookieInsecure bool `mapstructure:"cookie_insecure"`
@@ -212,17 +225,45 @@ var knownEventTypes = map[string]bool{
 	"SCANNED":               true,
 	"OVERRIDE_CREATED":      true,
 	"OVERRIDE_REVOKED":      true,
+	"OVERRIDE_RENAMED":      true,
 	"TAG_MUTATED":           true,
 	"RESCAN_QUEUED":         true,
 	"ALLOWED_WITH_WARNING":  true,
+	"SERVED_UNDER_OVERRIDE": true,
+	"ARTIFACT_ID_MIGRATED":  true,
 	"LICENSE_BLOCKED":       true,
 	"LICENSE_WARNED":        true,
 	"LICENSE_CHECK_SKIPPED": true,
 	"PROJECT_NOT_FOUND":     true,
+	"PROJECT_DISABLED":      true,
 	"SBOM_GENERATED":        true,
 	"api_key_scope_changed": true,
 	"api_key_renamed":       true,
 	"api_key_regenerated":   true,
+	// Per-project vulnerability notifications.
+	"vuln_notification_sent":          true,
+	"notification_recipients_changed": true,
+	// Remaining model.EventType constants (guarded by TestKnownEventTypes_CoverEveryModelEventType).
+	"INTEGRITY_VIOLATION":        true,
+	"ARTIFACT_DELETED":           true,
+	"SCANNER_VERDICT_DOWNGRADED": true,
+	"sbom_uploaded":              true,
+	"scan_run_failed":            true,
+	"rescan_triggered":           true,
+	"ignore_created":             true,
+	"ignore_revoked":             true,
+	"ignore_expired":             true,
+	"ai_draft_called":            true,
+	"ai_draft_accepted":          true,
+	"anomaly_acknowledged":       true,
+	"super_token_used":           true,
+	"repo_url_changed":           true,
+	"sbom_integrity_violation":   true,
+	"scan_run_reaped":            true,
+	"scan.new_critical":          true,
+	"scan.new_high":              true,
+	"scan.anomaly_detected":      true,
+	"ignore.expired":             true,
 }
 
 type ServerConfig struct {
@@ -776,6 +817,10 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	if err := c.validateVulnNotifications(); err != nil {
+		return err
+	}
+
 	if err := c.validateRescan(); err != nil {
 		return err
 	}
@@ -1012,9 +1057,26 @@ func (c *Config) validateAuth() error {
 	if !c.Auth.CookieInsecure && c.Auth.RedirectURL != "" && !strings.HasPrefix(c.Auth.RedirectURL, "https://") {
 		return fmt.Errorf("config: auth.redirect_url must use https:// (set auth.cookie_insecure=true to allow http for local dev)")
 	}
+	idleTTL := 15 * time.Minute
 	if c.Auth.SessionTTL != "" {
-		if _, err := time.ParseDuration(c.Auth.SessionTTL); err != nil {
+		d, err := time.ParseDuration(c.Auth.SessionTTL)
+		if err != nil {
 			return fmt.Errorf("config: auth.session_ttl %q is not a valid duration: %w", c.Auth.SessionTTL, err)
+		}
+		if d > 0 {
+			idleTTL = d
+		}
+	}
+	if c.Auth.SessionMaxLifetime != "" {
+		d, err := time.ParseDuration(c.Auth.SessionMaxLifetime)
+		if err != nil {
+			return fmt.Errorf("config: auth.session_max_lifetime %q is not a valid duration: %w", c.Auth.SessionMaxLifetime, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("config: auth.session_max_lifetime must be positive, got %q", c.Auth.SessionMaxLifetime)
+		}
+		if d < idleTTL {
+			return fmt.Errorf("config: auth.session_max_lifetime %q must not be shorter than auth.session_ttl (%s)", c.Auth.SessionMaxLifetime, idleTTL)
 		}
 	}
 	if c.Auth.PostLogoutRedirectURL != "" {
@@ -1262,6 +1324,24 @@ func (c *Config) validateAlerts() error {
 	}
 	warnUnknownEvents("alerts.email.on", em.On)
 
+	return nil
+}
+
+// validateVulnNotifications checks the SMTP settings and UI link base the per-project
+// notifier needs. Skipped when notifications are disabled.
+func (c *Config) validateVulnNotifications() error {
+	n := c.VulnScan.Notifications
+	if !n.Enabled {
+		return nil
+	}
+	em := c.Alerts.Email
+	if em.Host == "" || em.From == "" {
+		return fmt.Errorf("config: vuln_scan.notifications requires alerts.email.host and alerts.email.from")
+	}
+	u, err := url.Parse(n.UIBaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("config: vuln_scan.notifications.ui_base_url must be an absolute http(s) URL, got %q", n.UIBaseURL)
+	}
 	return nil
 }
 

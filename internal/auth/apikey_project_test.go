@@ -192,3 +192,54 @@ func TestMiddleware_GlobalToken_ProjectResolution(t *testing.T) {
 	require.NotNil(t, captured)
 	assert.Equal(t, "ci-pipeline", captured.Label)
 }
+
+func TestMiddleware_DisabledProject_Returns403AndAudits(t *testing.T) {
+	db, svc := newProjectSvc(t, project.Config{Mode: project.ModeLazy})
+	plaintext := "sgw_test_pat"
+	_, err := db.CreateAPIKey(sha256Hex(plaintext), "pat", "dev@example.com")
+	require.NoError(t, err)
+	p, err := svc.Create("team-off", "", "")
+	require.NoError(t, err)
+	require.NoError(t, svc.Disable(p.ID))
+	var before int
+	require.NoError(t, db.Get(&before, `SELECT COUNT(*) FROM projects`))
+
+	mw := NewAPIKeyMiddleware(db, "").WithProjectService(svc)
+	defer mw.Stop()
+
+	called := false
+	h := mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Three refusals in a row: every one is refused, one audit row (debounce).
+	var rec *httptest.ResponseRecorder
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest("GET", "/simple/requests/", nil)
+		req.Header.Set("Authorization", basicAuthHeader("team-off", plaintext))
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	}
+
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "project_disabled")
+	assert.False(t, called, "a disabled project's request must not reach the proxy")
+
+	var rows []struct {
+		ProjectID *int64 `db:"project_id"`
+		UserEmail string `db:"user_email"`
+	}
+	require.NoError(t, db.Select(&rows,
+		`SELECT project_id, user_email FROM audit_log WHERE event_type = 'PROJECT_DISABLED'`))
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].ProjectID)
+	assert.Equal(t, p.ID, *rows[0].ProjectID)
+	assert.Equal(t, "dev@example.com", rows[0].UserEmail)
+
+	// No fallback: no other project was created for the request.
+	var n int
+	require.NoError(t, db.Get(&n, `SELECT COUNT(*) FROM projects`))
+	assert.Equal(t, before, n)
+}

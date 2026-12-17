@@ -129,6 +129,20 @@ func TestBuildPURL(t *testing.T) {
 			want:        "pkg:oci/alpine@sha256:deadbeef?tag=3.20",
 		},
 		{
+			name:      "docker fallback decodes an injective upstream safe name (#415)",
+			ecosystem: "docker", artifact: "_pull_docker.io_slibrary_salpine",
+			version: "3.20", sha256: "deadbeef",
+			upstreamURL: "",
+			want:        "pkg:oci/alpine@sha256:deadbeef?repository_url=docker.io%2Flibrary%2Falpine&tag=3.20",
+		},
+		{
+			name:      "docker fallback decodes an internal safe name",
+			ecosystem: "docker", artifact: "_push_team_sa_uapp",
+			version: "3.20", sha256: "deadbeef",
+			upstreamURL: "",
+			want:        "pkg:oci/a_app@sha256:deadbeef?tag=3.20",
+		},
+		{
 			name:      "unknown ecosystem returns empty",
 			ecosystem: "cargo", artifact: "serde", version: "1.0.0",
 			want: "",

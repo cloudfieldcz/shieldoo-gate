@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, FolderTree, Package, ScrollText, RotateCcw, ShieldCheck, ShieldX, Undo2, Bug, Download } from 'lucide-react'
+import { ArrowLeft, FolderTree, Package, ScrollText, RotateCcw, ShieldCheck, ShieldX, Undo2, Bug, Download, ListChecks } from 'lucide-react'
 import { projectsApi } from '../api/client'
 import { vulnApi } from '../api/vulnerabilities'
 import type {
@@ -15,10 +15,11 @@ import LicensePolicyEditor, {
   type LicensePolicyValue,
 } from '../components/LicensePolicyEditor'
 import OverrideModal from '../components/OverrideModal'
-import ProjectLicenseOverridesPanel from '../components/ProjectLicenseOverridesPanel'
+import ProjectOverridesTab from '../components/ProjectOverridesTab'
+import ProjectNotificationRecipientsPanel from '../components/ProjectNotificationRecipientsPanel'
 import { formatDate, truncateSha256 } from '../utils/format'
 
-type Tab = 'artifacts' | 'policy' | 'vulns'
+type Tab = 'artifacts' | 'policy' | 'vulns' | 'overrides'
 
 export default function ProjectDetail() {
   const { id } = useParams<{ id: string }>()
@@ -89,11 +90,20 @@ export default function ProjectDetail() {
             <TabButton active={tab === 'vulns'} onClick={() => setTab('vulns')}>
               <Bug className="w-4 h-4" /> Vulnerabilities
             </TabButton>
+            <TabButton active={tab === 'overrides'} onClick={() => setTab('overrides')}>
+              <ListChecks className="w-4 h-4" /> Overrides
+            </TabButton>
           </div>
 
           {tab === 'artifacts' && <ArtifactsTab projectId={projectId} />}
           {tab === 'policy' && <PolicyTab projectId={projectId} />}
-          {tab === 'vulns' && <VulnerabilitiesTab projectLabel={projectQ.data.label} />}
+          {tab === 'overrides' && <ProjectOverridesTab projectId={projectId} />}
+          {tab === 'vulns' && (
+            <>
+              <ProjectNotificationRecipientsPanel projectId={projectId} />
+              <VulnerabilitiesTab projectLabel={projectQ.data.label} />
+            </>
+          )}
         </>
       )}
     </div>
@@ -144,6 +154,7 @@ function ArtifactsTab({ projectId }: { projectId: number }) {
       setModal(null)
       void qc.invalidateQueries({ queryKey: ['project-artifacts', projectId] })
       void qc.invalidateQueries({ queryKey: ['project-overrides', projectId] })
+      void qc.invalidateQueries({ queryKey: ['project-exceptions', projectId] })
     },
   })
 
@@ -153,6 +164,7 @@ function ArtifactsTab({ projectId }: { projectId: number }) {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['project-artifacts', projectId] })
       void qc.invalidateQueries({ queryKey: ['project-overrides', projectId] })
+      void qc.invalidateQueries({ queryKey: ['project-exceptions', projectId] })
     },
   })
 
@@ -161,17 +173,12 @@ function ArtifactsTab({ projectId }: { projectId: number }) {
 
   const artifacts = q.data ?? []
   if (artifacts.length === 0) {
-    // Even when no artifacts have been pulled, show the per-project overrides
-    // panel so operators can see globals migrated by 036 or any standalone
-    // allow/deny rows that exist server-side.
+    // Standalone overrides live on the Overrides tab.
     return (
-      <>
-        <div className="mt-4 p-6 rounded-md bg-gray-50 border border-gray-200 text-sm text-gray-600">
-          This project has not pulled any artifacts yet, has no license-blocked attempts,
-          and no per-project overrides. Usage is tracked ~30 s after a proxy request.
-        </div>
-        <ProjectLicenseOverridesPanel projectId={projectId} />
-      </>
+      <div className="mt-4 p-6 rounded-md bg-gray-50 border border-gray-200 text-sm text-gray-600">
+        This project has not pulled any artifacts yet and has no license-blocked attempts.
+        Usage is tracked ~30 s after a proxy request. Overrides are listed on the Overrides tab.
+      </div>
     )
   }
 
@@ -226,7 +233,6 @@ function ArtifactsTab({ projectId }: { projectId: number }) {
             ?.error ?? 'unknown error'}
         </div>
       )}
-      <ProjectLicenseOverridesPanel projectId={projectId} />
     </>
   )
 }

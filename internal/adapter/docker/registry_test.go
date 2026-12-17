@@ -114,10 +114,8 @@ func TestRegistryResolver_IsPushAllowed_InternalNamespace(t *testing.T) {
 	// Bare name (no slash) → would go to docker hub library/ → push forbidden
 	assert.False(t, r.IsPushAllowed("nginx"))
 
-	// Note: "library/nginx" has a slash and "library" has no dot, so it
-	// is treated as an internal namespace (same as "myteam/myapp").
-	// Docker Hub's library/ convention is a pull-side concept only.
-	assert.True(t, r.IsPushAllowed("library/nginx"))
+	// library/nginx is Docker Hub's official nginx → push forbidden (#421)
+	assert.False(t, r.IsPushAllowed("library/nginx"))
 }
 
 func TestRegistryResolver_IsPushAllowed_MultiLevelInternal(t *testing.T) {
@@ -131,8 +129,8 @@ func TestRegistryResolver_IsPushAllowed_MultiLevelInternal(t *testing.T) {
 	assert.True(t, r.IsPushAllowed("myteam/subteam/myapp"))
 }
 
-func TestMakeSafeName_ReplacesSlashesAndDots(t *testing.T) {
-	assert.Equal(t, "ghcr_io_cloudfieldcz_cf-powers", docker.MakeSafeName("ghcr.io", "cloudfieldcz/cf-powers"))
-	assert.Equal(t, "docker_io_library_nginx", docker.MakeSafeName("docker.io", "library/nginx"))
-	assert.Equal(t, "_internal_myteam_myapp", docker.MakeSafeName("", "myteam/myapp"))
+func TestMakeSafeName_EscapesInjectively(t *testing.T) {
+	assert.Equal(t, "_pull_ghcr.io_scloudfieldcz_scf-powers", docker.MakeSafeName("ghcr.io", "cloudfieldcz/cf-powers"))
+	assert.Equal(t, "_pull_docker.io_slibrary_snginx", docker.MakeSafeName("docker.io", "library/nginx"))
+	assert.Equal(t, "_push_myteam_smyapp", docker.MakeSafeName("", "myteam/myapp"))
 }

@@ -39,6 +39,14 @@ info:
 
     Scopes are orthogonal least-privilege roles: only `admin:write ⇒ admin:read`;
     no other implication. A `proxy:fetch`-only token cannot perform admin actions.
+
+    ## Request body size
+
+    Every admin API route under `/api/v1` accepts a request body of at most
+    **1 MiB**; a larger body gets **413** `{"error":"request body too large"}`
+    whether or not it declares a Content-Length. The override endpoints keep a
+    lower 64 KiB cap. The SBOM upload (`POST /api/v1/projects/{label}/components/{name}/scans`)
+    is not covered and keeps its own `vuln_scan.max_sbom_bytes` cap.
   version: 1.2.0
   license:
     name: Apache 2.0
@@ -169,8 +177,13 @@ paths:
       operationId: authRefresh
       tags: [auth]
       description: |
-        Re-verifies the session cookie and reissues it with a fresh expiry.
-        Returns 401 if the session is missing or expired.
+        Re-verifies the session cookie and slides its idle expiry by
+        `auth.session_ttl`, never past `created_at + auth.session_max_lifetime`
+        (the cookie Max-Age follows the new expiry). The admin UI calls this on
+        user activity, at most once a minute. Plain API requests do not extend
+        the session. Returns 401 if the session is missing or expired, including
+        a session at or past `created_at + auth.session_max_lifetime` whose stored
+        expiry is later (e.g. stored before the cap was lowered).
       responses:
         "200":
           description: Session refreshed
@@ -233,6 +246,31 @@ paths:
       parameters:
         - $ref: "#/components/parameters/page"
         - $ref: "#/components/parameters/per_page"
+        - in: query
+          name: ecosystem
+          schema: { type: string }
+          description: Exact ecosystem match (pypi, npm, docker, ...).
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [CLEAN, SUSPICIOUS, QUARANTINED, PENDING_SCAN]
+        - in: query
+          name: name
+          schema: { type: string, maxLength: 256 }
+          description: Substring match on name or artifact id.
+        - in: query
+          name: version
+          schema: { type: string, maxLength: 256 }
+          description: Substring match on version.
+        - in: query
+          name: component_id
+          schema: { type: integer, format: int64, minimum: 1 }
+          description: |
+            Only artifacts whose exact (ecosystem, name, version) is listed in the
+            latest successful SBOM scan of this vulnerability-scan component
+            (`component_packages` inventory). See docs/vulnerability-scan.md, section
+            "Artifact to component mapping".
       responses:
         "200":
           description: Paginated list of artifacts
@@ -240,6 +278,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ArtifactPage"
+        "400":
+          description: Filter too long or invalid component_id
 
   /api/v1/artifacts/{id}:
     parameters:
@@ -318,37 +358,92 @@ paths:
                 $ref: "#/components/schemas/RescanResponse"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The artifact is under a hard quarantine; a later scan must not overwrite it (ADR-023).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                    example: hard_quarantine
+                  reason:
+                    type: string
+                    example: "manual quarantine via API"
+        "503":
+          description: The status read failed
 
   /api/v1/artifacts/{id}/quarantine:
     parameters:
       - $ref: "#/components/parameters/artifactId"
     post:
       summary: Manually quarantine an artifact
+      description: |
+        Writes a hard manual quarantine (blocks every project, cannot be released,
+        see [ADR-023](../adr/ADR-023-per-project-override-precedence.md)). Returns
+        409 `hard_quarantine` when the target already holds a hard quarantine.
+
+        `scope` selects the target. `file` (default, also when the body is
+        omitted) quarantines the artifact itself; a Maven artifact is one
+        repository file, so this blocks only that file. `version` is accepted
+        only for a per-file Maven artifact
+        (`maven[__<index>]:{groupId}:{artifactId}:{version}:{filename}`): the
+        quarantine goes on the version row `maven[__<index>]:{groupId}:{artifactId}:{version}`
+        (created when missing, with an empty `sha256`), which the Maven proxy
+        enforces for every file of the version (jar, sources, javadoc, natives)
+        on cache hits and misses. `artifact_id` in the response names the row
+        that was quarantined; delete that row to lift the block.
       operationId: quarantineArtifact
       tags: [artifacts]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scope:
+                  type: string
+                  enum: [file, version]
+                  default: file
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Artifact quarantined
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/StatusUpdate"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The target already holds a hard quarantine (`error` = `hard_quarantine`).
 
   /api/v1/artifacts/{id}/release:
     parameters:
       - $ref: "#/components/parameters/artifactId"
     post:
-      summary: Release a quarantined artifact back to CLEAN status and create a policy override
+      summary: Release a quarantined artifact for one project
       description: |
-        Releases the artifact and creates a policy override so it is not re-quarantined.
+        Creates a project ALLOW override, so requests from that project pass the
+        quarantine gate. The shared `artifact_status` does not change, and other
+        projects stay blocked. See
+        [ADR-023](../adr/ADR-023-per-project-override-precedence.md).
+
         The override scope is normally `version` (specific version only). If the artifact's
         stored `version` is the typosquat placeholder `*` — produced by the typosquat
         pre-scan across PyPI, npm, NuGet, Maven, RubyGems, gomod, and Docker — the override
-        is created with scope `package`, covering all versions of the name. The placeholder
-        applies uniformly to typosquat blocks regardless of whether the original request
-        carried a version, because typosquat detection is name-based.
+        is created with scope `package`, covering all versions of the name.
+
+        A hard quarantine (any reason without the `soft quarantine: ` marker, for example
+        integrity, tag mutability, sandbox, manual, threat feed, or an empty reason) cannot
+        be released; the endpoint returns 409 `hard_quarantine`. If the project has an
+        active DENY override for the artifact, the release would not take effect (DENY wins),
+        so the endpoint returns 409 `project_deny_override`.
 
         Artifact IDs may need URL encoding when they contain special characters: `%2A` for
         the trailing `*` (typosquat synthetic rows), and `%2F` for slashes inside gomod
@@ -357,58 +452,100 @@ paths:
         endpoint without further encoding of the colons.
       operationId: releaseArtifact
       tags: [artifacts]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project_id]
+              properties:
+                project_id:
+                  type: integer
+                  format: int64
+                  description: Project that receives the ALLOW override
+                  example: 3
+                reason:
+                  type: string
+                  description: Stored as the override reason. Defaults to `manual release` when empty.
+                  example: "False positive: safe package"
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
-          description: Artifact released with policy override created (or reused if one already exists)
+          description: Project override created (or reused if one already exists)
           content:
             application/json:
               schema:
                 type: object
+                required: [status, artifact_id, project_id, override_id]
                 properties:
                   status:
                     type: string
-                    example: CLEAN
+                    description: Current shared status (unchanged by the release)
+                    example: QUARANTINED
                   artifact_id:
                     type: string
                     example: "pypi:requests:2.32.5"
+                  project_id:
+                    type: integer
+                    format: int64
+                    example: 3
                   override_id:
                     type: integer
                     example: 1
+        "400":
+          description: Missing or invalid `project_id`
+          $ref: "#/components/responses/BadRequest"
         "404":
+          description: Unknown artifact or project
           $ref: "#/components/responses/NotFound"
+        "503":
+          description: The status or override read failed; no override is created
         "409":
           description: |
-            Artifact was license-quarantined; release must be project-scoped.
-            License decisions are project-scoped (project A may forbid a
-            license while project B allows it), so a global release would have
-            the wrong blast radius. Re-issue the release against
-            `POST /api/v1/projects/{id}/overrides` for each project that needs
-            the waiver. See [ADR-008](../adr/ADR-008-license-overrides-per-project.md).
+            The release cannot take effect; no override is created.
+            - `hard_quarantine`: the artifact is under a hard quarantine. No override lifts it.
+            - `project_deny_override`: the chosen project has an active DENY override for the
+              artifact (version- or package-scoped). DENY wins over ALLOW, so revoke the DENY
+              override first.
+            - `legacy_docker_artifact`: a Docker row under a legacy (pre-#414/#415) name, kept
+              as history by data migrations 050/051. Pulls use the new `_pull_`/`_push_` id, so
+              an override on it would never apply; use the image's current artifact.
+            - `project is disabled …` (plain `error` string): the chosen project is disabled
+              (#417); re-enable it first.
           content:
             application/json:
               schema:
-                type: object
-                required: [error, next_action]
-                properties:
-                  error:
-                    type: string
-                    example: license_block_requires_project_scope
-                  next_action:
-                    type: object
-                    required: [type, endpoint, method, hint]
+                oneOf:
+                  - type: object
+                    required: [error, reason, next_action]
                     properties:
-                      type:
+                      error:
                         type: string
-                        example: release_per_project
-                      endpoint:
+                        enum: [hard_quarantine]
+                      reason:
                         type: string
-                        example: /api/v1/projects/{id}/overrides
-                      method:
+                        example: "manual quarantine via API"
+                      next_action:
+                        type: object
+                        required: [hint]
+                        properties:
+                          hint:
+                            type: string
+                            example: a hard quarantine blocks every project and cannot be released or rescanned; delete the artifact to re-fetch it
+                  - type: object
+                    required: [error, message, deny_override_id]
+                    properties:
+                      error:
                         type: string
-                        example: POST
-                      hint:
+                        enum: [project_deny_override]
+                      message:
                         type: string
-                        example: open the project that pulled this artifact and release from there
+                        example: "project 3 has an active DENY override #12 for this artifact; DENY wins over a release, revoke the DENY override first"
+                      deny_override_id:
+                        type: integer
+                        format: int64
+                        example: 12
 
   /api/v1/audit:
     get:
@@ -424,7 +561,7 @@ paths:
           description: Filter by event type
           schema:
             type: string
-            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, api_key_scope_changed, api_key_renamed, api_key_regenerated]
+            enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, PROJECT_DISABLED, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
       responses:
         "200":
           description: Paginated list of audit log entries
@@ -460,15 +597,53 @@ paths:
           description: Filter by package name (substring match, case-sensitive)
           schema:
             type: string
+        - name: project_id
+          in: query
+          required: false
+          description: Filter by owning project id
+          schema:
+            type: integer
+            format: int64
+        - name: project
+          in: query
+          required: false
+          description: |
+            Filter by owning project label (exact match). The admin UI uses it
+            for the `?project=<label>` filter of the Overrides page. Legacy
+            global rows have no label and never match.
+          schema:
+            type: string
+            example: team-a
       responses:
         "200":
-          description: Paginated list of policy overrides
+          description: |
+            Paginated list of policy overrides. Each row carries `project_label`.
+            Rows are ordered by ecosystem, name, project label and id; the same
+            package appears once per project that holds an override for it.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/PolicyOverridePage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
     post:
-      summary: Create a new policy override
+      summary: Create a project policy override
+      description: |
+        Creates an override for one project. `project_id` is required; the API
+        never creates a global override. The shared artifact status does not
+        change. See [ADR-023](../adr/ADR-023-per-project-override-precedence.md).
+        The name is stored in canonical form; a NuGet or PyPI name must be
+        ASCII (400 otherwise). A Docker name must be the artifact's injective
+        safe name (`_pull_docker.io_slibrary_snginx`, `_push_myteam_sapp`); a
+        legacy (`docker_io_library_nginx`) or `registry/path` spelling would
+        never match and is rejected with 400.
+        The ecosystem is stored lowercase and must be one of `pypi`, `npm`,
+        `docker`, `nuget`, `maven`, `rubygems`, `go`, optionally with
+        `__<index>` (400 otherwise).
+        If an active, unexpired override with the same key already exists for
+        the project, it is returned unchanged (201, `created: false`, its
+        stored `reason`), and no `OVERRIDE_CREATED` audit row or alert is
+        written.
       operationId: createOverride
       tags: [overrides]
       requestBody:
@@ -479,13 +654,24 @@ paths:
               $ref: "#/components/schemas/CreatePolicyOverrideRequest"
       responses:
         "201":
-          description: Override created successfully
+          description: Override created, or the existing active override on the same key (`created` false)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/CreateOverrideResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Unknown project
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The project is disabled (#417); no override is created
+        "413":
+          description: Request body larger than 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/overrides/{id}:
     parameters:
@@ -520,18 +706,29 @@ paths:
     parameters:
       - $ref: "#/components/parameters/artifactId"
     post:
-      summary: Create policy override from artifact
+      summary: Create a project ALLOW override from an artifact
+      description: |
+        Requires `project_id`. The shared artifact status does not change.
+        The override's ecosystem, name and version come from the artifact row,
+        not from splitting the ID: for a Maven file
+        (`maven:{groupId}:{artifactId}:{version}:{filename}`) the override is
+        on `{groupId}:{artifactId}` and covers every file of the version.
+        A Docker row under a legacy (pre-#414/#415) name returns 409
+        `legacy_docker_artifact`: an override on it would never apply.
+        If the project already holds an active, unexpired ALLOW override on the
+        same key, it is returned unchanged (201, `created: false`, its stored
+        `reason`), and no `OVERRIDE_CREATED` audit row or alert is written.
       operationId: createArtifactOverride
       tags: [overrides]
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
               $ref: "#/components/schemas/CreateArtifactOverrideRequest"
       responses:
         "201":
-          description: Override created successfully
+          description: Override created, or the existing active override on the same key (`created` false)
           content:
             application/json:
               schema:
@@ -540,6 +737,14 @@ paths:
           $ref: "#/components/responses/NotFound"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "409":
+          description: "`legacy_docker_artifact`: the artifact is a legacy Docker row kept as history, or the project is disabled (#417); no override is created"
+        "413":
+          description: Request body larger than 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/stats/summary:
     get:
@@ -666,6 +871,7 @@ paths:
             schema:
               $ref: "#/components/schemas/CreateDockerTagRequest"
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Tag created or moved
           content:
@@ -803,6 +1009,7 @@ paths:
                     keys:manage). A scope the caller does not hold returns 403.
                   example: ["proxy:fetch", "scan:upload"]
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: API key created
           content:
@@ -872,6 +1079,7 @@ paths:
             schema:
               $ref: "#/components/schemas/APIKeyUpdateRequest"
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: The updated key (or the unchanged key if there was nothing to change)
           content:
@@ -1073,6 +1281,7 @@ paths:
                   enum: [strict, balanced, permissive]
                   description: The policy mode to set
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Policy mode updated
           content:
@@ -1092,8 +1301,8 @@ paths:
       operationId: rescanQuarantined
       tags: [admin]
       description: |
-        Moves all QUARANTINED artifacts to PENDING_SCAN status and triggers
-        rescans. Useful after policy mode changes or scanner updates. An audit
+        Moves all soft-quarantined artifacts to PENDING_SCAN status and triggers
+        rescans. Hard quarantines are skipped (ADR-023). Useful after policy mode changes or scanner updates. An audit
         log entry (RESCAN_QUEUED) is created for each artifact.
       responses:
         "200":
@@ -1135,6 +1344,7 @@ paths:
                 display_name: { type: string }
                 description:  { type: string }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Created
           content:
@@ -1175,17 +1385,33 @@ paths:
                 description:  { type: string }
                 enabled:      { type: boolean }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Updated
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Project" }
     delete:
-      summary: Soft-disable a project (metadata only in v1.2)
+      summary: Disable a project
       operationId: disableProject
       tags: [projects]
+      description: |
+        Sets `enabled=false` (same as `PATCH {"enabled": false}`); the row and its overrides are kept.
+        While disabled (#417):
+        - proxy requests whose Basic-auth user names the project are refused with
+          403 `{"error":"project_disabled"}` and a `PROJECT_DISABLED` audit row; they are never
+          served under the default or any other project, and the label is not lazily re-created;
+        - the project's ALLOW overrides do not apply (its DENY overrides keep blocking);
+        - creating overrides for it (`POST /api/v1/overrides`, `/projects/{id}/overrides`,
+          `/artifacts/{id}/override`, `/artifacts/{id}/release`), CVE ignores on its components
+          and SBOM uploads answer 409.
+        - `PROJECT_DISABLED` is written at most once per minute per (project, credential) per replica.
+        With `proxy_auth` off there is no project context at all, so disabling `default` has no effect there.
+        Other replicas notice the change within `projects.cache_ttl` (default 5m).
+        `PATCH {"enabled": true}` re-enables it with its overrides intact.
       responses:
         "204": { description: Disabled }
+        "404": { description: Not found }
 
   /api/v1/projects/{id}/artifacts:
     parameters:
@@ -1336,6 +1562,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/LicensePolicyUpdate" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Updated view
           content:
@@ -1358,6 +1585,50 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/LicensePolicyView" }
 
+  /api/v1/projects/{id}/notification-recipients:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: integer, format: int64 } }
+    get:
+      summary: List the project's new-CRITICAL notification recipients
+      operationId: getProjectNotificationRecipients
+      tags: [projects, vulnerabilities]
+      description: |
+        Addresses that receive one e-mail per scheduled rescan cycle when the
+        project's components get new CRITICAL findings. Requires `admin:read`.
+        See [New-CRITICAL notifications](../vuln-notifications.md).
+      responses:
+        "200":
+          description: Recipient list
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationRecipientsView" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      summary: Replace the project's notification recipients
+      operationId: putProjectNotificationRecipients
+      tags: [projects, vulnerabilities]
+      description: |
+        Replaces the whole list; an empty list turns notifications off for the
+        project. Entries are trimmed, lower-cased and de-duplicated. Each entry
+        must be a single bare address (no display name, no list, no line
+        breaks, at most 254 characters); at most 20 per project. A change
+        writes a `notification_recipients_changed` audit row with counts only.
+        Requires `admin:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NotificationRecipientsUpdate" }
+      responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "200":
+          description: Stored list
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationRecipientsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /api/v1/projects/{id}/overrides:
     parameters:
       - { in: path, name: id, required: true, schema: { type: integer, format: int64 } }
@@ -1370,8 +1641,21 @@ paths:
         `created_at DESC, id DESC`. Both active and revoked rows are included so
         the audit-trail panel on Project Detail can render history.
 
-        Backs the **Project license overrides** panel on Project Detail (see
-        [ADR-008](../adr/ADR-008-license-overrides-per-project.md)).
+        Each row carries `components`: the enabled components of this project
+        whose latest SBOM lists the overridden package (one batch lookup per
+        response). The Project Detail **Overrides** tab reads
+        `GET /projects/{id}/exceptions` instead, which adds the CVE ignores.
+
+        `auto_added=true` returns only rows that migration 041 copied into this
+        project (their `reason` ends with
+        `(auto-added to this project by migration 041)`), so an owner can
+        review and revoke copies the project does not need.
+      parameters:
+        - in: query
+          name: auto_added
+          required: false
+          schema: { type: boolean }
+          description: When `true`, return only rows auto-added by migration 041.
       responses:
         "200":
           description: Active + revoked per-project overrides
@@ -1384,6 +1668,7 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/ProjectOverride" }
+        "400": { description: "`auto_added` is not a boolean" }
         "404": { description: Project not found }
     post:
       summary: Create a per-project policy override (whitelist or blacklist)
@@ -1396,27 +1681,53 @@ paths:
         - `kind=deny` blocks the package even when policy would allow it (blacklist).
         - `scope=package` covers every version; `scope=version` requires `version` and matches it exactly.
 
-        Per-project DENY beats per-project ALLOW which beats global ALLOW.
-        Returns 409 when an active override of the same `(ecosystem, name, version, scope, kind)` already exists for this project.
+        Per-project DENY beats per-project ALLOW. Only this project's own rows apply; legacy global rows
+        (`project_id` NULL) never match (ADR-023, migration 041). No ALLOW lifts a hard quarantine.
+        Returns 409 when an active override of the same `(ecosystem, name, version, scope, kind)` already exists for this project,
+        or when the project is disabled (#417). An expired, never revoked override on the same key does not
+        count: it is revoked in the same transaction (with an `OVERRIDE_REVOKED` audit row) and the new row is created (#422).
 
-        This is the **canonical endpoint for license-block releases** since
-        migration 036 (ADR-008). The global `POST /api/v1/artifacts/{id}/release`
-        returns 409 + `next_action` when called against a license-quarantined
-        artifact and points the caller here.
+        This endpoint and `POST /api/v1/artifacts/{id}/release` (which also needs `project_id`
+        since ADR-023) both create per-project license-block releases. The release endpoint has
+        no license-specific 409 any more.
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: "#/components/schemas/ProjectOverrideRequest" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Override created
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ProjectOverride" }
-        "400": { description: Invalid request body }
+        "400": { description: "Invalid request body, an unknown ecosystem (stored lowercase; `pypi`, `npm`, `docker`, `nuget`, `maven`, `rubygems`, `go`, optionally `__<index>`), an `expires_at` that is not in the future, a non-ASCII NuGet / PyPI name, or a Docker name that is not a `_pull_`/`_push_` artifact name" }
         "404": { description: Project not found }
-        "409": { description: Duplicate active override }
+        "409": { description: "Duplicate active, unexpired override (NuGet names compared case-insensitively), or the project is disabled" }
+
+  /api/v1/projects/{id}/exceptions:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: integer, format: int64 } }
+    get:
+      summary: List every active exception of a project
+      operationId: getProjectExceptions
+      tags: [projects, overrides]
+      description: |
+        Backs the **Overrides** tab of Project Detail. Returns, in one
+        response, the project's non-revoked policy overrides (each with the
+        components that pull the package in) and the active CVE ignores of
+        all its components. CVE ignores stay per component and are read-only
+        here; manage them under `/vulnerabilities/components/{id}/ignores`.
+        A constant number of queries, no per-row lookups.
+      responses:
+        "200":
+          description: Active exceptions of the project
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProjectExceptions" }
+        "400": { description: Invalid project id }
+        "404": { description: Project not found }
 
   /api/v1/projects/{id}/overrides/{overrideId}/revoke:
     parameters:
@@ -1440,6 +1751,7 @@ paths:
               properties:
                 reason: { type: string, description: Free-form revoke reason for the audit log }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Override revoked (or already revoked)
           content:
@@ -1482,6 +1794,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/GlobalLicensePolicyUpdate" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Updated view
           content:
@@ -1562,7 +1875,7 @@ paths:
           in: path
           required: true
           schema: { type: string }
-          description: Project label (per ADR-001)
+          description: Project label (per ADR-001); trimmed and lowercased before lookup, like the proxy Basic-auth user
         - name: name
           in: path
           required: true
@@ -1589,6 +1902,8 @@ paths:
         "400": { description: SBOM body fails structural validation (depth/component/string limits) }
         "401": { description: Missing or invalid Bearer PAT }
         "403": { description: PAT does not carry the scan:upload scope }
+        "404": { description: Unknown project label }
+        "409": { description: The project is disabled (#417) }
         "413": { description: SBOM body exceeds vuln_scan.max_sbom_bytes }
         "415": { description: Unsupported Content-Type (must be application/vnd.cyclonedx+json) }
         "422": { description: Per-project component cap reached }
@@ -1686,6 +2001,7 @@ paths:
                 enabled:      { type: boolean }
                 ai_enabled:   { type: boolean }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "204": { description: Updated }
         "400": { description: Invalid request body }
         "404": { description: Component not found }
@@ -1735,15 +2051,34 @@ paths:
                 type: object
                 properties:
                   scan_run_id: { type: integer, format: int64 }
-        "404": { description: Component not found or has no SBOMs to rescan }
+        "400": { description: "The component has no prior scan to rescan; upload an SBOM first" }
+        "404": { description: Component not found }
+        "409":
+          description: |
+            The component's last scan is no longer its newest: a scan is pending or
+            running, or an SBOM upload was scanned after the last scan was read.
+            Replaying the older SBOM would publish it over the newer scan, so no run
+            is created (#423). Retry once the in-flight scan has finished. Also
+            returned when the component's project is disabled (#417): a disabled
+            project gets no scans; re-enable it first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
         "429": { description: Rate-limited }
+        "500": { description: "Replay failed (for example an SBOM integrity violation on read)" }
 
   /api/v1/vulnerabilities/components/{id}/ignores:
     get:
-      summary: List CVE ignore records for a component (active + revoked + expired)
+      summary: List CVE ignore records for a component (active; `include=expired` adds recently revoked/expired)
       operationId: listComponentIgnores
       tags: [vuln-scan]
-      parameters: [{ name: id, in: path, required: true, schema: { type: integer, format: int64 } }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, format: int64 } }
+        - name: include
+          in: query
+          required: false
+          description: "`expired` adds `expired`: ignores revoked (manually or by the expiry sweep) in the last 60 days."
+          schema: { type: string, enum: [expired] }
       responses:
         "200":
           description: Ignore list
@@ -1754,6 +2089,11 @@ paths:
                 properties:
                   items:
                     type: array
+                    description: Active ignores (not revoked, not past `expires_at`).
+                    items: { $ref: "#/components/schemas/Ignore" }
+                  expired:
+                    type: array
+                    description: Present only with `include=expired`.
                     items: { $ref: "#/components/schemas/Ignore" }
 
     post:
@@ -1771,13 +2111,15 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/IgnoreCreateRequest" }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "201":
           description: Ignore created
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Ignore" }
         "400": { description: Invalid request body }
-        "409": { description: Per-component ignore cap (100) reached }
+        "409": { description: "An identical active ignore already exists, or the component's project is disabled (#417)" }
+        "429": { description: Per-component ignore cap reached }
 
   /api/v1/vulnerabilities/components/{id}/ignores/{ignoreId}:
     delete:
@@ -1947,6 +2289,7 @@ paths:
                 package_name:    { type: string }
                 package_version: { type: string }
       responses:
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "200":
           description: Draft reason
           content:
@@ -1987,7 +2330,11 @@ components:
       name: id
       in: path
       required: true
-      description: Artifact identifier in the form `ecosystem:name:version`
+      description: |
+        Artifact identifier in the form `ecosystem:name:version[:...]`. Some
+        ecosystems append segments: a PyPI file ID adds the filename, a Maven
+        ID is `maven:{groupId}:{artifactId}:{version}:{filename}` (one ID per
+        repository file).
       schema:
         type: string
         example: "pypi:requests:2.31.0"
@@ -2009,6 +2356,7 @@ components:
     per_page:
       name: per_page
       in: query
+      description: Page size, 1-200. A value outside that range, or one that does not parse, falls back to 50.
       schema:
         type: integer
         default: 50
@@ -2016,6 +2364,15 @@ components:
         maximum: 200
 
   responses:
+    PayloadTooLarge:
+      description: |
+        Request body larger than 1 MiB, the cap on every admin API route under
+        `/api/v1` (some routes set a lower cap). Over-cap bodies are refused
+        before the handler runs, with or without a Content-Length.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
     NotFound:
       description: Resource not found
       content:
@@ -2030,6 +2387,28 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
 
   schemas:
+    NotificationRecipientsView:
+      type: object
+      required: [project_id, recipients, delivery_enabled]
+      properties:
+        project_id: { type: integer, format: int64 }
+        recipients:
+          type: array
+          items: { type: string, format: email }
+          example: ["oncall@example.com", "team@example.com"]
+        delivery_enabled:
+          type: boolean
+          description: |
+            Mirrors `vuln_scan.notifications.enabled`. When false the list is
+            stored but no e-mail is sent.
+    NotificationRecipientsUpdate:
+      type: object
+      required: [recipients]
+      properties:
+        recipients:
+          type: array
+          maxItems: 20
+          items: { type: string, format: email, maxLength: 254 }
     APIKey:
       type: object
       properties:
@@ -2234,6 +2613,33 @@ components:
               example: "pypi:requests:2.31.0"
             status:
               $ref: "#/components/schemas/ArtifactStatusObject"
+            has_override:
+              type: boolean
+              description: |
+                TRUE when at least one active (not revoked, not expired)
+                per-project override (ALLOW or DENY) covers this artifact —
+                version-scoped for this version or package-scoped. Names are
+                compared in canonical form (NuGet case-insensitive, PyPI
+                PEP 503). Set on both the list and the detail endpoint.
+            components:
+              type: array
+              description: |
+                List endpoint only. Enabled components whose latest successful SBOM
+                scan lists this exact package version, ordered by project label and
+                component name. Omitted when none (e.g. the project has no scans).
+                Informational only — never used for policy decisions.
+              items:
+                $ref: "#/components/schemas/ArtifactComponentRef"
+
+    ArtifactComponentRef:
+      type: object
+      required: [id, project_id, project_label, name]
+      properties:
+        id: { type: integer, format: int64, description: Component id }
+        project_id: { type: integer, format: int64 }
+        project_label: { type: string }
+        name: { type: string }
+        display_name: { type: string }
 
     ArtifactDetail:
       description: Artifact detail response (returned by GET /api/v1/artifacts/{id})
@@ -2245,6 +2651,21 @@ components:
               type: array
               items:
                 $ref: "#/components/schemas/ScanResult"
+            used_by_projects:
+              type: array
+              description: |
+                Enabled projects that requested this artifact (from
+                `artifact_project_usage`), most recently used first, at most
+                100. The admin UI offers them first in the release dialog's
+                project picker.
+              items:
+                type: object
+                required: [id, label, display_name, last_used_at]
+                properties:
+                  id: { type: integer, format: int64, example: 3 }
+                  label: { type: string, example: team-a }
+                  display_name: { type: string, example: Team A }
+                  last_used_at: { type: string, format: date-time }
 
     ArtifactPage:
       type: object
@@ -2418,6 +2839,10 @@ components:
           enum: [CLEAN, QUARANTINED]
         artifact_id:
           type: string
+        scope:
+          type: string
+          enum: [file, version]
+          description: Quarantine only — what was quarantined (see POST /artifacts/{id}/quarantine).
 
     AuditEntry:
       type: object
@@ -2431,7 +2856,7 @@ components:
           format: date-time
         event_type:
           type: string
-          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, api_key_scope_changed, api_key_renamed, api_key_regenerated]
+          enum: [SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED, OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION, ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED, PROJECT_NOT_FOUND, PROJECT_DISABLED, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, sbom_uploaded, scan_run_failed, rescan_triggered, ignore_created, ignore_revoked, ignore_expired, ai_draft_called, ai_draft_accepted, anomaly_acknowledged, api_key_scope_changed, super_token_used, repo_url_changed, sbom_integrity_violation, api_key_renamed, api_key_regenerated, scan_run_reaped, vuln_notification_sent, notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected, ignore.expired]
         artifact_id:
           type: string
         client_ip:
@@ -2464,11 +2889,39 @@ components:
 
     PolicyOverride:
       type: object
-      required: [id, ecosystem, name, scope, created_by, created_at, revoked]
+      required: [id, ecosystem, name, scope, kind, created_by, created_at, revoked]
       properties:
         id:
           type: integer
           format: int64
+        project_id:
+          type: [integer, "null"]
+          format: int64
+          description: Owning project. `null` marks a legacy global row, which never matches.
+          example: 3
+        project_label:
+          type: string
+          description: |
+            Label of the owning project (list endpoint only). Empty for a
+            legacy global row.
+          example: team-a
+        components:
+          type: array
+          description: |
+            List endpoint only. Enabled components of the owning project whose
+            latest SBOM scan lists the overridden package (any version for a
+            package-scope override, the exact version for a version-scope
+            override). Always an array; empty when the project has no
+            vulnerability scan, for docker packages (no purl mapping) and for
+            legacy global rows. Informational only — overrides stay per
+            project, and a new component with the same dependency uses the
+            project override automatically.
+          items:
+            $ref: "#/components/schemas/ArtifactComponentRef"
+        kind:
+          type: string
+          enum: [allow, deny]
+          example: allow
         ecosystem:
           type: string
           description: Package ecosystem
@@ -2492,8 +2945,12 @@ components:
           example: "False positive: safe package"
         created_by:
           type: string
-          description: User ID or API key that created the override
-          example: admin
+          description: |
+            E-mail of the signed-in user who created the override, or `api`
+            when the request carried no e-mail (auth disabled, or the global
+            super-token, which has no e-mail). Rows copied by
+            migration 041 keep the author of their source row.
+          example: alice@example.com
         created_at:
           type: string
           format: date-time
@@ -2549,12 +3006,12 @@ components:
       required: [ecosystem, name, scope, kind, reason]
       properties:
         ecosystem: { type: string, example: npm }
-        name:      { type: string, example: lodash }
+        name:      { type: string, example: lodash, description: "Stored in the ecosystem's canonical form: NuGet lowercased, PyPI PEP 503 normalised, other ecosystems as typed. The response echoes the stored name." }
         version:   { type: string, description: "Required when scope=version, ignored when scope=package", example: "4.17.21" }
         scope:     { type: string, enum: [package, version] }
         kind:      { type: string, enum: [allow, deny], description: "allow = whitelist, deny = blacklist" }
         reason:    { type: string, description: "Mandatory — written to the audit log for traceability" }
-        expires_at: { type: string, format: date-time, description: "Optional. After this point the override stops applying (the row stays for audit)" }
+        expires_at: { type: string, format: date-time, description: "Optional. After this point the override stops applying (the row stays for audit). Must be in the future (400 otherwise)." }
 
     ProjectOverride:
       type: object
@@ -2573,6 +3030,47 @@ components:
         expires_at: { type: [string, "null"], format: date-time }
         revoked:    { type: boolean }
         revoked_at: { type: [string, "null"], format: date-time }
+        components:
+          type: array
+          description: |
+            List responses only (`GET /projects/{id}/overrides` and
+            `GET /projects/{id}/exceptions`). Enabled components of this
+            project whose latest SBOM scan lists the overridden package.
+            Always an array; empty without a vulnerability scan.
+          items: { $ref: "#/components/schemas/ArtifactComponentRef" }
+
+    ProjectCVEIgnore:
+      type: object
+      description: An active CVE ignore of one of the project's components (read-only here).
+      required: [id, component_id, component_name, component_enabled, cve_id, package_name, reason, created_by_email, created_at]
+      properties:
+        id:                     { type: integer, format: int64 }
+        component_id:           { type: integer, format: int64, description: "Link target: /vulnerabilities/components/{component_id} in the UI" }
+        component_name:         { type: string }
+        component_display_name: { type: string }
+        component_enabled:      { type: boolean, description: "False for a disabled component; its ignores are listed, marked, not hidden" }
+        cve_id:                 { type: string, example: CVE-2024-0001 }
+        package_name:           { type: string }
+        package_version:        { type: string, description: Empty for a per-package ignore }
+        reason:                 { type: string }
+        created_by_email:       { type: string }
+        created_at:             { type: string, format: date-time }
+        expires_at:             { type: [string, "null"], format: date-time }
+
+    ProjectExceptions:
+      type: object
+      required: [project_id, project_label, overrides, cve_ignores]
+      properties:
+        project_id:    { type: integer, format: int64 }
+        project_label: { type: string }
+        overrides:
+          type: array
+          description: Non-revoked policy overrides of the project, newest first (expired rows included; check `expires_at`).
+          items: { $ref: "#/components/schemas/ProjectOverride" }
+        cve_ignores:
+          type: array
+          description: Active (not revoked, not past `expires_at`) CVE ignores of every component of the project (disabled components included, flagged by `component_enabled`), ordered by component name and CVE id.
+          items: { $ref: "#/components/schemas/ProjectCVEIgnore" }
 
     PolicyOverridePage:
       type: object
@@ -2591,8 +3089,17 @@ components:
 
     CreatePolicyOverrideRequest:
       type: object
-      required: [ecosystem, name, scope]
+      required: [project_id, ecosystem, name, scope]
       properties:
+        project_id:
+          type: integer
+          format: int64
+          description: Project that owns the override
+          example: 3
+        kind:
+          type: string
+          enum: [allow, deny]
+          default: allow
         ecosystem:
           type: string
           description: Package ecosystem
@@ -2617,7 +3124,13 @@ components:
 
     CreateArtifactOverrideRequest:
       type: object
+      required: [project_id]
       properties:
+        project_id:
+          type: integer
+          format: int64
+          description: Project that owns the ALLOW override
+          example: 3
         reason:
           type: string
           description: Reason for override
@@ -2742,12 +3255,21 @@ components:
 
     CreateOverrideResponse:
       type: object
-      required: [id, ecosystem, name, scope, reason]
+      required: [id, created, project_id, ecosystem, name, scope, kind, reason]
       description: Response from POST /api/v1/overrides (subset of PolicyOverride fields)
       properties:
         id:
           type: integer
           format: int64
+        created:
+          type: boolean
+          description: false when an existing active override on the same key was returned unchanged
+        project_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+          enum: [allow, deny]
         ecosystem:
           type: string
           example: pypi
@@ -2765,10 +3287,16 @@ components:
 
     CreateArtifactOverrideResponse:
       type: object
-      required: [id, artifact_id, scope, reason]
+      required: [id, created, artifact_id, project_id, scope, reason]
       description: Response from POST /api/v1/artifacts/{id}/override
       properties:
         id:
+          type: integer
+          format: int64
+        created:
+          type: boolean
+          description: false when an existing active override on the same key was returned unchanged
+        project_id:
           type: integer
           format: int64
         artifact_id:
@@ -2857,7 +3385,9 @@ components:
         description: { type: string }
         created_at:  { type: string, format: date-time }
         created_via: { type: string, enum: [lazy, api, seed] }
-        enabled:     { type: boolean }
+        enabled:
+          type: boolean
+          description: "false = disabled: proxy requests are refused (403 `project_disabled`), its ALLOW overrides do not apply and no override can be created for it"
 
     LicensePolicyView:
       type: object
@@ -2940,7 +3470,7 @@ components:
             high_count:          { type: integer }
             medium_count:        { type: integer }
             low_count:           { type: integer }
-            new_critical_count:  { type: integer, description: "Δ vs the previous successful run" }
+            new_critical_count:  { type: integer, description: "Δ vs the previous successful run (unsuppressed findings only). On a component's first run every finding is new, so it equals critical_count." }
             new_high_count:      { type: integer }
             stale:               { type: boolean, description: "True when last_scan_at is older than vuln_scan.stale_threshold" }
 

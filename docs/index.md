@@ -15,13 +15,15 @@ Shieldoo Gate is a transparent caching proxy that scans every artifact before se
 - [Scanners](scanners.md) — scan engine, built-in and external scanners, aggregation, threat feed and its [health / failure escalation](scanners.md#feed-health-and-failure-escalation), [scratch cleanup / temp janitor](scanners.md#scratch-cleanup-temp-janitor)
 - [SBOM Export](sbom.md) — per-project CycloneDX 1.5 SBOM download (`GET /api/v1/projects/{id}/sbom`)
   - [Version-Diff Scanner](scanners/version-diff.md) — AI-driven cross-version semantic analysis (replaces v1.x heuristic, see [ADR-005](adr/ADR-005-ai-driven-version-diff.md))
-- [Vulnerability Scan](vulnerability-scan.md) — push-from-CI CycloneDX SBOM scanning (OSV + Trivy), [background schedulers](vulnerability-scan.md#background-schedulers) (rescan, stale-run reaper, retention), per-component CVE ignore lifecycle, [scan delta and alerting](vulnerability-scan.md#scan-delta-and-alerting), optional AI surfaces (see [ADR-007](adr/ADR-007-vulnerability-scan.md))
+- [Vulnerability Scan](vulnerability-scan.md) — push-from-CI CycloneDX SBOM scanning (OSV + Trivy), [background schedulers](vulnerability-scan.md#background-schedulers) (rescan, stale-run reaper, retention), per-component CVE ignore lifecycle, [finding severity](vulnerability-scan.md#finding-severity) (CVSS v3/v4 vector scoring), [scan delta and alerting](vulnerability-scan.md#scan-delta-and-alerting), [artifact to component mapping](vulnerability-scan.md#artifact-to-component-mapping), optional AI surfaces (see [ADR-007](adr/ADR-007-vulnerability-scan.md))
+  - [New-CRITICAL notifications](vuln-notifications.md) — per-project e-mail recipients for new CRITICAL findings from the scheduled rescan, idempotent per scan run
 - [Protocol Adapters](adapters.md) — PyPI, npm, NuGet, Docker, Maven, RubyGems, Go Modules proxy implementations and routing
 - [Policy Engine](policy.md) — evaluation order, overrides, allowlists, aggregation rules, policy tiers (v1.2), AI triage
 - [Configuration](configuration.md) — full `config.yaml` reference, environment variables, Go structs
   - [Authentication](configuration.md) — OIDC admin API authentication (v1.1) — see the `auth:` block in the config reference
   - [Alerts](configuration.md) — webhook, Slack, and email notification channels — see the `alerts:` block in the config reference
 - [Deployment](deployment.md) — Docker Compose, Kubernetes (Helm), local development, client configuration, testing, [Prometheus metrics](deployment.md#prometheus-metrics)
+- [Upgrading to this release](deployment.md#upgrading-to-this-release) — upgrade checklist for per-project overrides (epic #382): before and after the upgrade, behaviour changes
 - [Continuous Integration & Security Scanning](development/ci.md) — the `ci.yml` (build/lint/test) and `codeql.yml` (CodeQL + govulncheck) workflows, plus UI ESLint config
 - [E2E Testing](development/e2e-testing.md) — the E2E shell suite: stack architecture, the test harness, full test inventory, and an in-depth guide to how **multi-upstream-index** behaviour is tested (the scan+cache release gate)
 - [UI Test Suite](development/ui-e2e.md) — the standalone Playwright suite for the admin UI: visual-regression baselines + interaction flows, run against a dedicated deterministic gate in a pinned browser container (`make test-ui`)
@@ -31,7 +33,7 @@ Shieldoo Gate is a transparent caching proxy that scans every artifact before se
 
 - [API Reference](api/) — OpenAPI 3.1 spec for the REST API
 - [`shdg` CLI](cli/shdg.md) — push CycloneDX SBOMs to the vulnerability-scan API from CI
-- [Architecture Decision Records](adr/) — ADR-001 through ADR-022 (latest accepted: [ADR-022 — Version-aware scan delta, CVE-level resolution](adr/ADR-022-version-aware-scan-delta.md); [ADR-020 — Verdict semantics when the threat feed is empty](adr/ADR-020-threat-feed-empty-verdict.md) is **proposed/draft**)
+- [Architecture Decision Records](adr/) — ADR-001 through ADR-024 (latest accepted: [ADR-024 — Admin session lifetime](adr/ADR-024-admin-session-lifetime.md) and [ADR-023 — Per-project override precedence](adr/ADR-023-per-project-override-precedence.md); [ADR-020 — Verdict semantics when the threat feed is empty](adr/ADR-020-threat-feed-empty-verdict.md) is **proposed/draft**)
 - [`SECURITY.md`](../SECURITY.md) — how to report a vulnerability (GitHub Private Vulnerability Reporting), SLA, safe harbor, scope
 - [Planned Features](features/index.md) — re-baselined roadmap (2026-06-24): where Shieldoo Gate sits vs the package-firewall and ASPM tool families, plus the prioritized, forward-looking backlog (version cooldown, developer CLI, inbound provenance, dependency graph, then compliance/SIEM/RBAC)
 
@@ -44,7 +46,8 @@ Client (pip / docker / npm / dotnet)
 Shieldoo Gate Protocol Adapter
     │
     ├── Cached? → quarantine check → SHA256 integrity check → serve
-    │                                → mismatch? → INTEGRITY_VIOLATION → quarantine (403)
+    │                                → mismatch? → re-check under the artifact lock
+    │                                  → still a mismatch? → INTEGRITY_VIOLATION → quarantine (403)
     │
     └── Not cached → download → upstream integrity check → scan → policy
                                 → SHA256 changed? → INTEGRITY_VIOLATION → quarantine (403)
@@ -111,6 +114,7 @@ Shieldoo Gate Protocol Adapter
 | — | License policy enforcement (SPDX, per-project overrides) — see [Policy Engine](policy.md) | Done (v1.2) |
 | — | Per-project, per-package overrides — whitelist or blacklist a single package within one project, with revoke (see [ADR-006](adr/ADR-006-per-project-package-overrides.md) and the [Policy Engine](policy.md#policy-overrides) doc) | Done |
 | — | Per-project license overrides — release a license-blocked artifact for one project only, without touching global policy (see [ADR-008](adr/ADR-008-license-overrides-per-project.md) and the [License-block releases live per-project](policy.md#policy-overrides) section) | Done |
+| — | Project Overrides tab — every active exception of a project on one screen (overrides grouped by ecosystem with revoke, CVE ignores read-only) plus the components that pull in each overridden package (see [Policy Engine](policy.md#admin-ui-overrides-page-project-overrides-tab-and-release-dialog)) | Done |
 | — | [Vulnerability scan](vulnerability-scan.md) — push-from-CI CycloneDX SBOM scanning with OSV+Trivy, scheduled rescans, per-component CVE ignore lifecycle, optional AI surfaces (anomaly detection, ignore-reason drafting, fix-path insights) — see [ADR-007](adr/ADR-007-vulnerability-scan.md) | Done |
 | — | [`shdg` CLI](cli/shdg.md) — cross-platform CI helper that bundles a SHA-256-pinned Trivy, generates the CycloneDX SBOM from a project directory or a built container image (`--image <ref>` runs `trivy image` to capture OS-layer packages), uploads it, and exits non-zero on new criticals/highs (linux/darwin amd64+arm64, windows/amd64) | Done |
 
@@ -121,6 +125,7 @@ Every proxy request authenticates with **HTTP Basic Auth**: `PROJECT:TOKEN`. The
 - **Don't care about projects?** Use `default` as the username. Migration 018 seeds this project on first boot.
 - **Want segmentation?** Pick any label matching `[a-z0-9][a-z0-9_-]{0,63}` (e.g. `backend-team`, `data-pipeline`, `ci-jenkins`). In **lazy** mode (default) the project auto-creates on first use.
 - **Need strong separation?** Run in **strict** mode and have an admin pre-create projects at `POST /api/v1/projects`. Per-project license policy overrides — see [Policy Engine](policy.md) — work in both modes.
+- **Disabled projects are refused.** After an admin disables a project (`DELETE /api/v1/projects/{id}` or `PATCH {"enabled": false}`), every proxy request with that label gets **403 `project_disabled`** (audited as `PROJECT_DISABLED`); the gate never falls back to `default` or another project. Re-enable with `PATCH {"enabled": true}`. With proxy auth off (`proxy_auth.enabled=false`) there is no project context, so disabling `default` has no effect.
 
 ```bash
 # pip / uv

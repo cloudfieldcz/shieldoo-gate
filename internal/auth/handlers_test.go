@@ -16,6 +16,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
 // stubIDP serves a minimal OIDC discovery document. issuer must equal the server URL.
@@ -46,7 +47,7 @@ func newAuthHandlersForTest(t *testing.T, srvURL string) *auth.AuthHandlers {
 	db, err := config.InitDB(config.SQLiteMemoryConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
-	store := auth.NewSessionStore(db, time.Hour)
+	store := auth.NewSessionStore(db, time.Hour, 12*time.Hour)
 	t.Cleanup(store.Stop)
 
 	h, err := auth.NewAuthHandlers(auth.AuthConfig{
@@ -102,7 +103,7 @@ func newLogoutHandlers(t *testing.T, endSession string) (*auth.AuthHandlers, *au
 	db, err := config.InitDB(config.SQLiteMemoryConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
-	store := auth.NewSessionStore(db, time.Hour)
+	store := auth.NewSessionStore(db, time.Hour, 12*time.Hour)
 	t.Cleanup(store.Stop)
 	h, err := auth.NewAuthHandlers(auth.AuthConfig{
 		Enabled:               true,
@@ -232,4 +233,94 @@ func TestHandleLogout_MalformedEndSession_DegradesAndNeverLogsIDToken(t *testing
 	assert.NotContains(t, buf.String(), secret, "logs must never contain the id_token")
 	_, ok := store.Validate(sid)
 	assert.False(t, ok, "session must be revoked even when the end-session URL is malformed")
+}
+
+func TestHandleRefresh_NearMaxLifetime_CookieMaxAgeCappedAtRemaining(t *testing.T) {
+	srv := stubIDP(t, false)
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	// Idle TTL 1h, but only 30m of absolute lifetime: the refreshed cookie must not outlive it.
+	store := auth.NewSessionStore(db, time.Hour, 30*time.Minute)
+	t.Cleanup(store.Stop)
+	h, err := auth.NewAuthHandlers(auth.AuthConfig{
+		Enabled:        true,
+		IssuerURL:      srv.URL,
+		ClientID:       "shieldoo-gate",
+		RedirectURL:    "http://localhost:8080/auth/callback",
+		CookieInsecure: true,
+	}, store)
+	require.NoError(t, err)
+	sid, err := store.Create(&auth.UserInfo{Email: "op@example.com"}, "")
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	req.AddCookie(&http.Cookie{Name: "shieldoo_session", Value: sid})
+	rr := httptest.NewRecorder()
+	h.HandleRefresh(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	cookies := rr.Result().Cookies()
+	require.Len(t, cookies, 1)
+	assert.Equal(t, sid, cookies[0].Value)
+	assert.LessOrEqual(t, cookies[0].MaxAge, 30*60)
+	assert.Greater(t, cookies[0].MaxAge, 30*60-10)
+}
+
+func TestHandleRefresh_UnknownSession_Returns401(t *testing.T) {
+	h, _ := newLogoutHandlers(t, "")
+	req := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	req.AddCookie(&http.Cookie{Name: "shieldoo_session", Value: "nope"})
+	rr := httptest.NewRecorder()
+	h.HandleRefresh(rr, req)
+	assert.Equal(t, http.StatusUnauthorized, rr.Code)
+}
+
+// A row stored before the absolute cap existed (or before session_max_lifetime was
+// shortened) can carry an expires_at far beyond created_at + max lifetime. Both the auth
+// middleware and /auth/refresh must reject it with 401 instead of honouring expires_at.
+func TestLegacySessionPastMaxLifetime_MiddlewareAndRefresh_Return401(t *testing.T) {
+	srv := stubIDP(t, false)
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	store := auth.NewSessionStore(db, 15*time.Minute, 12*time.Hour)
+	t.Cleanup(store.Stop)
+	h, err := auth.NewAuthHandlers(auth.AuthConfig{
+		Enabled:        true,
+		IssuerURL:      srv.URL,
+		ClientID:       "shieldoo-gate",
+		RedirectURL:    "http://localhost:8080/auth/callback",
+		CookieInsecure: true,
+	}, store)
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	for _, id := range []string{"legacy-mw", "legacy-refresh"} {
+		require.NoError(t, db.CreateSession(model.Session{
+			ID: id, Email: "op@example.com",
+			CreatedAt: now.Add(-13 * time.Hour), LastSeenAt: now.Add(-13 * time.Hour),
+			ExpiresAt: now.Add(30 * 24 * time.Hour),
+		}))
+	}
+
+	protected := auth.NewOIDCMiddleware(store).Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("handler must not run for a session past its absolute lifetime")
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/artifacts", nil)
+	req.AddCookie(&http.Cookie{Name: "shieldoo_session", Value: "legacy-mw"})
+	rr := httptest.NewRecorder()
+	protected.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusUnauthorized, rr.Code)
+
+	req = httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	req.AddCookie(&http.Cookie{Name: "shieldoo_session", Value: "legacy-refresh"})
+	rr = httptest.NewRecorder()
+	h.HandleRefresh(rr, req)
+	assert.Equal(t, http.StatusUnauthorized, rr.Code)
+
+	for _, id := range []string{"legacy-mw", "legacy-refresh"} {
+		_, err := db.GetSession(id)
+		assert.Error(t, err, "over-limit session %s must be deleted", id)
+	}
 }

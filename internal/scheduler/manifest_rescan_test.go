@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/component"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scheduler"
 )
 
@@ -149,4 +151,81 @@ func TestManifestRescan_ShortTimeout_KeepsTheFifteenMinuteFloor(t *testing.T) {
 	assert.Contains(t, out, `"grace":"15m0s"`)
 	assert.Contains(t, out, `"stuck":true`)
 	assert.Contains(t, out, `"level":"warn"`)
+}
+
+// orderingScanService records the sweep's Run calls; embedding the interface leaves the
+// methods the sweep does not use unimplemented.
+type orderingScanService struct {
+	component.ScanService
+	mu     sync.Mutex
+	events *[]string
+}
+
+func (o *orderingScanService) Replay(context.Context, int64, int64, string, string) (*component.ScanRun, error) {
+	return &component.ScanRun{ID: 99}, nil
+}
+
+func (o *orderingScanService) Run(context.Context, int64) error {
+	time.Sleep(20 * time.Millisecond) // a slow scan: the hook must still come after it
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	*o.events = append(*o.events, "run")
+	return nil
+}
+
+func TestManifestRescan_RunOnce_AfterCycleHookRunsAfterSweep(t *testing.T) {
+	db := reaperTestDB(t)
+	for _, name := range []string{"a", "b"} {
+		id := seedReaperComponent(t, db, name)
+		_, err := db.Exec(`UPDATE components SET last_scan_id = 1 WHERE id = ?`, id)
+		require.NoError(t, err)
+	}
+
+	var events []string
+	svc := &orderingScanService{events: &events}
+	s := scheduler.NewManifestRescanScheduler(scheduler.ManifestRescanConfig{}, db, nil, svc).
+		WithAfterCycle(func(context.Context) {
+			svc.mu.Lock()
+			defer svc.mu.Unlock()
+			events = append(events, "hook")
+		})
+	s.RunOnce(context.Background())
+
+	assert.Equal(t, []string{"run", "run", "hook"}, events,
+		"the hook runs once, after every rescan of the sweep finished")
+}
+
+func TestManifestRescan_RunOnce_NothingToRescan_HookStillCalled(t *testing.T) {
+	db := reaperTestDB(t)
+	seedReaperComponent(t, db, "gate")
+
+	calls := 0
+	s := scheduler.NewManifestRescanScheduler(scheduler.ManifestRescanConfig{}, db, nil, nil).
+		WithAfterCycle(func(context.Context) { calls++ })
+	s.RunOnce(context.Background())
+
+	assert.Equal(t, 1, calls, "the hook runs after every sweep, also when nothing was rescanned")
+}
+
+// A disabled project gets no exceptions and no scans: its components drop out
+// of the sweep.
+func TestManifestRescan_RunOnce_DisabledProject_ComponentSkipped(t *testing.T) {
+	db := reaperTestDB(t)
+	res, err := db.Exec(`INSERT INTO projects (label, created_at, created_via, enabled) VALUES ('off', CURRENT_TIMESTAMP, 'api', FALSE)`)
+	require.NoError(t, err)
+	offID, err := res.LastInsertId()
+	require.NoError(t, err)
+	on := seedReaperComponent(t, db, "on")
+	res, err = db.Exec(`INSERT INTO components (project_id, name, ecosystem, enabled, last_scan_id) VALUES (?, 'off', 'oci', 1, 1)`, offID)
+	require.NoError(t, err)
+	_, err = res.LastInsertId()
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE components SET last_scan_id = 1 WHERE id = ?`, on)
+	require.NoError(t, err)
+
+	var events []string
+	svc := &orderingScanService{events: &events}
+	scheduler.NewManifestRescanScheduler(scheduler.ManifestRescanConfig{}, db, nil, svc).RunOnce(context.Background())
+
+	assert.Equal(t, []string{"run"}, events, "only the enabled project's component is rescanned")
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/rs/zerolog/log"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
@@ -111,63 +112,51 @@ func NewAzureBlobStore(cfg config.AzureBlobConfig) (*AzureBlobStore, error) {
 	return store, nil
 }
 
-// objectKey builds the blob key for an artifact.
-// Format: {prefix}/{ecosystem}/{name}/{version}/{sha256}
-// When filename is non-empty (4-segment ID): {prefix}/{ecosystem}/{name}/{version}/{filename}/{sha256}
-func (s *AzureBlobStore) objectKey(eco, name, version, filename, sha string) string {
-	var parts []string
-	if filename != "" {
-		parts = []string{eco, name, version, filename, sha}
-	} else {
-		parts = []string{eco, name, version, sha}
-	}
-	key := strings.Join(parts, "/")
+// objectKey builds the blob key for an artifact:
+// {prefix}/{segment}/.../{segment}/{sha256}, one level per ':'-separated
+// segment of the artifact ID, with '/' and '%' inside a segment escaped
+// (see cache.ObjectKeySegments, #423).
+func (s *AzureBlobStore) objectKey(segments []string, sha string) string {
+	key := strings.Join(append(append([]string{}, segments...), sha), "/")
 	if s.prefix != "" {
 		key = s.prefix + "/" + key
 	}
 	return key
 }
 
-// objectKeyPrefixFromID builds a key prefix from an artifact ID (eco:name:version[:filename]).
+// objectKeyPrefixFromID builds the key prefix (ending in "/") under which the
+// artifact's object sits. Used by Get/Delete, which do not know the sha256;
+// only direct children of this prefix belong to the artifact
+// (cache.IsDirectChild), deeper keys belong to longer IDs.
 func (s *AzureBlobStore) objectKeyPrefixFromID(artifactID string) (string, error) {
-	eco, name, version, filename, err := parseArtifactID(artifactID)
+	segments, err := cache.ObjectKeySegments(artifactID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("azure blob cache: %w", err)
 	}
-	var parts []string
-	if filename != "" {
-		parts = []string{eco, name, version, filename}
-	} else {
-		parts = []string{eco, name, version}
-	}
-	prefix := strings.Join(parts, "/")
+	prefix := strings.Join(segments, "/")
 	if s.prefix != "" {
 		prefix = s.prefix + "/" + prefix
 	}
 	return prefix + "/", nil
 }
 
-// parseArtifactID splits "eco:name:version[:filename]" into its components.
-// Returns empty filename for 3-segment IDs (backward compatible).
-func parseArtifactID(artifactID string) (eco, name, version, filename string, err error) {
-	parts := strings.SplitN(artifactID, ":", 4)
-	if len(parts) < 3 {
-		return "", "", "", "", fmt.Errorf("azure blob cache: invalid artifact ID %q: expected eco:name:version", artifactID)
+// artifactObjectKey returns the object key Put writes for artifact. It is
+// derived from artifact.ID alone, exactly as Get, Delete and List derive it,
+// so the stored object is always a direct child of
+// objectKeyPrefixFromID(artifact.ID). artifact.Name and artifact.Version are
+// deliberately ignored: a Maven name is "group:artifact", and building the
+// key from it made Put and Get disagree so Maven never hit the cache (#402).
+func (s *AzureBlobStore) artifactObjectKey(artifact scanner.Artifact, sha string) (string, error) {
+	segments, err := cache.ObjectKeySegments(artifact.ID)
+	if err != nil {
+		return "", fmt.Errorf("azure blob cache: %w", err)
 	}
-	if len(parts) == 4 {
-		return parts[0], parts[1], parts[2], parts[3], nil
-	}
-	return parts[0], parts[1], parts[2], "", nil
+	return s.objectKey(segments, sha), nil
 }
 
 // Put uploads a local file to Azure Blob Storage.
 func (s *AzureBlobStore) Put(ctx context.Context, artifact scanner.Artifact, localPath string) error {
-	eco := string(artifact.Ecosystem)
-	name := artifact.Name
-	version := artifact.Version
 	sha := artifact.SHA256
-
-	_, _, _, filename, _ := parseArtifactID(artifact.ID)
 
 	if sha == "" {
 		computed, err := computeFileSHA256(localPath)
@@ -177,7 +166,10 @@ func (s *AzureBlobStore) Put(ctx context.Context, artifact scanner.Artifact, loc
 		sha = computed
 	}
 
-	key := s.objectKey(eco, name, version, filename, sha)
+	key, err := s.artifactObjectKey(artifact, sha)
+	if err != nil {
+		return fmt.Errorf("azure blob cache: parsing artifact ID %s: %w", artifact.ID, err)
+	}
 
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -188,6 +180,16 @@ func (s *AzureBlobStore) Put(ctx context.Context, artifact scanner.Artifact, loc
 	_, err = s.client.UploadFile(ctx, s.containerName, key, f, nil)
 	if err != nil {
 		return fmt.Errorf("azure blob cache: uploading %s to %s/%s: %w", localPath, s.containerName, key, err)
+	}
+	// The name embeds the content sha256: drop the ID's other blobs, so a
+	// changed content (a Docker tag moved by sync) never leaves the old blob
+	// for Get to pick (#416).
+	prefix, err := s.objectKeyPrefixFromID(artifact.ID)
+	if err != nil {
+		return err
+	}
+	if err := s.deleteDirectChildren(ctx, prefix, key); err != nil {
+		return fmt.Errorf("azure blob cache: removing stale blobs of %s: %w", artifact.ID, err)
 	}
 
 	log.Debug().
@@ -210,22 +212,29 @@ func (s *AzureBlobStore) Get(ctx context.Context, artifactID string) (string, er
 	}
 
 	// List blobs under the artifact prefix to find the actual key (which includes sha256).
-	pager := s.client.NewListBlobsFlatPager(s.containerName, &azblob.ListBlobsFlatOptions{
-		Prefix:     &prefix,
-		MaxResults: int32Ptr(1),
+	// Only a direct child of the prefix is this artifact's blob: deeper names
+	// belong to longer IDs that extend this one (a per-file Maven ID under a
+	// legacy GAV ID) and must never be served for it.
+	// Hierarchy listing with delimiter "/" returns one level only (deeper
+	// names come back as blob prefixes); IsDirectChild re-checks every name.
+	pager := s.containerClient().NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
+		Prefix: &prefix,
 	})
 
 	var blobName string
-	if pager.More() {
+	for blobName == "" && pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
 			return "", fmt.Errorf("azure blob cache: listing blobs for %s: %w", artifactID, err)
 		}
-		if len(page.Segment.BlobItems) == 0 {
-			return "", cache.ErrNotFound
+		for _, item := range page.Segment.BlobItems {
+			if item.Name != nil && cache.IsDirectChild(prefix, *item.Name) {
+				blobName = *item.Name
+				break
+			}
 		}
-		blobName = *page.Segment.BlobItems[0].Name
-	} else {
+	}
+	if blobName == "" {
 		return "", cache.ErrNotFound
 	}
 
@@ -294,24 +303,34 @@ func (s *AzureBlobStore) Delete(ctx context.Context, artifactID string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.deleteDirectChildren(ctx, prefix, ""); err != nil {
+		return fmt.Errorf("azure blob cache: deleting %s: %w", artifactID, err)
+	}
+	return nil
+}
 
-	pager := s.client.NewListBlobsFlatPager(s.containerName, &azblob.ListBlobsFlatOptions{
+// deleteDirectChildren deletes the blobs directly under prefix (one artifact
+// ID's own blobs; deeper names belong to longer IDs), except keep.
+func (s *AzureBlobStore) deleteDirectChildren(ctx context.Context, prefix, keep string) error {
+	pager := s.containerClient().NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
 		Prefix: &prefix,
 	})
 
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("azure blob cache: listing blobs for delete %s: %w", artifactID, err)
+			return fmt.Errorf("listing blobs under %s: %w", prefix, err)
 		}
 		for _, blob := range page.Segment.BlobItems {
+			if blob.Name == nil || *blob.Name == keep || !cache.IsDirectChild(prefix, *blob.Name) {
+				continue
+			}
 			_, err := s.client.DeleteBlob(ctx, s.containerName, *blob.Name, nil)
 			if err != nil {
-				return fmt.Errorf("azure blob cache: deleting %s/%s: %w", s.containerName, *blob.Name, err)
+				return fmt.Errorf("deleting %s/%s: %w", s.containerName, *blob.Name, err)
 			}
 		}
 	}
-
 	return nil
 }
 
@@ -348,20 +367,9 @@ func (s *AzureBlobStore) List(ctx context.Context, filter cache.CacheFilter) ([]
 				rel = strings.TrimPrefix(key, s.prefix+"/")
 			}
 
-			parts := strings.Split(rel, "/")
-			if len(parts) < 4 {
+			id, ok := cache.ArtifactIDFromKey(rel)
+			if !ok {
 				continue
-			}
-			eco, name, version := parts[0], parts[1], parts[2]
-
-			var id string
-			// 5 segments: eco/name/version/filename/sha256 → 4-segment ID
-			// 4 segments: eco/name/version/sha256 → 3-segment ID
-			if len(parts) >= 5 {
-				filename := parts[3]
-				id = eco + ":" + name + ":" + version + ":" + filename
-			} else {
-				id = eco + ":" + name + ":" + version
 			}
 			if !seen[id] {
 				seen[id] = true
@@ -441,6 +449,12 @@ func computeFileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// containerClient returns the client of the cache container (hierarchy
+// listing is only available on the container client).
+func (s *AzureBlobStore) containerClient() *container.Client {
+	return s.client.ServiceClient().NewContainerClient(s.containerName)
 }
 
 // int32Ptr is a helper to create an *int32.

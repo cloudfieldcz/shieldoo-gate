@@ -20,8 +20,32 @@ as `CLEAN`, `SUSPICIOUS`, or `MALICIOUS`. The Go side maps the verdict to a
     includes a **first-seen package that exceeds `max_artifact_size_mb`** —
     with no predecessor there is no diff to perform, so the size guard does not
     apply and the scan is a genuine no-op (not a fail-closed condition).
+    **Maven:** a version has several files (main jar, `-sources.jar`,
+    `-javadoc.jar`, natives), each with its own artifact ID, so only an earlier
+    file of the **same kind** (classifier + extension) qualifies as the previous
+    version, chosen among the 50 most recently cached CLEAN/SUSPICIOUS files of
+    the package: the newest same-kind file whose blob is still in the cache
+    (candidates without a cache object are skipped, not treated as "nothing to
+    diff"). A same-kind predecessor counts as "a previous version exists" even
+    when none of its blobs is cached, so an oversized update still hits the
+    terminal size guard below. The baseline blob is downloaded only on the
+    real diff path, after the idempotency cache and the size guard. A `-sources.jar` is never diffed against a main jar, and a
+    legacy GAV row (written before per-file IDs) is never a baseline.
   - An idempotent cache hit is found in `version_diff_results` for the
     `(new artifact, previous artifact, model, prompt version)` tuple.
+  - **Concurrent scans of the same pair** are coalesced through
+    `singleflight` keyed on `(new artifact, previous artifact)`. The flight
+    owns the whole sequence: cache check, bridge call, persist and downgrade
+    audit. It re-checks the idempotency cache on entry. It writes the row
+    *before* the flight key is released. The INSERT is detached from the
+    caller's context (own 5 s bound), so a client disconnect after the LLM
+    answered does not lose the paid-for verdict. A scan that missed the cache
+    during another flight either joins that flight or finds the row on its
+    own re-check. So it does not pay for a second LLM call. The downgrade
+    audit entry is written once per flight, not once per caller.
+    Exceptions that do call the bridge again on a later scan: non-persisted
+    outcomes (`UNKNOWN`, the low-confidence `SUSPICIOUS → CLEAN` downgrade)
+    and a failed persist (DB error or the 5 s bound expiring).
 - "Couldn't scan" (returns CLEAN **with a classified scanner error**) when:
   - The per-package rate limiter has exhausted the hourly quota — `throttled`.
     This is intentional local backpressure on one package, **not** a backend

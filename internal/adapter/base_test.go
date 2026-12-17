@@ -14,6 +14,7 @@ import (
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
@@ -164,6 +165,26 @@ func TestGetArtifactStatus_NotFound_ReturnsNilNil(t *testing.T) {
 	got, err := adapter.GetArtifactStatus(db, "pypi:nonexistent:1.0.0")
 	assert.NoError(t, err)
 	assert.Nil(t, got)
+}
+
+func TestInsertArtifact_UpperCaseSoftPrefix_IsHardAndNotOverwritten(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	art := model.Artifact{Ecosystem: "pypi", Name: "evil", Version: "1.0", SHA256: "abc", CachedAt: now, LastAccessedAt: now}
+	reason := "SOFT QUARANTINE: verdict MALICIOUS meets block threshold"
+	require.True(t, model.IsHardQuarantine(reason))
+	require.NoError(t, adapter.InsertArtifact(db, art.ID(), art, model.ArtifactStatus{
+		ArtifactID: art.ID(), Status: model.StatusQuarantined, QuarantineReason: reason, QuarantinedAt: &now}))
+
+	require.NoError(t, adapter.InsertArtifact(db, art.ID(), art, model.ArtifactStatus{ArtifactID: art.ID(), Status: model.StatusClean}))
+
+	var status, got string
+	require.NoError(t, db.QueryRow(`SELECT status, quarantine_reason FROM artifact_status WHERE artifact_id = ?`, art.ID()).Scan(&status, &got))
+	assert.Equal(t, string(model.StatusQuarantined), status)
+	assert.Equal(t, reason, got)
 }
 
 // ---------------------------------------------------------------------------
@@ -540,4 +561,18 @@ func TestWriteSBOMForResults_NilWriter_NoOp(t *testing.T) {
 	results := []scanner.ScanResult{{SBOMContent: []byte("x"), SBOMFormat: "cyclonedx-json"}}
 	err := adapter.WriteSBOMForResults(context.Background(), "pypi:x:1", results)
 	require.NoError(t, err, "no configured writer must be a silent no-op")
+}
+
+func TestDetachedAuditContext_CancelledParent_KeepsProjectAndStaysAlive(t *testing.T) {
+	parent, cancel := context.WithCancel(project.WithContext(context.Background(), &project.Project{ID: 42, Label: "team-a"}))
+	ctx, auditCancel := adapter.DetachedAuditContext(parent, 5*time.Second)
+	defer auditCancel()
+	cancel()
+
+	require.NoError(t, ctx.Err(), "audit context must not inherit parent cancellation")
+	p := project.FromContext(ctx)
+	require.NotNil(t, p, "audit context must carry the request project")
+	assert.Equal(t, int64(42), p.ID)
+	_, hasDeadline := ctx.Deadline()
+	assert.True(t, hasDeadline, "audit context must have its own timeout")
 }

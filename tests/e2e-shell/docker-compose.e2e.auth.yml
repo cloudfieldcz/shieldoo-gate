@@ -18,8 +18,11 @@ services:
       POSTGRES_USER: shieldoo
       POSTGRES_PASSWORD: shieldoo_e2e_pass
     # No volume — always starts with an empty database. Migrations run at gateway startup.
+    # -h 127.0.0.1: the entrypoint's init-time server listens on the Unix
+    # socket only, so a socket probe reports ready before the restart and the
+    # gate then hits "connection refused". TCP is up only on the final server.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U shieldoo -d shieldoo_e2e"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shieldoo -d shieldoo_e2e"]
       interval: 2s
       timeout: 3s
       retries: 15

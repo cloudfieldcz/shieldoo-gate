@@ -1,0 +1,74 @@
+# config.oidc.yaml — gate config for the opt-in OIDC session-lifetime E2E (ADR-024).
+#
+# Minimal on purpose: SQLite, local cache, every scanner that needs the Python
+# bridge or the network disabled, threat feed off. The admin plane matters, plus
+# proxy_auth: the api-keys (PAT) routes exist only with OIDC + proxy_auth both on.
+# session_ttl / session_max_lifetime are tiny so the idle timeout and the absolute
+# cap can be observed in well under a minute. TEST-ONLY values, never production.
+
+server:
+  host: "0.0.0.0"
+
+ports:
+  pypi: 5000
+  npm: 4873
+  nuget: 5001
+  docker: 5002
+  maven: 8085
+  rubygems: 8086
+  gomod: 8087
+  admin: 8080
+
+cache:
+  backend: "local"
+  local:
+    path: "/var/cache/shieldoo-gate"
+    max_size_gb: 1
+
+database:
+  backend: "sqlite"
+  sqlite:
+    path: "/var/lib/shieldoo-gate/gate.db"
+
+scanners:
+  parallel: true
+  timeout: "30s"
+  criticality: {}
+  guarddog:
+    enabled: false
+  trivy:
+    enabled: false
+  osv:
+    enabled: false
+  ai:
+    enabled: false
+  sandbox:
+    enabled: false
+  typosquat:
+    enabled: false
+  version_diff:
+    enabled: false
+  reputation:
+    enabled: false
+
+threat_feed:
+  enabled: false
+
+log:
+  level: "info"
+  format: "text"
+
+auth:
+  enabled: true
+  issuer_url: "http://idp:8080/default"   # mock-oauth2-server issuer "default"
+  client_id: "shieldoo-gate"
+  client_secret_env: "SGW_OIDC_CLIENT_SECRET"
+  redirect_url: "http://gate:8080/auth/callback"
+  scopes: ["openid", "email", "profile"]
+  session_ttl: "10s"             # idle timeout (slid only by POST /auth/refresh)
+  session_max_lifetime: "30s"    # absolute cap from login
+  cookie_insecure: true          # plain HTTP inside the compose network
+
+proxy_auth:
+  enabled: true
+  global_token_env: "SGW_PROXY_TOKEN"   # TEST-ONLY token, set in docker-compose.oidc.yml

@@ -151,11 +151,9 @@ func TestEngine_Evaluate_ProjectDenyBeatsProjectAllow(t *testing.T) {
 	assert.Equal(t, policy.ActionBlock, result.Action, "deny must beat allow within same project")
 }
 
-func TestEngine_Evaluate_ProjectAllowBeatsGlobalAllow(t *testing.T) {
-	// Both global ALLOW and project ALLOW present — Evaluate behavior is the
-	// same (Allow either way), but the override_id stamped should be the
-	// project-scoped one. We assert the precedence indirectly via lookup in
-	// HasOverride.
+func TestEngine_HasOverride_ProjectAllowWithGlobalRow_ReturnsProjectRow(t *testing.T) {
+	// ADR-023: a global row (project_id IS NULL) never matches. Only the
+	// project row is returned, and without a project nothing matches.
 	db := setupTestDB(t)
 	now := time.Now().UTC()
 
@@ -165,33 +163,27 @@ func TestEngine_Evaluate_ProjectAllowBeatsGlobalAllow(t *testing.T) {
 	require.NoError(t, err)
 	projectID, _ := res.LastInsertId()
 
-	// Global allow first
-	resG, err := db.Exec(
-		`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
-		 VALUES ('npm', 'foo', '', 'package', 'allow', NULL, 'global', 'test', ?, 0)`, now)
-	require.NoError(t, err)
-	globalID, _ := resG.LastInsertId()
-
-	// Project allow second (more recent)
+	// Global allow is the most recent row: it still must not win.
 	resP, err := db.Exec(
 		`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
 		 VALUES ('npm', 'foo', '', 'package', 'allow', ?, 'project', 'test', ?, 0)`,
-		projectID, now.Add(time.Second))
+		projectID, now)
 	require.NoError(t, err)
 	projectAllowID, _ := resP.LastInsertId()
+	_, err = db.Exec(
+		`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		 VALUES ('npm', 'foo', '', 'package', 'allow', NULL, 'global', 'test', ?, 0)`, now.Add(time.Second))
+	require.NoError(t, err)
 
 	engine := policy.NewEngine(policy.EngineConfig{}, db)
 
 	ctx := withProject(context.Background(), projectID, "acme")
 	gotID, ok := engine.HasOverride(ctx, scanner.EcosystemNPM, "foo", "1.0.0")
 	require.True(t, ok)
-	assert.Equal(t, projectAllowID, gotID, "project-scoped allow should win over global allow")
-	assert.NotEqual(t, globalID, gotID)
+	assert.Equal(t, projectAllowID, gotID)
 
-	// Without project context, only global allow matches.
-	gotID, ok = engine.HasOverride(context.Background(), scanner.EcosystemNPM, "foo", "1.0.0")
-	require.True(t, ok)
-	assert.Equal(t, globalID, gotID, "no project context — global allow should match")
+	_, ok = engine.HasOverride(context.Background(), scanner.EcosystemNPM, "foo", "1.0.0")
+	assert.False(t, ok, "no project context — no override matches")
 }
 
 func TestEngine_Evaluate_ProjectDeny_OverridesEvenWhenLicensingDisabled(t *testing.T) {
@@ -254,4 +246,40 @@ func TestEngine_HasOverride_ProjectDenyDoesNotMatch(t *testing.T) {
 	gotID, ok := engine.HasOverride(ctx, scanner.EcosystemNPM, "lodash", "")
 	assert.False(t, ok)
 	assert.Equal(t, int64(0), gotID)
+}
+
+// #417: a disabled project's ALLOW overrides stop applying even if a request
+// still carries the project (e.g. a stale project cache on another replica);
+// its DENY overrides keep blocking.
+func TestEngine_Evaluate_DisabledProjectAllowOverride_Ignored(t *testing.T) {
+	db := setupTestDB(t)
+	now := time.Now().UTC()
+
+	res, err := db.Exec(
+		`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled)
+		 VALUES ('off', '', '', ?, 'test', 1)`, now)
+	require.NoError(t, err)
+	projectID, _ := res.LastInsertId()
+	_, err = db.Exec(
+		`INSERT INTO policy_overrides (ecosystem, name, version, scope, kind, project_id, reason, created_by, created_at, revoked)
+		 VALUES ('npm', 'left-pad', '', 'package', 'allow', ?, 'ok', 'test', ?, 0),
+		        ('npm', 'lodash', '', 'package', 'deny', ?, 'banned', 'test', ?, 0)`,
+		projectID, now, projectID, now)
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE projects SET enabled = FALSE WHERE id = ?`, projectID)
+	require.NoError(t, err)
+
+	engine := policy.NewEngine(policy.EngineConfig{
+		BlockIfVerdict:    scanner.VerdictMalicious,
+		MinimumConfidence: 0.7,
+	}, db)
+	ctx := withProject(context.Background(), projectID, "off")
+
+	malicious := []scanner.ScanResult{{Verdict: scanner.VerdictMalicious, Confidence: 0.9}}
+	got := engine.Evaluate(ctx, scanner.Artifact{Ecosystem: scanner.EcosystemNPM, Name: "left-pad", Version: "1.0.0"}, malicious)
+	assert.Equal(t, policy.ActionBlock, got.Action, "a disabled project's ALLOW must not apply")
+
+	clean := []scanner.ScanResult{{Verdict: scanner.VerdictClean, Confidence: 1}}
+	got = engine.Evaluate(ctx, scanner.Artifact{Ecosystem: scanner.EcosystemNPM, Name: "lodash", Version: "4.17.21"}, clean)
+	assert.Equal(t, policy.ActionBlock, got.Action, "a disabled project's DENY keeps blocking")
 }

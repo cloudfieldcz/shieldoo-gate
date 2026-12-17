@@ -41,63 +41,25 @@ test_proxy_auth() {
     fi
 
     # ------------------------------------------------------------------
-    # 4. Create PAT via admin API (if admin API has API key endpoints)
+    # 4. Create PAT via admin API. The api-keys routes exist only when OIDC
+    #    auth AND proxy_auth are on (server.go SetProxyAuth). The main passes
+    #    run without OIDC, so 404 is the contract; the PAT flow runs in
+    #    tests/e2e-shell/oidc (make test-e2e-oidc).
     # ------------------------------------------------------------------
-    local create_resp
-    create_resp=$(admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/api-keys" \
+    local create_resp create_code create_body
+    create_body=$(mktemp)
+    create_code=$(admin_curl -s -o "$create_body" -w "%{http_code}" -X POST "${E2E_ADMIN_URL}/api/v1/api-keys" \
         -H "Content-Type: application/json" \
-        -d '{"name":"e2e-test-key"}' 2>/dev/null) || true
+        -d '{"name":"e2e-test-key"}' 2>/dev/null) || create_code="000"
+    create_resp=$(cat "$create_body")
+    rm -f "$create_body"
 
-    if [ -n "$create_resp" ]; then
-        local pat_token
-        pat_token=$(echo "$create_resp" | jq -r '.token // empty')
-
-        if [ -n "$pat_token" ]; then
-            log_pass "Proxy auth: created PAT via admin API"
-
-            # 5. Use PAT to access PyPI → 200
-            status=$(curl -s -o /dev/null -w "%{http_code}" -u "e2e:${pat_token}" "${E2E_PYPI_URL}/simple/")
-            assert_eq "Proxy auth: PAT allows PyPI access" "200" "$status"
-
-            # 6. Install package with PAT via uv
-            local workdir
-            workdir=$(mktemp -d)
-            pushd "$workdir" > /dev/null
-
-            uv venv .venv --quiet 2>/dev/null
-            if uv pip install \
-                    --python .venv/bin/python \
-                    --no-cache \
-                    --index-url "http://e2e:${pat_token}@${E2E_PYPI_URL#http://}/simple/" \
-                    six \
-                    > install.log 2>&1; then
-                log_pass "Proxy auth: uv pip install with PAT succeeded"
-            else
-                log_fail "Proxy auth: uv pip install with PAT failed"
-                cat install.log >&2
-            fi
-
-            popd > /dev/null
-            rm -rf "$workdir"
-
-            # 7. Revoke PAT
-            local pat_id
-            pat_id=$(echo "$create_resp" | jq -r '.id // empty')
-            if [ -n "$pat_id" ]; then
-                local revoke_status
-                revoke_status=$(admin_curl -s -o /dev/null -w "%{http_code}" -X DELETE \
-                    "${E2E_ADMIN_URL}/api/v1/api-keys/${pat_id}")
-                assert_eq "Proxy auth: revoke PAT returns 204" "204" "$revoke_status"
-
-                # 8. Revoked PAT → 401
-                status=$(curl -s -o /dev/null -w "%{http_code}" -u "e2e:${pat_token}" "${E2E_PYPI_URL}/simple/")
-                assert_eq "Proxy auth: revoked PAT returns 401" "401" "$status"
-            fi
-        else
-            log_skip "Proxy auth: PAT token empty in response, skipping PAT tests"
-        fi
+    # chi's plain-text 404 means "route not mounted", not a gate JSON error.
+    if [ "$create_code" = "404" ] && [[ "$create_resp" == *"404 page not found"* ]]; then
+        log_pass "Proxy auth: api-keys routes not mounted without OIDC auth (404); PAT flow runs in make test-e2e-oidc"
     else
-        log_skip "Proxy auth: admin API key endpoints not available (auth not enabled?)"
+        # The body is not printed: a 201 would carry a live PAT.
+        log_fail "Proxy auth: POST /api/v1/api-keys returned ${create_code}, want chi's plain 404 (no main pass enables OIDC)"
     fi
 
     # ------------------------------------------------------------------

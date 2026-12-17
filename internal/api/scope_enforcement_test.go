@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/auth"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/project"
 )
 
 // newScopeTestServer builds a Server whose admin API is gated by the PAT-Bearer
@@ -248,4 +250,24 @@ func TestAPIKeysRegenerate_SelfByPAT_OldBearer401NewBearer200(t *testing.T) {
 	rows := apiKeyAuditRows(t, db)
 	require.Len(t, rows, 1)
 	assert.Contains(t, rows[0].MetadataJSON, `"self":true`)
+}
+
+func TestNotificationRecipients_ScopeByMethod_ReadCannotWrite(t *testing.T) {
+	var projectID int64
+	handler, mintToken, _ := newScopeTestServerWith(t, func(s *Server) {
+		svc, err := project.NewService(project.Config{Mode: project.ModeStrict}, s.db)
+		require.NoError(t, err)
+		t.Cleanup(svc.Stop)
+		p, err := svc.Create("shop", "", "")
+		require.NoError(t, err)
+		projectID = p.ID
+		s.SetProjectService(svc)
+	})
+	path := "/api/v1/projects/" + strconv.FormatInt(projectID, 10) + "/notification-recipients"
+	body := `{"recipients":["ops@example.com"]}`
+
+	readTok := mintToken("admin:read")
+	assert.Equal(t, http.StatusOK, doBearer(handler, http.MethodGet, path, readTok))
+	assert.Equal(t, http.StatusForbidden, doBearerBody(handler, http.MethodPut, path, readTok, body))
+	assert.Equal(t, http.StatusOK, doBearerBody(handler, http.MethodPut, path, mintToken("admin:write"), body))
 }

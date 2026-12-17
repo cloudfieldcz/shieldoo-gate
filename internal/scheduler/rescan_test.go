@@ -325,6 +325,30 @@ func TestRescanScheduler_CacheMiss_SkipsArtifact(t *testing.T) {
 	assert.Nil(t, status.RescanDueAt)
 }
 
+// A row with an empty sha256 (typosquat synthetic row, migration-048 legacy
+// stub) vouches for no bytes: whatever the cache holds under its id is not its
+// content, so the rescan treats it as a cache miss instead of writing an
+// unreleasable hard INTEGRITY quarantine.
+func TestRescanScheduler_EmptySHA256_TreatedAsCacheMiss(t *testing.T) {
+	db := setupTestDB(t)
+	tmpPath := createTempFile(t)
+	insertTestArtifactWithSHA(t, db, "npm:types_ms:0.7.1", "npm", "types_ms", "0.7.1", model.StatusPendingScan, nil, "")
+	_, err := db.Exec(`UPDATE artifact_status SET quarantine_reason = 'soft quarantine: legacy' WHERE artifact_id = 'npm:types_ms:0.7.1'`)
+	require.NoError(t, err)
+
+	cacheStore := &stubCacheStore{paths: map[string]string{"npm:types_ms:0.7.1": tmpPath}}
+	stubScan := &stubScanner{verdict: scanner.VerdictClean}
+	sched := NewRescanScheduler(db, cacheStore, scanner.NewEngine([]scanner.Scanner{stubScan}, 30*time.Second, 0),
+		policy.NewEngine(policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious}, nil),
+		config.RescanConfig{Enabled: true, Interval: "1h", BatchSize: 10, MaxConcurrent: 1})
+	sched.runCycle(context.Background())
+
+	status := getArtifactStatus(t, db, "npm:types_ms:0.7.1")
+	assert.Equal(t, model.StatusPendingScan, status.Status)
+	assert.Equal(t, "soft quarantine: legacy", status.QuarantineReason, "no INTEGRITY VIOLATION quarantine")
+	assert.Nil(t, status.RescanDueAt)
+}
+
 func TestRescanScheduler_ClearsRescanDueAtAfterSuccess(t *testing.T) {
 	db := setupTestDB(t)
 	tmpPath := createTempFile(t)
@@ -385,6 +409,7 @@ func TestRescanScheduler_QuarantinesOnMalicious(t *testing.T) {
 	status := getArtifactStatus(t, db, "pypi:evil:1.0")
 	assert.Equal(t, model.StatusQuarantined, status.Status)
 	assert.Contains(t, status.QuarantineReason, "block threshold")
+	assert.False(t, model.IsHardQuarantine(status.QuarantineReason), "a scanner verdict is a soft quarantine: %s", status.QuarantineReason)
 	assert.Nil(t, status.RescanDueAt, "quarantined artifacts should not have rescan_due_at")
 
 	// Audit log should record the quarantine event.

@@ -111,6 +111,18 @@ test_docker_push_durable() {
     local fake_digest="sha256:0000000000000000000000000000000000000000000000000000000000000000"
     assert_http_status "Docker Push durable: unreferenced blob in known internal repo returns 404 (no upstream fall-through)" "404" "${BASE}/blobs/${fake_digest}"
 
+    # (2b) #414: another repository can neither see nor reference this layer
+    # without uploading it (no cross-repo mount by digest).
+    local OTHER="${E2E_DOCKER_URL}/v2/otherteam/mounttest"
+    local head_code
+    head_code=$(curl -s -o /dev/null -w '%{http_code}' -I "${E2E_CURL_AUTH[@]}" "${OTHER}/blobs/${LAYER_DIGEST}")
+    assert_eq "Docker Push durable: blob HEAD from another repo returns 404 (not a global oracle)" "404" "$head_code"
+    local mount_code
+    mount_code=$(curl -s -o /dev/null -w '%{http_code}' "${E2E_CURL_AUTH[@]}" \
+        -X PUT -H "Content-Type: application/vnd.oci.image.manifest.v1+json" \
+        --data-binary "$MANIFEST" "${OTHER}/manifests/v1")
+    assert_eq "Docker Push durable: manifest referencing another repo's blobs rejected (MANIFEST_BLOB_UNKNOWN)" "400" "$mount_code"
+
     # (3) Quarantine gating — needs deterministic DB access (PostgreSQL passes).
     if ! db_available; then
         log_skip "Docker Push durable: quarantine-gating check requires a PostgreSQL/durable-backend pass — skipping"

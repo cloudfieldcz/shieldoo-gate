@@ -52,6 +52,8 @@ type Server struct {
 	scanSched        *scanScheduler
 	trustedProxies   []string
 	csrfOrigins      []string
+	// notificationsEnabled mirrors vuln_scan.notifications.enabled for the recipients API.
+	notificationsEnabled bool
 }
 
 // SetTrustedProxies configures the CIDRs whose X-Forwarded-For / X-Real-IP headers
@@ -226,6 +228,9 @@ func (s *Server) Routes() chi.Router {
 			if s.adminScopeEnforced {
 				r.Use(auth.RequireScopeByMethod())
 			}
+			// Body cap for every admin route (413 over 1 MiB). After authn/authz,
+			// so an unauthenticated caller never gets a body read.
+			r.Use(limitAdminBody(maxAdminBodyBytes))
 
 			// Artifacts
 			r.Get("/artifacts", s.handleListArtifacts)
@@ -307,6 +312,9 @@ func (s *Server) Routes() chi.Router {
 				r.Get("/projects/{id}/overrides", s.handleListProjectOverrides)
 				r.Post("/projects/{id}/overrides", s.handleCreateProjectOverride)
 				r.Post("/projects/{id}/overrides/{overrideId}/revoke", s.handleRevokeProjectOverride)
+				r.Get("/projects/{id}/exceptions", s.handleGetProjectExceptions)
+				r.Get("/projects/{id}/notification-recipients", s.handleGetNotificationRecipients)
+				r.Put("/projects/{id}/notification-recipients", s.handlePutNotificationRecipients)
 			}
 
 			// Global license policy (runtime-mutable; overrides YAML).

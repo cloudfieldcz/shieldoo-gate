@@ -143,14 +143,16 @@ func (d *AnomalyDetector) Evaluate(ctx context.Context, componentID, runID int64
 	delta := currentCriticalHigh - int64(mean)
 	summary := fmt.Sprintf("Spike: %d CRITICAL+HIGH (%.1fσ above %.1f baseline)", currentCriticalHigh, sigma, mean)
 	anomalyDetectedTotal.Inc()
-	res, err := d.db.ExecContext(ctx,
+	// RETURNING id, not LastInsertId: lib/pq does not implement LastInsertId,
+	// so the anomaly id came back 0 on PostgreSQL.
+	var id int64
+	if err := d.db.QueryRowxContext(ctx,
 		`INSERT INTO anomalies (component_id, triggering_run_id, severity_delta, baseline_mean, baseline_stddev, sigma, summary)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		componentID, runID, delta, mean, std, sigma, summary)
-	if err != nil {
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 RETURNING id`,
+		componentID, runID, delta, mean, std, sigma, summary).Scan(&id); err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
 	if d.audit != nil {
 		cid := componentID
 		rid := runID

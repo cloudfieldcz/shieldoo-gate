@@ -36,7 +36,12 @@ func Aggregate(outcomes []ScanOutcome) []AggregatedFinding {
 			if existing.FixedVersion == "" && f.FixedVersion != "" {
 				existing.FixedVersion = f.FixedVersion
 			}
-			if existing.Summary == "" && f.Summary != "" {
+			if existing.SeverityUnknown && !f.SeverityUnknown {
+				// A placeholder summary never outlives a scanner that knew
+				// the severity.
+				existing.SeverityUnknown = false
+				existing.Summary = f.Summary
+			} else if existing.Summary == "" && f.Summary != "" && !f.SeverityUnknown {
 				existing.Summary = f.Summary
 			}
 			if !contains(existing.DetectedBy, oc.ScannerID) {

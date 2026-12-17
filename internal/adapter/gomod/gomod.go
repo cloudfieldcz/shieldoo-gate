@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache"
@@ -144,6 +146,13 @@ func (a *GoModAdapter) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parsed, err := parseGoModRequest(rawPath)
+	if errors.Is(err, errInvalidVersion) {
+		// GOPROXY protocol: a version the proxy cannot serve is a 404 (the go
+		// command then reports "not found" or tries the next GOPROXY entry);
+		// proxy.golang.org answers malformed versions the same way.
+		http.Error(w, "not found: "+err.Error(), http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		adapter.WriteJSONError(w, http.StatusBadRequest, adapter.ErrorResponse{
 			Error:  "invalid request",
@@ -338,6 +347,9 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 
 	if strings.HasSuffix(remainder, ".info") {
 		version := strings.TrimSuffix(remainder, ".info")
+		if err := checkQueryVersion(version); err != nil {
+			return nil, err
+		}
 		return &parsedRequest{
 			modulePath: modulePath,
 			version:    version,
@@ -347,6 +359,9 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 
 	if strings.HasSuffix(remainder, ".mod") {
 		version := strings.TrimSuffix(remainder, ".mod")
+		if err := checkModuleVersion(modulePath, version); err != nil {
+			return nil, err
+		}
 		return &parsedRequest{
 			modulePath: modulePath,
 			version:    version,
@@ -356,6 +371,9 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 
 	if strings.HasSuffix(remainder, ".zip") {
 		version := strings.TrimSuffix(remainder, ".zip")
+		if err := checkModuleVersion(modulePath, version); err != nil {
+			return nil, err
+		}
 		return &parsedRequest{
 			modulePath: modulePath,
 			version:    version,
@@ -364,6 +382,57 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 	}
 
 	return nil, fmt.Errorf("unrecognised action in path: %s", remainder)
+}
+
+// errInvalidVersion marks a request whose version can never exist upstream.
+// ServeHTTP answers it with 404, as the GOPROXY protocol expects for a version
+// the proxy cannot serve.
+var errInvalidVersion = errors.New("invalid version")
+
+// checkQueryVersion validates the version of an .info request. .info also
+// answers version queries (`go get mod@master` asks for master.info), so the
+// version may be any file-name-safe string, semver or not:
+// module.UnescapeVersion rejects '/', ':', unescaped uppercase, invalid '!'
+// escapes and every other character that is not valid in a file name.
+func checkQueryVersion(escaped string) error {
+	if _, err := module.UnescapeVersion(escaped); err != nil {
+		return fmt.Errorf("%w: %v", errInvalidVersion, err)
+	}
+	return nil
+}
+
+// checkModuleVersion validates the version of a .mod or .zip request, which
+// the go command only ever sends in canonical form: a canonical semantic
+// version (pseudo-versions included), optionally with the "+incompatible"
+// build suffix, whose major version matches the module path
+// (module.CheckPathMajor: /vN and gopkg.in .vN suffixes; +incompatible only
+// for major >= 2 without a suffix, as the go command enforces). The check runs on the unescaped version;
+// the escaped wire form is kept as the parsed version, so artifact IDs do not
+// change. Without it a version with '/' or ':' flowed into the artifact ID
+// (#423).
+func checkModuleVersion(modulePath, escaped string) error {
+	v, err := module.UnescapeVersion(escaped)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errInvalidVersion, err)
+	}
+	build := semver.Build(v)
+	if !semver.IsValid(v) || (build != "" && build != "+incompatible") || semver.Canonical(v)+build != v {
+		return fmt.Errorf("%w: %q is not a canonical module version", errInvalidVersion, v)
+	}
+	_, pathMajor, ok := module.SplitPathVersion(modulePath)
+	if !ok {
+		return fmt.Errorf("%w: invalid module path %q", errInvalidVersion, modulePath)
+	}
+	if err := module.CheckPathMajor(v, pathMajor); err != nil {
+		return fmt.Errorf("%w: %s@%s: %v", errInvalidVersion, modulePath, v, err)
+	}
+	if build == "+incompatible" && (pathMajor != "" || semver.Major(v) == "v0" || semver.Major(v) == "v1") {
+		// CheckPathMajor accepts v2.0.0+incompatible for a /v2 path and
+		// v1.x+incompatible; the go command does not: +incompatible marks a
+		// v2+ module without a major version suffix.
+		return fmt.Errorf("%w: %s@%s: +incompatible not allowed with a major version suffix", errInvalidVersion, modulePath, v)
+	}
+	return nil
 }
 
 // unescapeModulePath decodes a GOPROXY-encoded module path.
@@ -399,8 +468,7 @@ func gomodArtifactID(modulePath, version string) string {
 
 // blockIfTyposquat runs the typosquat scanner on modulePath before any
 // upstream call. Returns true if the request was blocked (response already
-// written with HTTP 410 Gone — the GOPROXY convention for "module not
-// available, do not retry"). Returns false if the path is clean, no scanner
+// written with HTTP 403, like every Go module block). Returns false if the path is clean, no scanner
 // is registered, or an active policy override permits the request.
 //
 // Synthetic typosquat rows always carry version="*" — typosquat detection
@@ -417,7 +485,7 @@ func (a *GoModAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, 
 
 	artifactID := fmt.Sprintf("%s:%s:%s", string(scanner.EcosystemGo), modulePath, adapter.TyposquatPlaceholderVersion)
 
-	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	auditCtx, auditCancel := adapter.DetachedAuditContext(r.Context(), 5*time.Second)
 	defer auditCancel()
 
 	if a.policyEngine != nil {
@@ -444,11 +512,9 @@ func (a *GoModAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, 
 		log.Error().Err(err).Str("artifact", artifactID).Msg("typosquat pre-scan: failed to persist block record")
 	}
 
-	// 410 Gone is the GOPROXY convention for "this module is not available
-	// — do not retry credentials". Appropriate for typosquat blocks: it tells
-	// the Go client to give up immediately rather than churning through
-	// auth retries.
-	adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
+	// 403, not 404/410: on 404 and 410 the go command tries the next
+	// GOPROXY entry (GOPROXY=gate,direct would fetch from the origin).
+	adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 		Error:    "blocked",
 		Artifact: artifactID,
 		Reason:   "typosquatting detected",
@@ -465,7 +531,7 @@ func (a *GoModAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, 
 
 // typosquatBlockReason returns the rich admin-only description used in audit
 // log entries — keeps the popular-package name in the audit trail while the
-// public 410 response stays generic.
+// public 403 response stays generic.
 func typosquatBlockReason(result scanner.ScanResult) string {
 	if len(result.Findings) > 0 {
 		return "typosquat pre-scan: " + result.Findings[0].Description
@@ -491,25 +557,15 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			// Go convention: 410 Gone for blocked modules.
-			adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
-			_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
-				EventType:  model.EventBlocked,
-				ArtifactID: artifactID,
-				ClientIP:   r.RemoteAddr,
-				UserAgent:  r.UserAgent(),
-				Reason:     "quarantined (cached)",
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
-		// SHA256 integrity verification — FAIL-CLOSED.
-		if err := adapter.VerifyCacheIntegrity(a.db, artifactID, cachedPath); err != nil {
-			log.Error().Err(err).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
+		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
+		// a mismatch is re-checked under the artifact lock (#416).
+		var integrityErr error
+		if cachedPath, integrityErr = adapter.VerifyCacheHitIntegrity(ctx, a.db, a.cache, artifactID, cachedPath); integrityErr != nil {
+			log.Error().Err(integrityErr).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "integrity_violation",
 				Artifact: artifactID,
@@ -553,12 +609,8 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "internal error checking artifact status", http.StatusServiceUnavailable)
 			return
 		}
-		if status != nil && status.Status == model.StatusQuarantined {
-			adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
-				Error:    "quarantined",
-				Artifact: artifactID,
-				Reason:   status.QuarantineReason,
-			})
+		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -576,6 +628,11 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		}
 		w.Header().Set("Content-Type", "application/zip")
 		http.ServeFile(w, r, cachedPath)
+		return
+	}
+
+	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 
@@ -656,6 +713,9 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 
 	// 6. Policy evaluation.
 	policyResult := a.policyEngine.EvaluateReport(pctx, scanArtifact, scanReport)
+	// Shared status comes from the base verdict, never from an override (ADR-023).
+	sharedStatus, sharedReason, sharedAt := adapter.SharedStatus(policyResult, time.Now().UTC())
+	adapter.AuditServedUnderOverride(r.Context(), a.db, artifactID, policyResult)
 	if len(policyResult.ScanUnavailable) > 0 {
 		adapter.AuditScanUnavailable(r.Context(), a.db, policyResult, artifactID, "pull", r.RemoteAddr, r.UserAgent())
 	}
@@ -672,8 +732,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		return
 
 	case policy.ActionBlock:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventBlocked,
 			ArtifactID: artifactID,
@@ -681,7 +740,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			UserAgent:  r.UserAgent(),
 			Reason:     policyResult.Reason,
 		})
-		adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
+		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "blocked",
 			Artifact: artifactID,
 			Reason:   policyResult.Reason,
@@ -689,7 +748,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		return
 
 	case policy.ActionAllowWithWarning:
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventAllowedWithWarning,
 			ArtifactID: artifactID,
@@ -698,14 +757,16 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			Reason:     policyResult.Reason,
 		})
 		w.Header().Set("X-Shieldoo-Warning", "MEDIUM vulnerability detected; see admin dashboard for details")
-		_ = a.cache.Put(pctx, scanArtifact, tmpPath)
+		if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+			log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("gomod: cache put failed; artifact will be re-fetched and re-scanned on next request")
+		}
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 
 	case policy.ActionQuarantine:
-		now := time.Now().UTC()
-		_ = a.persistArtifact(artifactID, scanArtifact, model.StatusQuarantined, policyResult.Reason, &now, scanResults)
+		_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 		_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 			EventType:  model.EventQuarantined,
 			ArtifactID: artifactID,
@@ -713,7 +774,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			UserAgent:  r.UserAgent(),
 			Reason:     policyResult.Reason,
 		})
-		adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
+		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "quarantined",
 			Artifact: artifactID,
 			Reason:   policyResult.Reason,
@@ -722,8 +783,10 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	}
 
 	// 8. Allow — cache artifact and serve.
-	_ = a.cache.Put(pctx, scanArtifact, tmpPath)
-	_ = a.persistArtifact(artifactID, scanArtifact, model.StatusClean, "", nil, scanResults)
+	if err := a.cache.Put(pctx, scanArtifact, tmpPath); err != nil {
+		log.Warn().Err(err).Str("artifact", scanArtifact.ID).Msg("gomod: cache put failed; artifact will be re-fetched and re-scanned on next request")
+	}
+	_ = a.persistArtifact(artifactID, scanArtifact, sharedStatus, sharedReason, sharedAt, scanResults)
 
 	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
 		EventType:  model.EventServed,
@@ -819,3 +882,4 @@ func downloadToTempAuthed(ctx context.Context, rawURL, authHeader string, client
 
 	return tmp.Name(), size, hex.EncodeToString(h.Sum(nil)), nil
 }
+

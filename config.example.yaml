@@ -436,9 +436,12 @@ auth:
                                       # Empty → "/". Only used when the provider advertises an
                                       # end_session_endpoint; otherwise logout is local-only.
   scopes: ["openid", "email", "profile"]
-  session_ttl: "15m"                 # Admin UI session lifetime. The cookie holds an opaque
-                                     # server-side session ID (not the raw ID token), so logout
+  session_ttl: "15m"                 # Admin UI idle timeout. The UI refreshes the session on user
+                                     # input, so it counts from the last activity. The cookie holds an
+                                     # opaque server-side session ID (not the raw ID token), so logout
                                      # and expiry are enforced server-side and a stolen cookie can be revoked.
+  session_max_lifetime: "12h"        # Absolute session lifetime from login; activity cannot extend a
+                                     # session past it. Must be >= session_ttl. See ADR-024.
   cookie_insecure: false             # Local-HTTP-dev ONLY opt-out. Default false → auth cookies are Secure.
   allowed_origins: []                # Optional explicit Origin allowlist for the CSRF guard on
                                      # cookie-authenticated mutations. Empty (default) requires same-origin.
@@ -553,6 +556,11 @@ vuln_scan:
     ignores_per_hour: 30
     ignores_global_per_hour: 200
     rescans_per_hour: 6
+  # Per-project e-mail on new CRITICAL findings from the scheduled rescan
+  # (docs/vuln-notifications.md). Uses the alerts.email SMTP settings.
+  notifications:
+    enabled: false
+    ui_base_url: ""   # e.g. https://gate.example.com — required when enabled
 
 # AI-assisted surfaces (anomaly detection, fix-path insights, ignore-reason drafting).
 # Default OFF for production. Enable per deployment after providing Azure OpenAI creds.

@@ -1,8 +1,14 @@
 package config
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -582,4 +588,38 @@ func TestValidate_ThreatFeedDisabledWithoutURL_NoError(t *testing.T) {
 	cfg.ThreatFeed.Enabled = false
 	cfg.ThreatFeed.URL = ""
 	assert.NoError(t, cfg.Validate())
+}
+
+func TestKnownEventTypes_CoverEveryModelEventType(t *testing.T) {
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, "../model", func(fi fs.FileInfo) bool {
+		return !strings.HasSuffix(fi.Name(), "_test.go")
+	}, 0)
+	require.NoError(t, err)
+	n := 0
+	for _, pkg := range pkgs {
+		for _, f := range pkg.Files {
+			for _, d := range f.Decls {
+				gd, ok := d.(*ast.GenDecl)
+				if !ok || gd.Tok != token.CONST {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs := spec.(*ast.ValueSpec)
+					if id, ok := vs.Type.(*ast.Ident); !ok || id.Name != "EventType" {
+						continue
+					}
+					for _, v := range vs.Values {
+						lit, ok := v.(*ast.BasicLit)
+						require.True(t, ok, "EventType constant must be a string literal")
+						val, err := strconv.Unquote(lit.Value)
+						require.NoError(t, err)
+						n++
+						require.True(t, knownEventTypes[val], "model.EventType %q missing from config knownEventTypes", val)
+					}
+				}
+			}
+		}
+	}
+	require.NotZero(t, n)
 }

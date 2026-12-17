@@ -116,3 +116,52 @@ func TestMigratePyPICanonicalNames_Idempotent(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, cnt)
 }
+
+// TestRunDataMigrations_UnknownAppliedMigration_RefusesStartup: a database
+// that a newer release already migrated (a data_migrations row this binary
+// does not know) must not be served by this binary — the newer release may
+// have moved artifact IDs this binary still looks up under the old scheme.
+func TestRunDataMigrations_UnknownAppliedMigration_RefusesStartup(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.Exec(db.Rebind(`INSERT INTO data_migrations (name, applied_at) VALUES (?, ?)`),
+		"999_from_a_newer_release", time.Now().UTC())
+	require.NoError(t, err)
+
+	err = runDataMigrations(db.DB)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "999_from_a_newer_release")
+	assert.Contains(t, err.Error(), "newer release")
+}
+
+// TestRunDataMigrations_KnownAppliedMigrations_Starts: every name this
+// binary writes itself, including the cache-dependent Docker manifest
+// backfill that runs outside runDataMigrations, is accepted.
+func TestRunDataMigrations_KnownAppliedMigrations_Starts(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.Exec(db.Rebind(`INSERT INTO data_migrations (name, applied_at) VALUES (?, ?)`),
+		DockerManifestBackfillMigration, time.Now().UTC())
+	require.NoError(t, err)
+
+	require.NoError(t, runDataMigrations(db.DB))
+}
+
+// TestRunDataMigrations_RetiredAppliedMigration_Starts: a name in
+// retiredDataMigrations was written by an earlier build and is no longer in
+// dataMigrations; a database that ran it must still start.
+func TestRunDataMigrations_RetiredAppliedMigration_Starts(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.Exec(db.Rebind(`INSERT INTO data_migrations (name, applied_at) VALUES (?, ?)`),
+		"026_cve_ignore_expiry_utc", time.Now().UTC())
+	require.NoError(t, err)
+
+	require.NoError(t, runDataMigrations(db.DB))
+}
