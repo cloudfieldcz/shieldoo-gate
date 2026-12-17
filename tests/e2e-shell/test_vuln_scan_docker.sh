@@ -2,22 +2,6 @@
 # test_vuln_scan_docker.sh — per-ecosystem upload smoke for docker SBOMs.
 # Sourced by run_all.sh; defines test_vuln_scan_docker().
 
-# _vs_docker_osv_reachable → "true" / "false". Uses the result of the pypi
-# upload (test_vuln_scan_pypi sets E2E_OSV_REACHABLE: its fixture always has
-# OSV findings). When that suite did not run (E2E_ONLY), probe api.osv.dev
-# from the runner directly.
-_vs_docker_osv_reachable() {
-    if [ -n "${E2E_OSV_REACHABLE:-}" ]; then
-        echo "$E2E_OSV_REACHABLE"
-        return
-    fi
-    local n
-    n=$(curl -s --max-time 15 -X POST https://api.osv.dev/v1/query \
-        -d '{"package":{"name":"requests","ecosystem":"PyPI"},"version":"2.10.0"}' 2>/dev/null \
-        | jq '.vulns | length' 2>/dev/null || echo 0)
-    if [ "${n:-0}" -gt 0 ] 2>/dev/null; then echo true; else echo false; fi
-}
-
 test_vuln_scan_docker() {
     log_section "Vuln-scan: docker ecosystem upload"
 
@@ -50,13 +34,13 @@ test_vuln_scan_docker() {
     local upload_resp
     upload_resp=$(curl -sf -X POST "$upload_url" "${bearer[@]}" \
         -H "Content-Type: application/vnd.cyclonedx+json" \
-        --data-binary "@${fixture}")
+        --data-binary "@${fixture}") || true
     if [ -z "$upload_resp" ]; then
         log_fail "Vuln-scan docker: upload failed (empty body)"
         return
     fi
     local scan_run_id
-    scan_run_id=$(echo "$upload_resp" | jq -r '.scan_run_id // empty')
+    scan_run_id=$(echo "$upload_resp" | jq -r '.scan_run_id // empty' 2>/dev/null) || scan_run_id=""
     if [ -z "$scan_run_id" ]; then
         log_fail "Vuln-scan docker: no scan_run_id in response"
         return
@@ -64,12 +48,13 @@ test_vuln_scan_docker() {
     log_pass "Vuln-scan docker: upload accepted (scan_run_id=${scan_run_id})"
 
     # Poll for terminal status (max 30s).
-    local status="unknown"
+    local status="unknown" run_json=""
     local i
     for i in {1..30}; do
         sleep 1
-        status=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${scan_run_id}" \
-            "${bearer[@]}" | jq -r '.status // "unknown"')
+        run_json=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${scan_run_id}" \
+            "${bearer[@]}") || run_json=""
+        status=$(echo "$run_json" | jq -r '.status // "unknown"' 2>/dev/null) || status="unknown"
         case "$status" in
             done|failed) break ;;
         esac
@@ -83,15 +68,21 @@ test_vuln_scan_docker() {
     # Findings should be non-empty for alpine 3.10.0 + openssl 1.1.1c-r0.
     local findings
     findings=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${scan_run_id}/findings" \
-        "${bearer[@]}" | jq '.items | length')
-    if [ "${findings:-0}" -gt 0 ]; then
+        "${bearer[@]}" | jq '.items | length' 2>/dev/null) || findings=""
+    if [ -z "$findings" ]; then
+        log_fail "Vuln-scan docker: findings list unreadable"
+        return
+    fi
+    # OSV errors fail open (run done, 0 findings), so gate on this run's own OSV status.
+    local osv_state
+    osv_state=$(echo "$run_json" \
+        | jq -r '(.scanner_status // "{}") | fromjson | .osv // "missing"' 2>/dev/null) || osv_state="unknown"
+    if [ "$findings" -gt 0 ]; then
         log_pass "Vuln-scan docker: ${findings} findings reported (>0 expected)"
-    elif [ "$(_vs_docker_osv_reachable)" = "false" ]; then
-        # OSV itself is unreachable: nothing to assert about OS packages.
-        log_skip "Vuln-scan docker: 0 findings and OSV is unreachable from the gate (pypi probe found nothing)"
+    elif [ "$osv_state" != "ok" ]; then
+        log_skip "Vuln-scan docker: 0 findings, OSV scanner status for this run is '${osv_state}'"
     else
-        # OSV answers (the pypi probe found findings), so 0 findings for
-        # alpine 3.10 openssl 1.1.1c-r0 means OS packages are not matched.
-        log_fail "Vuln-scan docker: 0 findings for alpine-3.10 apk packages although OSV is reachable"
+        # OSV answered, so 0 findings means OS packages are not matched (#425).
+        log_fail "Vuln-scan docker: 0 findings for alpine-3.10 apk packages although the OSV scanner reported ok"
     fi
 }
