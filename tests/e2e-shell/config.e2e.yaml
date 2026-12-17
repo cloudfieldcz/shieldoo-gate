@@ -178,9 +178,14 @@ scanners:
   # AI-driven version diff scanner (v2.0). Compares each new package version
   # against the most recent CLEAN/SUSPICIOUS cached version through the Python
   # scanner-bridge. The bridge needs AI_SCANNER_ENABLED=true (pass 4 sets it
-  # via tests/e2e-shell/.env); the other passes leave the bridge AI disabled,
-  # so the scanner falls back to UNKNOWN→fail-open and only the wiring is
-  # exercised. `mode: shadow` means the verdict never escalates to policy.
+  # via tests/e2e-shell/.env). Without AI the bridge answers UNKNOWN ("AI
+  # scanner not enabled"), which is a scanner error, NOT fail-open: version-diff
+  # is `required` above, so any artifact that has an older cached version to
+  # diff against fails closed per policy.on_scan_error. A first version (no
+  # baseline) never reaches the bridge and is unaffected. Criticality is a
+  # map keyed by scanner name and cannot be overridden per pass from env, so
+  # it stays `required` in every pass. `mode: shadow` means a successful
+  # verdict never escalates to policy.
   version_diff:
     enabled: true
     mode: "shadow"
