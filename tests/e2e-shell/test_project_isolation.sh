@@ -26,7 +26,7 @@
 #
 # "A passes" means the gate let the request through (see e2e_gate_outcome in
 # helpers.sh): typosquat names do not exist upstream, so A usually ends with an
-# upstream 404. A gate 403/410 fails the assertion.
+# upstream 404. A gate 403 (or a gate-body 410, a regression) fails the assertion.
 #
 # Sourced by run_all.sh; do NOT set -e here.
 

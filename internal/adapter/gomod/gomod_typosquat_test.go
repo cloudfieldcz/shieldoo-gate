@@ -80,10 +80,10 @@ func setupTestGoModOverrideAware(t *testing.T, upstreamHandler http.HandlerFunc)
 	return a, upstream, db
 }
 
-// TestGoModAdapter_TyposquatBlocks_VersionInfo_Returns410 verifies that a
-// typosquat module path is blocked at the .info endpoint with HTTP 410
+// TestGoModAdapter_TyposquatBlocks_VersionInfo_Returns403 verifies that a
+// typosquat module path is blocked at the .info endpoint with HTTP 403
 // (Go module proxy convention).
-func TestGoModAdapter_TyposquatBlocks_VersionInfo_Returns410(t *testing.T) {
+func TestGoModAdapter_TyposquatBlocks_VersionInfo_Returns403(t *testing.T) {
 	upstreamHit := false
 	a, _ := setupTestGoModWithTyposquat(t, func(w http.ResponseWriter, r *http.Request) {
 		upstreamHit = true
@@ -95,15 +95,15 @@ func TestGoModAdapter_TyposquatBlocks_VersionInfo_Returns410(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusGone, w.Code,
-		"typosquat must be blocked with 410 Gone on .info endpoint")
+	assert.Equal(t, http.StatusForbidden, w.Code,
+		"typosquat must be blocked with 403 on .info endpoint")
 	assert.False(t, upstreamHit,
 		"upstream must not be reached for blocked typosquat")
 	assert.Contains(t, w.Body.String(), "typosquatting detected")
 }
 
-// TestGoModAdapter_TyposquatBlocks_GoMod_Returns410 verifies the .mod endpoint.
-func TestGoModAdapter_TyposquatBlocks_GoMod_Returns410(t *testing.T) {
+// TestGoModAdapter_TyposquatBlocks_GoMod_Returns403 verifies the .mod endpoint.
+func TestGoModAdapter_TyposquatBlocks_GoMod_Returns403(t *testing.T) {
 	upstreamHit := false
 	a, _ := setupTestGoModWithTyposquat(t, func(w http.ResponseWriter, r *http.Request) {
 		upstreamHit = true
@@ -114,12 +114,12 @@ func TestGoModAdapter_TyposquatBlocks_GoMod_Returns410(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusGone, w.Code)
+	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.False(t, upstreamHit)
 }
 
-// TestGoModAdapter_TyposquatBlocks_ZipDownload_Returns410 verifies the .zip endpoint.
-func TestGoModAdapter_TyposquatBlocks_ZipDownload_Returns410(t *testing.T) {
+// TestGoModAdapter_TyposquatBlocks_ZipDownload_Returns403 verifies the .zip endpoint.
+func TestGoModAdapter_TyposquatBlocks_ZipDownload_Returns403(t *testing.T) {
 	upstreamHit := false
 	a, _ := setupTestGoModWithTyposquat(t, func(w http.ResponseWriter, r *http.Request) {
 		upstreamHit = true
@@ -130,7 +130,7 @@ func TestGoModAdapter_TyposquatBlocks_ZipDownload_Returns410(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, req)
 
-	assert.Equal(t, http.StatusGone, w.Code)
+	assert.Equal(t, http.StatusForbidden, w.Code)
 	assert.False(t, upstreamHit)
 }
 
@@ -174,7 +174,7 @@ func TestGoModAdapter_NoBlock_AtLatest(t *testing.T) {
 	assert.True(t, upstreamHit)
 }
 
-// TestGoModAdapter_TyposquatBlock_PersistsArtifactRow verifies that a 410'd
+// TestGoModAdapter_TyposquatBlock_PersistsArtifactRow verifies that a 403'd
 // typosquat module produces a synthetic artifact row with the go: prefix and
 // version="*" so admins can manage it from the Artifacts pane.
 func TestGoModAdapter_TyposquatBlock_PersistsArtifactRow(t *testing.T) {
@@ -186,7 +186,7 @@ func TestGoModAdapter_TyposquatBlock_PersistsArtifactRow(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, req)
 
-	require.Equal(t, http.StatusGone, w.Code)
+	require.Equal(t, http.StatusForbidden, w.Code)
 
 	// Go ecosystem prefix is "go:", not "gomod:" (EcosystemGo = "go").
 	artifactID := "go:github.com/spf13/vipper:*"
@@ -272,7 +272,7 @@ func TestGoModAdapter_TyposquatBlock_AuditRowCarriesProject(t *testing.T) {
 	req = req.WithContext(project.WithContext(req.Context(), &project.Project{ID: projID, Label: "typo-block"}))
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, req)
-	require.Equal(t, http.StatusGone, w.Code)
+	require.Equal(t, http.StatusForbidden, w.Code)
 
 	var auditProjectID sql.NullInt64
 	require.NoError(t, db.QueryRow(

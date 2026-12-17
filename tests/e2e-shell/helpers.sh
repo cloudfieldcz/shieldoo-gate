@@ -302,7 +302,7 @@ e2e_unique_label() {
 }
 
 # e2e_gate_outcome label method url [extra curl args...] → one of:
-#   gate_block   the gate refused the request: 403 (410 for Go modules) with a
+#   gate_block   the gate refused the request: 403 with a
 #                gate error body ("blocked", "quarantined",
 #                "integrity_violation", "blocked by license policy"). A HEAD
 #                answer has no body, so a HEAD 403 is probed once more with a
@@ -316,7 +316,9 @@ e2e_unique_label() {
 #                passed (typosquat names usually have no upstream file).
 #   error_<c>    no usable answer (000 timeout, 503 fail-closed, other 5xx,
 #                an upstream 403, the gate's own 401 {"error":"unauthorized"}
-#                for a bad proxy credential).
+#                for a bad proxy credential). A 410 with a gate error body is
+#                error_410_gate: Go module blocks are 403, because on 404/410
+#                GOPROXY=gate,direct falls through to the origin.
 # An empty label sends the request without proxy auth (no project).
 e2e_gate_outcome() {
     local label="$1" method="$2" url="$3" body code
@@ -339,9 +341,9 @@ e2e_gate_outcome() {
         if [ "$probe" = "gate_block" ]; then echo "gate_block"; else echo "error_403"; fi
         return
     fi
-    if { [ "$code" = "403" ] || [ "$code" = "410" ]; } && \
+    if [[ "$code" =~ ^(403|410)$ ]] && \
         jq -e '.error == "blocked" or .error == "quarantined" or .error == "integrity_violation" or .error == "blocked by license policy"' <"$body" >/dev/null 2>&1; then
-        echo "gate_block"
+        if [ "$code" = "403" ]; then echo "gate_block"; else echo "error_410_gate"; fi
     elif [ "$code" = "401" ] && jq -e '.error == "unauthorized"' <"$body" >/dev/null 2>&1; then
         # The gate rejected the proxy credential: the request never reached
         # the policy, so it neither passed nor was blocked by it.

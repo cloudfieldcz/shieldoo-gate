@@ -131,7 +131,7 @@ _fu_fetch() {
 # _fu_first_fetch_ok desc code → 0 when the first fetch of a known-good
 # package returned 200. Only answers that point at the network or upstream
 # skip the case: 000 (no answer / timeout), 502 (the gate's "upstream fetch
-# failed") and 504. Everything else fails: a gate block (403/410) or a gate
+# failed") and 504. Everything else fails: a gate block (403) or a gate
 # 5xx on a known-good package is exactly the regression these checks exist
 # to catch, so it must not turn into a green SKIP.
 _fu_first_fetch_ok() {
@@ -941,7 +941,7 @@ test_followup_gomod_case_paths() {
     elif ! _fu_seed "$gid" QUARANTINED "soft quarantine: e2e followup gomod"; then
         log_fail "Go case paths: cannot seed the soft verdict on ${gid}"
     else
-        e2e_assert_blocked "Go case paths: soft verdict blocks B (410)" "$(e2e_gate_outcome "$B" GET "$zip")"
+        e2e_assert_blocked "Go case paths: soft verdict blocks B (403)" "$(e2e_gate_outcome "$B" GET "$zip")"
         local oa ob
         oa=$(e2e_create_override "$pa" go "github.com/Azure/go-autorest" allow version "v14.2.0+incompatible")
         ob=$(e2e_create_override "$pb" go "github.com/azure/go-autorest" allow version "v14.2.0+incompatible")
@@ -1366,7 +1366,8 @@ test_followup_scan_pending_503() {
         assert_eq "Scan pending 503: served again once CLEAN" "200" "$(_fu_code "$B" "$murl")"
     fi
 
-    # (b) A cached Go module: blocks are 410 on the Go proxy, scan pending 503.
+    # (b) A cached Go module: blocks are 403 (never 404/410, on which
+    # GOPROXY=gate,direct falls through), scan pending 503.
     local gzip gid code
     gzip="${E2E_GOMOD_URL}/github.com/pkg/errors/@v/v0.9.1.zip"
     gid="go:github.com/pkg/errors:v0.9.1"
@@ -1379,7 +1380,7 @@ test_followup_scan_pending_503() {
         assert_gte "Scan pending 503: Go BLOCKED audit row with reason 'scan pending (cached)'" 1 \
             "$(_fu_audit_reason_count BLOCKED "$gid" "scan pending (cached)")"
         if _fu_seed "$gid" QUARANTINED "soft quarantine: e2e followup 503"; then
-            _fu_assert_refused_no_retry "Scan pending 503: a quarantined Go module is 410" "$(_fu_probe "$B" GET "$gzip")" 410
+            _fu_assert_refused_no_retry "Scan pending 503: a quarantined Go module is 403" "$(_fu_probe "$B" GET "$gzip")" 403
             assert_gte "Scan pending 503: Go BLOCKED audit row with reason 'quarantined (cached)'" 1 \
                 "$(_fu_audit_reason_count BLOCKED "$gid" "quarantined (cached)")"
         else

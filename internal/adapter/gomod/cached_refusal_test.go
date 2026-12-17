@@ -42,5 +42,5 @@ func TestGoModAdapter_RefusedCacheHit_WritesBlockedAudit(t *testing.T) {
 	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 	require.Equal(t, http.StatusOK, w.Code, "first pull caches the artifact")
 
-	adaptertest.RunRefusedCacheHitAudit(t, db, a, path, c, http.StatusGone)
+	adaptertest.RunRefusedCacheHitAudit(t, db, a, path, c, http.StatusForbidden)
 }
