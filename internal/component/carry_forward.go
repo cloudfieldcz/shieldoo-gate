@@ -211,14 +211,16 @@ func isUnknownSeverity(f *ScanFinding) bool {
 }
 
 func unionSorted(a, b []string) []string {
-	seen := make(map[string]struct{}, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
-	for _, s := range append(append([]string{}, a...), b...) {
-		if _, ok := seen[s]; ok {
-			continue
+	seen := map[string]struct{}{}
+	out := []string{}
+	for _, list := range [][]string{a, b} {
+		for _, s := range list {
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
 		}
-		seen[s] = struct{}{}
-		out = append(out, s)
 	}
 	sort.Strings(out)
 	return out
