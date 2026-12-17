@@ -259,7 +259,7 @@ Work through this list for the release that ships per-project overrides (epic #3
 - [ ] **Local cache:** expect re-fetches for IDs with uppercase letters. Clean up old directories with `LC_ALL=C`. See [Local cache](#local-cache-encoded-directory-names-413).
 - [ ] **Object-store cache:** expect one re-fetch per Go module. Delete orphaned keys if storage matters. See [Go keys](#object-store-cache-escaped-go-module-paths-423) and [orphaned keys](#object-store-cache-orphaned-keys-after-the-key-derivation-fix).
 - [ ] **Vulnerability counts:** expect CRITICAL/HIGH counts to rise after the first rescan. OSV severity now comes from CVSS vectors. See [Finding severity](vulnerability-scan.md#finding-severity).
-- [ ] **Image components:** expect new OSV findings for OS packages (apk/deb) after the first rescan. OSV now queries release-qualified ecosystems such as `Alpine:v3.20`. New CRITICALs can send mail and fail `shdg --fail-on`. Watch `shieldoo_gate_osv_os_packages_skipped_total` for SBOMs without distro data. See [OS package coverage](vulnerability-scan.md#os-package-coverage).
+- [ ] **Image components:** expect new OSV findings for OS packages (apk/deb/AlmaLinux/Rocky rpm) after the first rescan. OSV now queries release-qualified ecosystems such as `Alpine:v3.20`. Findings Trivy already had merge and keep their CVE ignores; CVEs only OSV knows and AlmaLinux/Rocky `ALSA-`/`RLSA-` errata are new, so new CRITICALs can send mail and fail `shdg --fail-on`. Watch `shieldoo_gate_osv_os_packages_skipped_total{reason="no_release"}` for SBOMs without distro data. See [OS package coverage](vulnerability-scan.md#os-package-coverage).
 
 **Behaviour changes to tell your users**
 
@@ -803,7 +803,7 @@ shieldoo_gate_cache_misses_total{ecosystem}            # counter
 shieldoo_gate_blocked_total{ecosystem, reason}         # counter
 shieldoo_gate_quarantined_total{ecosystem}             # counter
 shieldoo_gate_scanner_errors_total{scanner, kind}      # counter (kind: retryable|terminal|overload|throttled)
-shieldoo_gate_osv_os_packages_skipped_total{ecosystem} # counter: OS packages not queried on OSV (no distro release in the SBOM)
+shieldoo_gate_osv_os_packages_skipped_total{ecosystem, reason} # counter: OS packages not queried on OSV (reason: no_release|unsupported_distro)
 ```
 
 ### Threat feed health

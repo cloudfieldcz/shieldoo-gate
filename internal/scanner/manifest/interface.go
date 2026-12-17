@@ -16,6 +16,8 @@ type Manifest struct {
 	SBOMBytes      []byte // optional in-memory copy
 	Ecosystem      string // primary ecosystem hint (or "multi")
 	ComponentCount int
+	ScanRunID      int64 // for log correlation only; 0 when unknown
+	ComponentID    int64 // for log correlation only; 0 when unknown
 }
 
 // Finding is a single (CVE, package, version) record produced by a manifest scanner.

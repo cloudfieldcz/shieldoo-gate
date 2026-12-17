@@ -29,16 +29,34 @@ import (
 // sequential O(N_chunks) latency to ~O(N_chunks / chunkConcurrency).
 const chunkConcurrency = 4
 
-// osPackagesSkippedTotal counts OS packages the scanner could not query
-// because no distribution release was derivable from the SBOM. OSV only
-// matches release-qualified OS ecosystems, so querying the bare ecosystem
-// would silently return nothing; the skip is made visible here instead.
+// hydrateConcurrency caps parallel /v1/vulns/{id} fetches within one chunk.
+// OS packages routinely match tens of advisories each, so an image SBOM can
+// need hundreds of hydrations on a cold cache.
+const hydrateConcurrency = 8
+
+// maxCacheEntries bounds the hydration cache. When a write finds the cache
+// full, expired entries are pruned; if it is still full, it is reset.
+const maxCacheEntries = 50000
+
+// Skip reasons for osPackagesSkippedTotal (a fixed, bounded label set).
+const (
+	skipReasonNoRelease         = "no_release"
+	skipReasonUnsupportedDistro = "unsupported_distro"
+)
+
+// osPackagesSkippedTotal counts OS packages the scanner did not query. OSV
+// only matches release-qualified OS ecosystems, so querying the bare
+// ecosystem would silently return nothing; the skip is made visible here
+// instead. reason=no_release: a supported distro, but the SBOM carries no
+// usable release. reason=unsupported_distro: a distribution OSV has no
+// queryable ecosystem for (Red Hat, CentOS, Fedora, Amazon Linux, SUSE,
+// Debian/Alpine derivatives); no SBOM data fixes that.
 var osPackagesSkippedTotal = promauto.NewCounterVec(
 	prometheus.CounterOpts{
 		Name: "shieldoo_gate_osv_os_packages_skipped_total",
-		Help: "OS packages not queried on OSV because the SBOM carries no usable distribution release, by base ecosystem.",
+		Help: "OS packages not queried on OSV, by base ecosystem and reason (no_release | unsupported_distro).",
 	},
-	[]string{"ecosystem"},
+	[]string{"ecosystem", "reason"},
 )
 
 // OSVManifestScanner queries the OSV /v1/querybatch endpoint for vulnerabilities.
@@ -50,6 +68,8 @@ type OSVManifestScanner struct {
 	cacheMu   sync.Mutex
 	cache     map[string]cacheEntry
 	cacheTTL  time.Duration
+	// maxEntries bounds cache; maxCacheEntries outside tests.
+	maxEntries int
 }
 
 // cacheEntry holds a hydrated /v1/vulns/{id} response for cacheTTL.
@@ -102,6 +122,8 @@ func New(cfg Config) *OSVManifestScanner {
 		limiter:   l,
 		cache:     make(map[string]cacheEntry),
 		cacheTTL:  cfg.CacheTTL,
+
+		maxEntries: maxCacheEntries,
 	}
 }
 
@@ -166,6 +188,7 @@ type osvSeverity struct {
 type vulnDetail struct {
 	ID               string          `json:"id"`
 	Summary          string          `json:"summary"`
+	Upstream         []string        `json:"upstream,omitempty"`
 	Severity         []osvSeverity   `json:"severity"`
 	DatabaseSpecific json.RawMessage `json:"database_specific,omitempty"`
 	Affected         []struct {
@@ -209,24 +232,35 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 
 	queries := make([]batchQuery, 0, len(components))
 	indexToComp := make([]manifest.CycloneDXComponent, 0, len(components))
-	skippedOS := map[string]int{}
+	type skipKey struct{ eco, reason string }
+	skippedOS := map[skipKey]int{}
 	for _, c := range components {
 		if c.OSVEcosystem == "" {
 			if manifest.IsOSEcosystem(c.Ecosystem) {
-				skippedOS[c.Ecosystem]++
+				reason := skipReasonNoRelease
+				if manifest.IsUnsupportedOSEcosystem(c.Ecosystem) {
+					reason = skipReasonUnsupportedDistro
+				}
+				skippedOS[skipKey{c.Ecosystem, reason}]++
 			}
 			continue
 		}
 		queries = append(queries, batchQuery{
 			Package: batchPackage{Name: c.OSVName, Ecosystem: c.OSVEcosystem},
-			Version: c.Version,
+			Version: c.OSVVersion,
 		})
 		indexToComp = append(indexToComp, c)
 	}
-	for eco, n := range skippedOS {
-		osPackagesSkippedTotal.WithLabelValues(eco).Add(float64(n))
-		log.Debug().Str("ecosystem", eco).Int("packages", n).
-			Msg("osv: skipping OS packages without a distribution release in the SBOM (no distro purl qualifier or operating-system component)")
+	if len(skippedOS) > 0 {
+		ev := log.Info().Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID)
+		total := 0
+		for k, n := range skippedOS {
+			osPackagesSkippedTotal.WithLabelValues(k.eco, k.reason).Add(float64(n))
+			ev = ev.Int(k.eco+"/"+k.reason, n)
+			total += n
+		}
+		ev.Int("skipped_os_packages", total).
+			Msg("osv: OS packages not checked by OSV (no distribution release in the SBOM, or a distribution OSV does not cover)")
 	}
 	if len(queries) == 0 {
 		out.Status = "ok"
@@ -282,25 +316,56 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				firstErrMu.Unlock()
 				return nil // fail-open — let siblings keep going
 			}
+			// Hydrate every distinct vuln ID of the chunk once, in parallel.
+			ids := make([]string, 0, len(results))
+			seenIDs := map[string]bool{}
+			for _, res := range results {
+				for _, v := range res.Vulns {
+					if !seenIDs[v.ID] {
+						seenIDs[v.ID] = true
+						ids = append(ids, v.ID)
+					}
+				}
+			}
+			details := make(map[string]vulnDetail, len(ids))
+			var detailsMu sync.Mutex
+			hg, hctx := errgroup.WithContext(gctx)
+			hg.SetLimit(hydrateConcurrency)
+			for _, id := range ids {
+				id := id
+				hg.Go(func() error {
+					d := s.hydrateDetail(hctx, id)
+					detailsMu.Lock()
+					details[id] = d
+					detailsMu.Unlock()
+					return nil
+				})
+			}
+			_ = hg.Wait()
+
 			local := make([]manifest.Finding, 0, len(results))
 			for i, res := range results {
 				if i >= len(ck.comps) {
 					break
 				}
 				c := ck.comps[i]
+				vulnIDs := make([]string, 0, len(res.Vulns))
 				for _, v := range res.Vulns {
-					detail, fixedVer := s.hydrate(gctx, v.ID, c.OSVName, c.OSVEcosystem)
+					vulnIDs = append(vulnIDs, v.ID)
+				}
+				for _, nv := range normalizeVulnIDs(vulnIDs, details) {
+					detail := details[nv.osvID]
 					severity, score := severityFromOSV(detail)
 					local = append(local, manifest.Finding{
-						CVEID:          v.ID,
+						CVEID:          nv.findingID,
 						PackageName:    c.Name,
 						PackageVersion: c.Version,
 						Ecosystem:      c.Ecosystem,
 						Severity:       severity,
 						CVSSScore:      score,
-						FixedVersion:   fixedVer,
+						FixedVersion:   firstFixedVersion(detail, c.OSVName, c.OSVEcosystem),
 						Summary:        detail.Summary,
-						URL:            "https://osv.dev/vulnerability/" + v.ID,
+						URL:            "https://osv.dev/vulnerability/" + nv.osvID,
 					})
 				}
 			}
@@ -364,35 +429,59 @@ func (s *OSVManifestScanner) queryBatch(ctx context.Context, qs []batchQuery) ([
 // match the same CVE across dozens of OS-layer components (e.g. one
 // openssl CVE matched against ten language bindings).
 func (s *OSVManifestScanner) hydrate(ctx context.Context, vulnID, pkgName, ecosystem string) (vulnDetail, string) {
+	d := s.hydrateDetail(ctx, vulnID)
+	return d, firstFixedVersion(d, pkgName, ecosystem)
+}
+
+// hydrateDetail returns the /v1/vulns/{id} record, from the cache when fresh.
+// A failed fetch returns a record carrying only the ID (best-effort).
+func (s *OSVManifestScanner) hydrateDetail(ctx context.Context, vulnID string) vulnDetail {
 	s.cacheMu.Lock()
 	if e, ok := s.cache[vulnID]; ok && time.Now().Before(e.expires) {
 		cached := e.detail
 		s.cacheMu.Unlock()
-		return cached, firstFixedVersion(cached, pkgName, ecosystem)
+		return cached
 	}
 	s.cacheMu.Unlock()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.apiURL+"/v1/vulns/"+vulnID, nil)
 	if err != nil {
-		return vulnDetail{ID: vulnID}, ""
+		return vulnDetail{ID: vulnID}
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return vulnDetail{ID: vulnID}, ""
+		return vulnDetail{ID: vulnID}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return vulnDetail{ID: vulnID}, ""
+		return vulnDetail{ID: vulnID}
 	}
 	var d vulnDetail
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
-		return vulnDetail{ID: vulnID}, ""
+		return vulnDetail{ID: vulnID}
 	}
+	s.cachePut(vulnID, d)
+	return d
+}
+
+// cachePut stores a hydrated record. The cache is bounded by maxCacheEntries:
+// a write into a full cache first prunes expired entries and, if that frees
+// nothing, resets the map (a cold cache only costs refetches).
+func (s *OSVManifestScanner) cachePut(vulnID string, d vulnDetail) {
+	now := time.Now()
 	s.cacheMu.Lock()
-	s.cache[vulnID] = cacheEntry{detail: d, expires: time.Now().Add(s.cacheTTL)}
-	s.cacheMu.Unlock()
-	fixed := firstFixedVersion(d, pkgName, ecosystem)
-	return d, fixed
+	defer s.cacheMu.Unlock()
+	if len(s.cache) >= s.maxEntries {
+		for k, e := range s.cache {
+			if !now.Before(e.expires) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= s.maxEntries {
+			s.cache = make(map[string]cacheEntry)
+		}
+	}
+	s.cache[vulnID] = cacheEntry{detail: d, expires: now.Add(s.cacheTTL)}
 }
 
 func firstFixedVersion(d vulnDetail, pkgName, ecosystem string) string {
