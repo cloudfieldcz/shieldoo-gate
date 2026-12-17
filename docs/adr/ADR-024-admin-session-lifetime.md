@@ -45,7 +45,10 @@ Two goals pull against each other:
    `expires_at` and `created_at + session_max_lifetime`, delete it, and answer 401. So
    a row stored before this ADR, or before an operator shortened
    `session_max_lifetime`, cannot outlive the configured cap. A still-live row with an
-   over-long `expires_at` is clamped to the cap on its next request. The janitor sweep
+   over-long `expires_at` is clamped to the cap on its next request. That clamp is a
+   conditional write (`expires_at = CASE WHEN expires_at > cap THEN cap ELSE expires_at
+   END`): `Validate` only ever lowers the stored expiry, so it cannot write back the
+   value it read over a `Refresh` that committed in between. The janitor sweep
    removes rows past either limit. `created_at` is `NOT NULL`; a row whose `created_at`
    is unusable (zero) fails closed and counts as expired.
 4. **No schema change.** `sessions.created_at` (migration 038) is the anchor for the

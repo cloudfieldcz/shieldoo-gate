@@ -145,9 +145,10 @@ func (s *SessionStore) Validate(id string) (*UserInfo, bool) {
 		_ = s.db.DeleteSession(id)
 		return nil, false
 	}
-	// Record activity (best-effort; keep the expiry, clamped to the absolute lifetime so
-	// a legacy over-long expires_at is healed on first use).
-	_ = s.db.TouchSession(id, now, exp)
+	// Record activity (best-effort). The stored expiry is only ever lowered to the
+	// absolute lifetime, which heals a legacy over-long expires_at on first use. Writing
+	// back the expiry read above would undo a Refresh that committed in between.
+	_ = s.db.RecordSessionActivity(id, now, sess.CreatedAt.UTC().Add(s.maxLifetime))
 	return &UserInfo{Subject: sess.Subject, Email: sess.Email, Name: sess.Name}, true
 }
 

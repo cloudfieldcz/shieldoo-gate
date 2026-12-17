@@ -83,3 +83,51 @@ func assertDeleteExpiredSessionsHonoursAbsoluteCutoff(t *testing.T, db *config.G
 	_, err = db.GetSession("sweep-over-absolute")
 	assert.ErrorIs(t, err, sql.ErrNoRows)
 }
+
+// RecordSessionActivity must only ever lower expires_at to the cap; a later stored
+// expiry (a concurrent Refresh) stays below the cap and must be kept.
+func TestGateDB_RecordSessionActivity_OnlyLowersExpiry(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	assertRecordSessionActivityOnlyLowersExpiry(t, db)
+}
+
+func TestGateDB_RecordSessionActivity_Postgres_OnlyLowersExpiry(t *testing.T) {
+	dsn := os.Getenv("SGW_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SGW_TEST_POSTGRES_DSN not set")
+	}
+	db, err := config.InitDB(config.DatabaseConfig{Backend: "postgres", Postgres: config.PostgresConfig{DSN: dsn}})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.Exec("DELETE FROM sessions WHERE id LIKE 'activity-%'")
+		db.Close()
+	})
+	assertRecordSessionActivityOnlyLowersExpiry(t, db)
+}
+
+func assertRecordSessionActivityOnlyLowersExpiry(t *testing.T, db *config.GateDB) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	limit := now.Add(2 * time.Hour)
+	mk := func(id string, expires time.Time) {
+		require.NoError(t, db.CreateSession(model.Session{
+			ID: id, CreatedAt: now.Add(-time.Hour), LastSeenAt: now.Add(-time.Hour), ExpiresAt: expires,
+		}))
+	}
+	mk("activity-below", now.Add(time.Hour))
+	mk("activity-above", now.Add(30*24*time.Hour))
+
+	require.NoError(t, db.RecordSessionActivity("activity-below", now, limit))
+	require.NoError(t, db.RecordSessionActivity("activity-above", now, limit))
+
+	below, err := db.GetSession("activity-below")
+	require.NoError(t, err)
+	assert.True(t, below.ExpiresAt.Equal(now.Add(time.Hour)), "expiry under the cap is kept, got %s", below.ExpiresAt)
+	assert.True(t, below.LastSeenAt.Equal(now), "last_seen_at is recorded, got %s", below.LastSeenAt)
+
+	above, err := db.GetSession("activity-above")
+	require.NoError(t, err)
+	assert.True(t, above.ExpiresAt.Equal(limit), "expiry over the cap is lowered to it, got %s", above.ExpiresAt)
+}

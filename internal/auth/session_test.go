@@ -309,3 +309,29 @@ func TestSessionStore_EffectiveExpiry_EarlierOfStoredAndAbsolute(t *testing.T) {
 	assert.Equal(t, base.Add(time.Hour),
 		s.effectiveExpiry(&model.Session{CreatedAt: base, ExpiresAt: base.Add(time.Hour)}))
 }
+
+// A Refresh that lands between Validate's read and its write must not be undone:
+// Validate only ever lowers expires_at (to the absolute cap), never writes back the
+// older value it read.
+func TestSessionStore_Validate_ConcurrentRefresh_KeepsRefreshedExpiry(t *testing.T) {
+	db, err := config.InitDB(config.SQLiteMemoryConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	base := time.Unix(1_700_000_000, 0).UTC()
+	insertLegacySession(t, db, "race", base, base.Add(time.Hour))
+
+	s := newSessionStoreOn(t, db, time.Hour, 3*time.Hour, base)
+	refreshed := base.Add(90 * time.Minute)
+	// s.now runs after Validate's GetSession and before its write: inject the Refresh there.
+	s.now = func() time.Time {
+		require.NoError(t, db.TouchSession("race", base.Add(30*time.Minute), refreshed))
+		return base.Add(30 * time.Minute)
+	}
+	_, ok := s.Validate("race")
+	require.True(t, ok)
+
+	got, err := db.GetSession("race")
+	require.NoError(t, err)
+	assert.True(t, got.ExpiresAt.Equal(refreshed),
+		"Validate must not overwrite a concurrent Refresh, got %s", got.ExpiresAt)
+}
