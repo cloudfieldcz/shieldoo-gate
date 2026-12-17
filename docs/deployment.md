@@ -259,6 +259,7 @@ Work through this list for the release that ships per-project overrides (epic #3
 - [ ] **Local cache:** expect re-fetches for IDs with uppercase letters. Clean up old directories with `LC_ALL=C`. See [Local cache](#local-cache-encoded-directory-names-413).
 - [ ] **Object-store cache:** expect one re-fetch per Go module. Delete orphaned keys if storage matters. See [Go keys](#object-store-cache-escaped-go-module-paths-423) and [orphaned keys](#object-store-cache-orphaned-keys-after-the-key-derivation-fix).
 - [ ] **Vulnerability counts:** expect CRITICAL/HIGH counts to rise after the first rescan. OSV severity now comes from CVSS vectors. See [Finding severity](vulnerability-scan.md#finding-severity).
+- [ ] **Image components:** expect new OSV findings for OS packages (apk/deb/AlmaLinux/Rocky rpm) after the first rescan. OSV now queries release-qualified ecosystems such as `Alpine:v3.20`. Findings Trivy already had merge and keep their CVE ignores; CVEs only OSV knows and AlmaLinux/Rocky `ALSA-`/`RLSA-` errata are new, so new CRITICALs can send mail and fail `shdg --fail-on`. Watch `shieldoo_gate_osv_os_packages_skipped_total{reason="no_release"}` for SBOMs without distro data. See [OS package coverage](vulnerability-scan.md#os-package-coverage).
 
 **Behaviour changes to tell your users**
 
@@ -802,7 +803,28 @@ shieldoo_gate_cache_misses_total{ecosystem}            # counter
 shieldoo_gate_blocked_total{ecosystem, reason}         # counter
 shieldoo_gate_quarantined_total{ecosystem}             # counter
 shieldoo_gate_scanner_errors_total{scanner, kind}      # counter (kind: retryable|terminal|overload|throttled)
+shieldoo_gate_osv_os_packages_skipped_total{ecosystem, reason} # counter: OS packages not queried on OSV (reason: no_release|unsupported_distro)
+shieldoo_gate_osv_hydration_failures_total             # counter: OSV records not fetched after retries (finding severity unknown, run marked osv: error)
 ```
+
+### OSV manifest scanner health
+
+`shieldoo_gate_osv_hydration_failures_total` counts OSV vulnerability records the
+vulnerability scan could not fetch after retries (429 / 5xx from OSV). Their findings are
+stored with severity INFO ("severity unknown") unless Trivy reports the same CVE, so they
+neither trip `shdg --fail-on` nor send New-CRITICAL mail, and the UI does not show the
+run's `scanner_status`. Alert on the counter:
+
+```yaml
+- alert: OSVHydrationFailures
+  expr: increase(shieldoo_gate_osv_hydration_failures_total[1h]) > 0
+  labels: {severity: warning}
+  annotations:
+    summary: "OSV records could not be fetched; some vulnerability findings have unknown severity until the next rescan"
+```
+
+`shieldoo_gate_osv_os_packages_skipped_total{reason="no_release"}` rising means CI SBOMs
+lack distro data. See [OS package coverage](vulnerability-scan.md#os-package-coverage).
 
 ### Threat feed health
 

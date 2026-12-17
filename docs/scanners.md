@@ -280,6 +280,8 @@ The text classifier recognizes the common license families (MIT, Apache-2.0, ISC
 
 OSV queries the [OSV.dev](https://osv.dev) vulnerability database, which aggregates data from NVD, GitHub Advisory Database, and other sources. It checks whether a specific package version has known vulnerabilities.
 
+This is the per-artifact proxy scanner. The SBOM-based manifest OSV scanner (`internal/scanner/manifest/osv`) used by the vulnerability scan also covers OS packages (Alpine, Debian, Ubuntu, AlmaLinux, Rocky Linux, Wolfi, Chainguard) by querying release-qualified OSV ecosystems such as `Alpine:v3.20`; see [OS package coverage](vulnerability-scan.md#os-package-coverage).
+
 ### AI Scanner (LLM-based, gRPC Bridge)
 
 | | |

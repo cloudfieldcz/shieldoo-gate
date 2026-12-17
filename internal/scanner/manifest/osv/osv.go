@@ -17,6 +17,8 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/manifest"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
@@ -27,6 +29,61 @@ import (
 // sequential O(N_chunks) latency to ~O(N_chunks / chunkConcurrency).
 const chunkConcurrency = 4
 
+// hydrateConcurrency caps parallel /v1/vulns/{id} fetches per scanner,
+// across chunks and concurrent scans. OS packages routinely match tens of
+// advisories each, so an image SBOM can need hundreds of hydrations on a
+// cold cache.
+const hydrateConcurrency = 8
+
+// hydrateMaxAttempts bounds the fetches of one /v1/vulns/{id} record. 429,
+// 5xx and transport errors are retried with exponential backoff (honouring
+// Retry-After up to hydrateMaxBackoff).
+const (
+	// maxVulnResponseBytes caps one /v1/vulns/{id} body. The largest real
+	// records (kernel CVEs listing every affected release) stay well below.
+	maxVulnResponseBytes = 8 << 20
+	// maxBatchResponseBytes caps one /v1/querybatch body (IDs + modified
+	// only: 1000 queries x ~60 IDs x ~70 bytes is about 4 MiB).
+	maxBatchResponseBytes = 32 << 20
+
+	hydrateMaxAttempts = 4
+	hydrateRetryBase   = 250 * time.Millisecond
+	hydrateMaxBackoff  = 5 * time.Second
+)
+
+// hydrationFailuresTotal counts OSV records that could not be fetched after
+// retries. Their findings carry severity INFO (unknown) and the scanner run
+// is marked error, so the gap is visible in scanner_status.
+var hydrationFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "shieldoo_gate_osv_hydration_failures_total",
+	Help: "OSV vulnerability records that could not be fetched after retries (finding severity unknown).",
+})
+
+// maxCacheEntries bounds the hydration cache. When a write finds the cache
+// full, expired entries are pruned; if it is still full, it is reset.
+const maxCacheEntries = 50000
+
+// Skip reasons for osPackagesSkippedTotal (a fixed, bounded label set).
+const (
+	skipReasonNoRelease         = "no_release"
+	skipReasonUnsupportedDistro = "unsupported_distro"
+)
+
+// osPackagesSkippedTotal counts OS packages the scanner did not query. OSV
+// only matches release-qualified OS ecosystems, so querying the bare
+// ecosystem would silently return nothing; the skip is made visible here
+// instead. reason=no_release: a supported distro, but the SBOM carries no
+// usable release. reason=unsupported_distro: a distribution OSV has no
+// queryable ecosystem for (Red Hat, CentOS, Fedora, Amazon Linux, SUSE,
+// Debian/Alpine derivatives); no SBOM data fixes that.
+var osPackagesSkippedTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "shieldoo_gate_osv_os_packages_skipped_total",
+		Help: "OS packages not queried on OSV, by base ecosystem and reason (no_release | unsupported_distro).",
+	},
+	[]string{"ecosystem", "reason"},
+)
+
 // OSVManifestScanner queries the OSV /v1/querybatch endpoint for vulnerabilities.
 type OSVManifestScanner struct {
 	apiURL    string
@@ -36,6 +93,12 @@ type OSVManifestScanner struct {
 	cacheMu   sync.Mutex
 	cache     map[string]cacheEntry
 	cacheTTL  time.Duration
+	// maxEntries bounds cache; maxCacheEntries outside tests.
+	maxEntries int
+	// hydrateSem bounds concurrent /v1/vulns/{id} fetches per scanner.
+	hydrateSem chan struct{}
+	// retryBase is the first hydration backoff; hydrateRetryBase outside tests.
+	retryBase time.Duration
 }
 
 // cacheEntry holds a hydrated /v1/vulns/{id} response for cacheTTL.
@@ -88,6 +151,10 @@ func New(cfg Config) *OSVManifestScanner {
 		limiter:   l,
 		cache:     make(map[string]cacheEntry),
 		cacheTTL:  cfg.CacheTTL,
+
+		maxEntries: maxCacheEntries,
+		hydrateSem: make(chan struct{}, hydrateConcurrency),
+		retryBase:  hydrateRetryBase,
 	}
 }
 
@@ -152,6 +219,7 @@ type osvSeverity struct {
 type vulnDetail struct {
 	ID               string          `json:"id"`
 	Summary          string          `json:"summary"`
+	Upstream         []string        `json:"upstream,omitempty"`
 	Severity         []osvSeverity   `json:"severity"`
 	DatabaseSpecific json.RawMessage `json:"database_specific,omitempty"`
 	Affected         []struct {
@@ -195,15 +263,35 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 
 	queries := make([]batchQuery, 0, len(components))
 	indexToComp := make([]manifest.CycloneDXComponent, 0, len(components))
+	type skipKey struct{ eco, reason string }
+	skippedOS := map[skipKey]int{}
 	for _, c := range components {
-		if c.Ecosystem == "" {
+		if c.OSVEcosystem == "" {
+			if manifest.IsOSEcosystem(c.Ecosystem) {
+				reason := skipReasonNoRelease
+				if manifest.IsUnsupportedOSEcosystem(c.Ecosystem) {
+					reason = skipReasonUnsupportedDistro
+				}
+				skippedOS[skipKey{c.Ecosystem, reason}]++
+			}
 			continue
 		}
 		queries = append(queries, batchQuery{
-			Package: batchPackage{Name: c.Name, Ecosystem: c.Ecosystem},
-			Version: c.Version,
+			Package: batchPackage{Name: c.OSVName, Ecosystem: c.OSVEcosystem},
+			Version: c.OSVVersion,
 		})
 		indexToComp = append(indexToComp, c)
+	}
+	if len(skippedOS) > 0 {
+		ev := log.Info().Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID)
+		total := 0
+		for k, n := range skippedOS {
+			osPackagesSkippedTotal.WithLabelValues(k.eco, k.reason).Add(float64(n))
+			ev = ev.Int(k.eco+"/"+k.reason, n)
+			total += n
+		}
+		ev.Int("skipped_os_packages", total).
+			Msg("osv: OS packages not checked by OSV (no distribution release in the SBOM, or a distribution OSV does not cover)")
 	}
 	if len(queries) == 0 {
 		out.Status = "ok"
@@ -238,6 +326,13 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		// to maximise findings (fail-open semantics).
 		firstErrMu sync.Mutex
 		firstErr   error
+		// hydrateFailed counts records that stayed unfetched after retries.
+		hydrateFailedMu sync.Mutex
+		hydrateFailed   int
+		// cutOffRecords counts records left unfetched because the scan
+		// context ended.
+		cutOffMu      sync.Mutex
+		cutOffRecords int
 	)
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -259,25 +354,86 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				firstErrMu.Unlock()
 				return nil // fail-open — let siblings keep going
 			}
+			// Hydrate every distinct vuln ID of the chunk once, in parallel.
+			ids := make([]string, 0, len(results))
+			seenIDs := map[string]bool{}
+			for _, res := range results {
+				for _, v := range res.Vulns {
+					if !seenIDs[v.ID] {
+						seenIDs[v.ID] = true
+						ids = append(ids, v.ID)
+					}
+				}
+			}
+			details := make(map[string]vulnDetail, len(ids))
+			failed := map[string]bool{}
+			var (
+				detailsMu sync.Mutex
+				hwg       sync.WaitGroup
+			)
+			for _, id := range ids {
+				id := id
+				hwg.Add(1)
+				go func() {
+					defer hwg.Done()
+					d, ok := s.hydrateDetail(gctx, id)
+					detailsMu.Lock()
+					details[id] = d
+					if !ok {
+						failed[id] = true
+					}
+					detailsMu.Unlock()
+				}()
+			}
+			hwg.Wait()
+			// Records left unfetched by a cancelled or timed-out scan are not
+			// hydration failures (the run reports the timeout and the counter
+			// stays untouched), but their findings keep the unknown-severity
+			// label and are logged, so they never pass as plain INFO.
+			cutOff := gctx.Err() != nil
+			if cutOff && len(failed) > 0 {
+				cutOffMu.Lock()
+				cutOffRecords += len(failed)
+				cutOffMu.Unlock()
+			}
+			if n := len(failed); n > 0 && !cutOff {
+				hydrationFailuresTotal.Add(float64(n))
+				hydrateFailedMu.Lock()
+				hydrateFailed += n
+				hydrateFailedMu.Unlock()
+			}
+
 			local := make([]manifest.Finding, 0, len(results))
 			for i, res := range results {
 				if i >= len(ck.comps) {
 					break
 				}
 				c := ck.comps[i]
+				vulnIDs := make([]string, 0, len(res.Vulns))
 				for _, v := range res.Vulns {
-					detail, fixedVer := s.hydrate(gctx, v.ID, c.Name, c.Ecosystem)
+					vulnIDs = append(vulnIDs, v.ID)
+				}
+				for _, nv := range normalizeVulnIDs(vulnIDs, details) {
+					detail := details[nv.osvID]
 					severity, score := severityFromOSV(detail)
+					unknown := failed[nv.osvID]
+					if unknown {
+						detail.Summary = "severity unknown: the OSV record could not be fetched"
+						if cutOff {
+							detail.Summary = "severity unknown: the OSV record fetch timed out (scan cancelled or timed out)"
+						}
+					}
 					local = append(local, manifest.Finding{
-						CVEID:          v.ID,
-						PackageName:    c.Name,
-						PackageVersion: c.Version,
-						Ecosystem:      c.Ecosystem,
-						Severity:       severity,
-						CVSSScore:      score,
-						FixedVersion:   fixedVer,
-						Summary:        detail.Summary,
-						URL:            "https://osv.dev/vulnerability/" + v.ID,
+						CVEID:           nv.findingID,
+						PackageName:     c.Name,
+						PackageVersion:  c.Version,
+						Ecosystem:       c.Ecosystem,
+						Severity:        severity,
+						CVSSScore:       score,
+						FixedVersion:    firstFixedVersion(detail, c.OSVName, c.OSVEcosystem),
+						Summary:         detail.Summary,
+						URL:             "https://osv.dev/vulnerability/" + nv.osvID,
+						SeverityUnknown: unknown,
 					})
 				}
 			}
@@ -291,10 +447,31 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 	}
 	if err := g.Wait(); err != nil {
 		// Only ctx-cancellation reaches here (queryBatch errors swallow into firstErr).
-		out.Status = "error"
+		out.Status = ctxStatus(ctx)
 		out.Error = err
 		out.Duration = time.Since(start)
 		return out, err
+	}
+	if err := ctx.Err(); err != nil {
+		// Cancelled or timed out mid-scan: report it as such (findings so far
+		// are kept), not as an OSV error or hydration failure.
+		if cutOffRecords > 0 {
+			log.Warn().Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
+				Int("records", cutOffRecords).Str("status", ctxStatus(ctx)).
+				Msg("osv: scan ended before vulnerability records were fetched; findings have unknown severity")
+		}
+		out.Status = ctxStatus(ctx)
+		out.Error = err
+		out.Findings = allFindings
+		out.Duration = time.Since(start)
+		return out, nil
+	}
+	if firstErr == nil && hydrateFailed > 0 {
+		// Never under-report silently: findings without their record carry
+		// severity INFO (unknown), so the run is flagged instead of "ok".
+		firstErr = fmt.Errorf("osv: %d vulnerability records could not be fetched after %d attempts; their findings have unknown severity (INFO)", hydrateFailed, hydrateMaxAttempts)
+		log.Warn().Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
+			Int("records", hydrateFailed).Msg("osv: vulnerability records could not be fetched; findings have unknown severity")
 	}
 	if firstErr != nil {
 		out.Status = "error"
@@ -328,8 +505,15 @@ func (s *OSVManifestScanner) queryBatch(ctx context.Context, qs []batchQuery) ([
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("osv: querybatch %d: %s", resp.StatusCode, string(respBody))
 	}
+	body, err = io.ReadAll(io.LimitReader(resp.Body, maxBatchResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxBatchResponseBytes {
+		return nil, fmt.Errorf("osv: querybatch response exceeds %d bytes", maxBatchResponseBytes)
+	}
 	var br batchResp
-	if err := json.NewDecoder(resp.Body).Decode(&br); err != nil {
+	if err := json.Unmarshal(body, &br); err != nil {
 		return nil, err
 	}
 	return br.Results, nil
@@ -341,35 +525,133 @@ func (s *OSVManifestScanner) queryBatch(ctx context.Context, qs []batchQuery) ([
 // match the same CVE across dozens of OS-layer components (e.g. one
 // openssl CVE matched against ten language bindings).
 func (s *OSVManifestScanner) hydrate(ctx context.Context, vulnID, pkgName, ecosystem string) (vulnDetail, string) {
+	d, _ := s.hydrateDetail(ctx, vulnID)
+	return d, firstFixedVersion(d, pkgName, ecosystem)
+}
+
+// hydrateDetail returns the /v1/vulns/{id} record, from the cache when fresh.
+// Fetches share the scanner's rate limiter and concurrency bound, and 429,
+// 5xx and transport errors are retried. ok is false when the record could not
+// be fetched; the returned record then carries only the ID.
+func (s *OSVManifestScanner) hydrateDetail(ctx context.Context, vulnID string) (vulnDetail, bool) {
 	s.cacheMu.Lock()
 	if e, ok := s.cache[vulnID]; ok && time.Now().Before(e.expires) {
 		cached := e.detail
 		s.cacheMu.Unlock()
-		return cached, firstFixedVersion(cached, pkgName, ecosystem)
+		return cached, true
 	}
 	s.cacheMu.Unlock()
 
+	select {
+	case s.hydrateSem <- struct{}{}:
+	case <-ctx.Done():
+		return vulnDetail{ID: vulnID}, false
+	}
+	defer func() { <-s.hydrateSem }()
+
+	backoff := s.retryBase
+	for attempt := 1; ; attempt++ {
+		d, retryAfter, err := s.fetchVuln(ctx, vulnID)
+		if err == nil {
+			s.cachePut(vulnID, d)
+			return d, true
+		}
+		if attempt >= hydrateMaxAttempts || ctx.Err() != nil || retryAfter < 0 {
+			log.Debug().Err(err).Str("vuln_id", vulnID).Int("attempts", attempt).Msg("osv: hydration failed")
+			return vulnDetail{ID: vulnID}, false
+		}
+		wait := backoff
+		if retryAfter > wait {
+			wait = retryAfter
+		}
+		if wait > hydrateMaxBackoff {
+			wait = hydrateMaxBackoff
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return vulnDetail{ID: vulnID}, false
+		}
+		backoff *= 2
+	}
+}
+
+// fetchVuln performs one GET /v1/vulns/{id}. On error, retryAfter is the
+// server's Retry-After (0 when absent) for retryable failures (429, 5xx,
+// transport, decode) and -1 for permanent ones (other 4xx).
+func (s *OSVManifestScanner) fetchVuln(ctx context.Context, vulnID string) (vulnDetail, time.Duration, error) {
+	if s.limiter != nil {
+		if err := s.limiter.Wait(ctx); err != nil {
+			return vulnDetail{}, -1, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.apiURL+"/v1/vulns/"+vulnID, nil)
 	if err != nil {
-		return vulnDetail{ID: vulnID}, ""
+		return vulnDetail{}, -1, err
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return vulnDetail{ID: vulnID}, ""
+		return vulnDetail{}, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return vulnDetail{ID: vulnID}, ""
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		err := fmt.Errorf("osv: vulns/%s: status %d", vulnID, resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			var ra time.Duration
+			if secs, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && secs > 0 {
+				ra = time.Duration(secs) * time.Second
+			}
+			return vulnDetail{}, ra, err
+		}
+		return vulnDetail{}, -1, err
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxVulnResponseBytes+1))
+	if err != nil {
+		return vulnDetail{}, 0, err
+	}
+	if len(body) > maxVulnResponseBytes {
+		return vulnDetail{}, -1, fmt.Errorf("osv: vulns/%s: response exceeds %d bytes", vulnID, maxVulnResponseBytes)
 	}
 	var d vulnDetail
-	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
-		return vulnDetail{ID: vulnID}, ""
+	if err := json.Unmarshal(body, &d); err != nil {
+		return vulnDetail{}, 0, err
 	}
+	return d, 0, nil
+}
+
+// ctxStatus maps a done scan context to the ScanOutcome status vocabulary.
+func ctxStatus(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "error"
+}
+
+// cachePut stores a hydrated record. The cache is bounded by maxCacheEntries:
+// a write into a full cache first prunes expired entries and, if that leaves
+// the cache above 90% of the cap, resets the map (a cold cache only costs
+// refetches). Either way at least 10% of the cap is free afterwards, so the
+// O(n) prune runs at most once per maxEntries/10 inserts.
+func (s *OSVManifestScanner) cachePut(vulnID string, d vulnDetail) {
+	now := time.Now()
 	s.cacheMu.Lock()
-	s.cache[vulnID] = cacheEntry{detail: d, expires: time.Now().Add(s.cacheTTL)}
-	s.cacheMu.Unlock()
-	fixed := firstFixedVersion(d, pkgName, ecosystem)
-	return d, fixed
+	defer s.cacheMu.Unlock()
+	if len(s.cache) >= s.maxEntries {
+		for k, e := range s.cache {
+			if !now.Before(e.expires) {
+				delete(s.cache, k)
+			}
+		}
+		// Amortised: a prune must free at least 10% of the cap, otherwise the
+		// next puts would rescan the whole map under the lock each time.
+		if len(s.cache) > s.maxEntries*9/10 {
+			s.cache = make(map[string]cacheEntry)
+		}
+	}
+	s.cache[vulnID] = cacheEntry{detail: d, expires: now.Add(s.cacheTTL)}
 }
 
 func firstFixedVersion(d vulnDetail, pkgName, ecosystem string) string {

@@ -22,6 +22,8 @@ func (m *ManifestScanInvoker) Scan(ctx context.Context, run *ScanRun, sbom []byt
 	mf := manifest.Manifest{
 		SBOMBytes:      sbom,
 		ComponentCount: int(run.ComponentCount),
+		ScanRunID:      run.ID,
+		ComponentID:    run.ComponentID,
 	}
 	outcomes := m.Engine.ScanAll(ctx, mf)
 	agg := manifest.Aggregate(outcomes)
