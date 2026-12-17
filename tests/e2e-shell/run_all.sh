@@ -232,6 +232,7 @@ e2e_run test_followup_gomod_case_paths
 e2e_run test_followup_docker_push_scope
 e2e_run test_followup_docker_push_ids
 e2e_run test_followup_scan_pending_503
+e2e_run test_followup_expired_override
 
 e2e_run test_sbom
 

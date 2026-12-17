@@ -243,6 +243,10 @@ Where it applies:
 | Project allow (whitelist / release) | set | `allow` | 2nd | Project artifacts pane → **Whitelist**, `POST /api/v1/projects/{id}/overrides`, `POST /api/v1/overrides`, `POST /api/v1/artifacts/{id}/release`, `POST /api/v1/artifacts/{id}/override` |
 | Legacy global row | `NULL` | any | never matches | none (no endpoint writes it; migration 041 replicates old rows into every project) |
 
+**Expiry.** An override with a past `expires_at` no longer matches. It also no longer blocks a new override on the same key (#422): every create path (`POST /api/v1/overrides`, `POST /api/v1/projects/{id}/overrides`, `POST /api/v1/artifacts/{id}/release`, `POST /api/v1/artifacts/{id}/override`) first revokes such a row in the same transaction (`revoked = TRUE`, `revoked_at` set, reason unchanged) and writes an `OVERRIDE_REVOKED` audit row (`metadata_json`: `override_id`, `expired_at`, `cause: "expired"`; `user_email` = the creating user). An unexpired active row on the key still answers 409 (or is reused by the upsert paths).
+
+**Disabled projects** (#417). A disabled project (`DELETE /api/v1/projects/{id}` or `PATCH {"enabled": false}`) gets no exceptions: its proxy requests are refused with 403 `project_disabled` before any policy runs, the engine ignores its ALLOW overrides (defence in depth for a request that still carries the project from a stale project cache on another replica; its DENY overrides keep blocking), and every override create path answers 409. Its overrides are kept and apply again after `PATCH {"enabled": true}`.
+
 > **License blocks live per-project.** License decisions are project-scoped (project A may block GPL-3.0, project B may allow it). Since ADR-023 every release is per project, so `POST /api/v1/artifacts/{id}/release` no longer needs a license-specific 409 guard. See [ADR-008](adr/ADR-008-license-overrides-per-project.md) and the [License-block releases live per-project](data-model.md#license-block-releases-live-per-project-migration-036) section in the data-model doc.
 
 ### Shared status and the quarantine gate

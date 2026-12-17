@@ -130,7 +130,7 @@ func (s *serviceImpl) Resolve(ctx context.Context, rawLabel string, identity str
 
 	// 1. LRU cache
 	if p, ok := s.cache.Get(label); ok {
-		return p, nil
+		return checkEnabled(p)
 	}
 
 	// 2. SELECT (read-only, no write lock).
@@ -140,7 +140,7 @@ func (s *serviceImpl) Resolve(ctx context.Context, rawLabel string, identity str
 	}
 	if p != nil {
 		s.cache.Add(label, p)
-		return p, nil
+		return checkEnabled(p)
 	}
 
 	// 3. Unknown label — decide by mode.
@@ -183,6 +183,15 @@ func (s *serviceImpl) Resolve(ctx context.Context, rawLabel string, identity str
 	}
 	s.cache.Add(label, p)
 	log.Info().Str("label", label).Str("via", "lazy").Msg("project: lazy-created")
+	return p, nil
+}
+
+// checkEnabled refuses a disabled project (#417): no fallback to the default
+// or any other project, and no lazy re-creation.
+func checkEnabled(p *Project) (*Project, error) {
+	if !p.Enabled {
+		return nil, &DisabledError{Project: p}
+	}
 	return p, nil
 }
 

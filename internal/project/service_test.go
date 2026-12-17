@@ -217,3 +217,47 @@ func TestContext_RoundTrip(t *testing.T) {
 	// Nil project is preserved as absence (not stored).
 	assert.Nil(t, FromContext(context.Background()))
 }
+
+func TestService_Resolve_DisabledProject_ReturnsErrProjectDisabled(t *testing.T) {
+	for _, mode := range []Mode{ModeLazy, ModeStrict} {
+		t.Run(string(mode), func(t *testing.T) {
+			svc, _ := newTestService(t, Config{Mode: mode})
+			created, err := svc.Create("team-off", "", "")
+			require.NoError(t, err)
+
+			// Warm the cache with the enabled row, then disable.
+			_, err = svc.Resolve(context.Background(), "team-off", "pat")
+			require.NoError(t, err)
+			require.NoError(t, svc.Disable(created.ID))
+
+			p, err := svc.Resolve(context.Background(), "TEAM-OFF", "pat")
+			require.Error(t, err)
+			assert.Nil(t, p)
+			assert.True(t, errors.Is(err, ErrProjectDisabled))
+			var de *DisabledError
+			require.True(t, errors.As(err, &de))
+			assert.Equal(t, created.ID, de.Project.ID)
+
+			// Cached disabled row: still refused, never lazily re-created.
+			_, err = svc.Resolve(context.Background(), "team-off", "pat")
+			assert.True(t, errors.Is(err, ErrProjectDisabled))
+
+			// Re-enable: served again.
+			en := true
+			require.NoError(t, svc.Update(created.ID, nil, nil, &en))
+			p, err = svc.Resolve(context.Background(), "team-off", "pat")
+			require.NoError(t, err)
+			assert.Equal(t, created.ID, p.ID)
+		})
+	}
+}
+
+func TestService_Resolve_DisabledDefaultProject_NoFallback(t *testing.T) {
+	svc, _ := newTestService(t, Config{Mode: ModeLazy})
+	def, err := svc.Resolve(context.Background(), "", "pat")
+	require.NoError(t, err)
+	require.NoError(t, svc.Disable(def.ID))
+
+	_, err = svc.Resolve(context.Background(), "", "pat")
+	assert.True(t, errors.Is(err, ErrProjectDisabled))
+}

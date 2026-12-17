@@ -39,4 +39,4 @@ Two runtime modes:
 ## Future work
 
 - PAT → project binding (v1.3+). When a PAT is created, admin optionally pins it to a project_id. Middleware rejects mismatched labels. Closes S-01 fully.
-- `enabled = false` runtime enforcement. v1.2 stores it as metadata only.
+- ~~`enabled = false` runtime enforcement.~~ Done (#417): a disabled project's proxy requests are refused with 403 `project_disabled` and its ALLOW overrides no longer apply. See `docs/data-model.md` (`projects.enabled`).

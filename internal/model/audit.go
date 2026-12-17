@@ -15,8 +15,8 @@ const (
 	EventOverrideRevoked EventType = "OVERRIDE_REVOKED"
 	// EventOverrideRenamed records a data migration rewriting an override's
 	// package name in place (migration 048: legacy scoped npm names).
-	EventOverrideRenamed EventType = "OVERRIDE_RENAMED"
-	EventTagMutated      EventType = "TAG_MUTATED"
+	EventOverrideRenamed    EventType = "OVERRIDE_RENAMED"
+	EventTagMutated         EventType = "TAG_MUTATED"
 	EventRescanQueued       EventType = "RESCAN_QUEUED"
 	EventAllowedWithWarning EventType = "ALLOWED_WITH_WARNING"
 	EventIntegrityViolation EventType = "INTEGRITY_VIOLATION"
@@ -55,7 +55,10 @@ const (
 	EventLicenseWarned       EventType = "LICENSE_WARNED"
 	EventLicenseCheckSkipped EventType = "LICENSE_CHECK_SKIPPED"
 	EventProjectNotFound     EventType = "PROJECT_NOT_FOUND"
-	EventSBOMGenerated       EventType = "SBOM_GENERATED"
+	// EventProjectDisabled records a proxy request refused because its
+	// project label names a disabled project (#417).
+	EventProjectDisabled EventType = "PROJECT_DISABLED"
+	EventSBOMGenerated   EventType = "SBOM_GENERATED"
 
 	// EventScannerVerdictDowngraded records when version-diff downgrades a scanner
 	// verdict (MALICIOUS → SUSPICIOUS, or SUSPICIOUS → CLEAN below MinConfidence).
@@ -66,18 +69,18 @@ const (
 
 // Vulnerability scan event types (action events written unconditionally to audit_log).
 const (
-	EventSBOMUploaded         EventType = "sbom_uploaded"
-	EventScanRunFailed        EventType = "scan_run_failed"
-	EventRescanTriggered      EventType = "rescan_triggered"
-	EventIgnoreCreated        EventType = "ignore_created"
-	EventIgnoreRevoked        EventType = "ignore_revoked"
-	EventIgnoreExpired        EventType = "ignore_expired"
-	EventAIDraftCalled        EventType = "ai_draft_called"
-	EventAIDraftAccepted      EventType = "ai_draft_accepted"
-	EventAnomalyAcknowledged  EventType = "anomaly_acknowledged"
-	EventAPIKeyScopeChanged   EventType = "api_key_scope_changed"
-	EventSuperTokenUsed       EventType = "super_token_used"
-	EventRepoURLChanged       EventType = "repo_url_changed"
+	EventSBOMUploaded           EventType = "sbom_uploaded"
+	EventScanRunFailed          EventType = "scan_run_failed"
+	EventRescanTriggered        EventType = "rescan_triggered"
+	EventIgnoreCreated          EventType = "ignore_created"
+	EventIgnoreRevoked          EventType = "ignore_revoked"
+	EventIgnoreExpired          EventType = "ignore_expired"
+	EventAIDraftCalled          EventType = "ai_draft_called"
+	EventAIDraftAccepted        EventType = "ai_draft_accepted"
+	EventAnomalyAcknowledged    EventType = "anomaly_acknowledged"
+	EventAPIKeyScopeChanged     EventType = "api_key_scope_changed"
+	EventSuperTokenUsed         EventType = "super_token_used"
+	EventRepoURLChanged         EventType = "repo_url_changed"
 	EventSBOMIntegrityViolation EventType = "sbom_integrity_violation"
 
 	// EventAPIKeyRenamed records an API key edit that changed only the name; an edit
@@ -114,8 +117,8 @@ const (
 
 // Vulnerability scan alert event types (consumed by the alerter; opt-in via Settings → Alerting).
 const (
-	EventScanNewCritical    EventType = "scan.new_critical"
-	EventScanNewHigh        EventType = "scan.new_high"
-	EventScanAnomaly        EventType = "scan.anomaly_detected"
-	EventScanIgnoreExpired  EventType = "ignore.expired"
+	EventScanNewCritical   EventType = "scan.new_critical"
+	EventScanNewHigh       EventType = "scan.new_high"
+	EventScanAnomaly       EventType = "scan.anomaly_detected"
+	EventScanIgnoreExpired EventType = "ignore.expired"
 )

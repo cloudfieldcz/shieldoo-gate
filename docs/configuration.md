@@ -352,7 +352,7 @@ alerts:
     #   SERVED, BLOCKED, QUARANTINED, SCAN_UNAVAILABLE, RELEASED, SCANNED, OVERRIDE_CREATED,
     #   OVERRIDE_REVOKED, OVERRIDE_RENAMED, TAG_MUTATED, RESCAN_QUEUED, ALLOWED_WITH_WARNING, INTEGRITY_VIOLATION,
     #   ARTIFACT_DELETED, SERVED_UNDER_OVERRIDE, ARTIFACT_ID_MIGRATED, LICENSE_BLOCKED, LICENSE_WARNED, LICENSE_CHECK_SKIPPED,
-    #   PROJECT_NOT_FOUND, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, api_key_scope_changed,
+    #   PROJECT_NOT_FOUND, PROJECT_DISABLED, SBOM_GENERATED, SCANNER_VERDICT_DOWNGRADED, api_key_scope_changed,
     #   api_key_renamed, api_key_regenerated, super_token_used, vuln_notification_sent,
     #   notification_recipients_changed, scan.new_critical, scan.new_high, scan.anomaly_detected,
     #   ignore.expired (full list: docs/data-model.md "Event types")
@@ -414,7 +414,7 @@ projects:
   max_count: 1000              # Hard cap on total projects (0 = unlimited)
   lazy_create_rate: 10         # New projects per hour per identity (lazy mode)
   cache_size: 512              # Project-lookup LRU cache entries
-  cache_ttl: "5m"              # Project-lookup LRU entry TTL
+  cache_ttl: "5m"              # Project-lookup LRU entry TTL (also how long other replicas may keep serving a just-disabled project)
   usage_flush_period: "30s"    # Debounced per-project usage upsert interval
   bootstrap_labels: []         # Labels guaranteed to exist on startup (idempotent); required for strict-mode pre-provisioning
 

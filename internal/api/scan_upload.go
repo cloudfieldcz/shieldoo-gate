@@ -13,7 +13,7 @@ import (
 // handleScanUpload accepts a CycloneDX SBOM and creates a new scan run.
 // Route: POST /api/v1/projects/:label/components/:name/scans
 // Auth: PAT with scope `scan:upload` (or global super-token).
-// Status codes: 202, 400 (component name regex), 401, 403, 413, 415, 422, 429.
+// Status codes: 202, 400 (component name regex), 401, 403, 404, 409 (project disabled), 413, 415, 422, 429.
 func (s *Server) handleScanUpload(w http.ResponseWriter, r *http.Request) {
 	if !s.VulnEnabled() {
 		writeError(w, http.StatusServiceUnavailable, "vuln scan not enabled")
@@ -36,6 +36,11 @@ func (s *Server) handleScanUpload(w http.ResponseWriter, r *http.Request) {
 	proj, err := s.projectSvc.GetByLabel(label)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if !proj.Enabled {
+		// A disabled project takes no new data (#417).
+		writeError(w, http.StatusConflict, "project is disabled: re-enable the project before uploading SBOMs")
 		return
 	}
 

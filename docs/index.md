@@ -124,6 +124,7 @@ Every proxy request authenticates with **HTTP Basic Auth**: `PROJECT:TOKEN`. The
 - **Don't care about projects?** Use `default` as the username. Migration 018 seeds this project on first boot.
 - **Want segmentation?** Pick any label matching `[a-z0-9][a-z0-9_-]{0,63}` (e.g. `backend-team`, `data-pipeline`, `ci-jenkins`). In **lazy** mode (default) the project auto-creates on first use.
 - **Need strong separation?** Run in **strict** mode and have an admin pre-create projects at `POST /api/v1/projects`. Per-project license policy overrides — see [Policy Engine](policy.md) — work in both modes.
+- **Disabled projects are refused.** After an admin disables a project (`DELETE /api/v1/projects/{id}` or `PATCH {"enabled": false}`), every proxy request with that label gets **403 `project_disabled`** (audited as `PROJECT_DISABLED`); the gate never falls back to `default` or another project. Re-enable with `PATCH {"enabled": true}`.
 
 ```bash
 # pip / uv

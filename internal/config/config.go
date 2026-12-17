@@ -235,6 +235,7 @@ var knownEventTypes = map[string]bool{
 	"LICENSE_WARNED":        true,
 	"LICENSE_CHECK_SKIPPED": true,
 	"PROJECT_NOT_FOUND":     true,
+	"PROJECT_DISABLED":      true,
 	"SBOM_GENERATED":        true,
 	"api_key_scope_changed": true,
 	"api_key_renamed":       true,

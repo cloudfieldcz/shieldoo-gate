@@ -193,14 +193,19 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Confirm project exists — avoid leaving FK-orphaned overrides behind if
-	// the URL id is bogus.
-	if _, err := s.projectSvc.GetByID(projectID); err != nil {
+	// the URL id is bogus — and is enabled (#417).
+	proj, err := s.projectSvc.GetByID(projectID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "project not found")
 			return
 		}
 		log.Error().Err(err).Int64("project_id", projectID).Msg("api: project lookup failed")
 		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if !proj.Enabled {
+		writeError(w, http.StatusConflict, errProjectDisabledMsg)
 		return
 	}
 
@@ -259,14 +264,36 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 	// RETURNING id, not LastInsertId: lib/pq does not support LastInsertId
 	// (the id would silently be 0 on PostgreSQL). SQLite 3.35+ supports
 	// RETURNING natively.
+	tx, err := s.db.BeginTxx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	// An expired, never revoked row on the same key still holds the unique
+	// active slot; revoke it first (#422).
+	if err := revokeExpiredOverrideSlot(r.Context(), tx, projectOverrideRow{
+		ProjectID: projectID, Ecosystem: req.Ecosystem, Name: req.Name, Version: req.Version,
+		Scope: req.Scope, Kind: req.Kind,
+	}, userEmail, now); err != nil {
+		log.Error().Err(err).Int64("project_id", projectID).Msg("api: revoking expired project override failed")
+		writeError(w, http.StatusInternalServerError, "failed to create override")
+		return
+	}
+
 	var overrideID int64
-	err = s.db.QueryRowxContext(r.Context(),
+	err = tx.QueryRowxContext(r.Context(),
 		`INSERT INTO policy_overrides
 		   (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, expires_at, revoked)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
 		 RETURNING id`,
 		req.Ecosystem, req.Name, req.Version, req.Scope, projectID, req.Kind, req.Reason, userEmail, now, expiresAt).Scan(&overrideID)
+	if err == nil {
+		err = tx.Commit()
+	}
 	if err != nil {
+		_ = tx.Rollback()
 		// SQLite unique-constraint message and Postgres "duplicate key" both
 		// surface as a generic error here. Try a duplicate lookup so the
 		// caller gets a meaningful 409 response.

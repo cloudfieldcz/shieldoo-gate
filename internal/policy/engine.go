@@ -293,13 +293,20 @@ func OverrideVersionColumn(ecosystem scanner.Ecosystem) string {
 func (e *Engine) queryOverride(ctx context.Context, ecosystem scanner.Ecosystem, name, version, kind string, projectID int64, now time.Time) (int64, bool) {
 	nameExpr := OverrideNameColumn(ecosystem)
 	versionExpr := OverrideVersionColumn(ecosystem)
+	// An ALLOW of a disabled project never applies (#417), even when a
+	// request still carries the project (stale project cache on another
+	// replica). A DENY keeps blocking: ignoring it could only serve more.
+	enabledFilter := ""
+	if kind == OverrideKindAllow {
+		enabledFilter = ` AND EXISTS (SELECT 1 FROM projects p WHERE p.id = policy_overrides.project_id AND p.enabled = TRUE)`
+	}
 	var id int64
 	err := e.db.QueryRowContext(ctx,
 		`SELECT id FROM policy_overrides
 		 WHERE ecosystem = ? AND `+nameExpr+` = ? AND revoked = FALSE
 		   AND kind = ? AND project_id = ?
 		   AND (expires_at IS NULL OR expires_at > ?)
-		   AND (scope = 'package' OR (scope = 'version' AND `+versionExpr+` = ?))
+		   AND (scope = 'package' OR (scope = 'version' AND `+versionExpr+` = ?))`+enabledFilter+`
 		 ORDER BY created_at DESC, id DESC LIMIT 1`,
 		string(ecosystem), name, kind, projectID, now, version,
 	).Scan(&id)

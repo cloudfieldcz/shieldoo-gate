@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -139,6 +140,10 @@ func (m *APIKeyMiddleware) Authenticate(next http.Handler) http.Handler {
 				case errors.Is(err, project.ErrInvalidLabel):
 					writeProxyError(w, http.StatusBadRequest, "invalid_project_label",
 						"Basic auth username is not a valid project label")
+				case errors.Is(err, project.ErrProjectDisabled):
+					m.auditDisabledProject(r, user, err)
+					writeProxyError(w, http.StatusForbidden, "project_disabled",
+						"Project is disabled")
 				case errors.Is(err, project.ErrProjectNotFound):
 					writeProxyError(w, http.StatusForbidden, "project_not_found",
 						"Unknown project label (projects.mode=strict)")
@@ -160,6 +165,35 @@ func (m *APIKeyMiddleware) Authenticate(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// auditDisabledProject writes a PROJECT_DISABLED audit row for a proxy
+// request refused because its label names a disabled project (#417). The
+// request is refused whether or not the row could be written.
+func (m *APIKeyMiddleware) auditDisabledProject(r *http.Request, user *UserInfo, err error) {
+	var de *project.DisabledError
+	if !errors.As(err, &de) || de.Project == nil {
+		return
+	}
+	aw := m.auditWriter
+	if aw == nil {
+		aw = NewAuditWriter(m.db)
+	}
+	projectID := de.Project.ID
+	email := ""
+	if user != nil {
+		email = user.Email
+	}
+	if werr := aw.WriteVulnEvent(r.Context(), model.AuditEntry{
+		EventType: model.EventProjectDisabled,
+		ProjectID: &projectID,
+		Reason:    fmt.Sprintf("proxy request refused: project %q is disabled", de.Project.Label),
+		ClientIP:  r.RemoteAddr,
+		UserAgent: r.UserAgent(),
+		UserEmail: email,
+	}); werr != nil {
+		log.Error().Err(werr).Int64("project_id", projectID).Msg("auth: failed to audit disabled project refusal")
+	}
 }
 
 // Stop performs a final flush of last_used_at timestamps and stops the background goroutine.
