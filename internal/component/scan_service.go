@@ -229,6 +229,10 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 		result = &ScanResult{ScannerStatus: map[string]string{"engine": "noop"}}
 	}
 
+	// A scanner that errored or timed out must not make its findings look resolved:
+	// keep the previous run's findings it contributed to (see carry_forward.go).
+	s.carryForwardDegraded(ctx, run, result, body)
+
 	// Apply existing active ignores to the just-collected findings.
 	if err := s.applyExistingIgnores(ctx, run, result); err != nil {
 		log.Warn().Err(err).Msg("scan_service: applying ignores")
