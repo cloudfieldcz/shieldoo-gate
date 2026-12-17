@@ -140,6 +140,10 @@ func TestOSVManifestScanner_ScanDeadlineDuringHydration_TimeoutNotCounted(t *tes
 	out, _ := s.Scan(ctx, manifest.Manifest{SBOMBytes: []byte(pypiSBOM)})
 	assert.Equal(t, "timeout", out.Status)
 	assert.Equal(t, before, testutil.ToFloat64(hydrationFailuresTotal), "cancelled records are not hydration failures")
+	require.Len(t, out.Findings, 1, "the matched vuln is still reported")
+	assert.True(t, out.Findings[0].SeverityUnknown, "a timed-out record must keep the unknown-severity label")
+	assert.Contains(t, out.Findings[0].Summary, "severity unknown")
+	assert.Contains(t, out.Findings[0].Summary, "timed out")
 }
 
 func TestFetchVuln_OversizedResponse_PermanentFailure(t *testing.T) {
@@ -156,4 +160,17 @@ func TestFetchVuln_OversizedResponse_PermanentFailure(t *testing.T) {
 	_, ok := s.hydrateDetail(context.Background(), "GHSA-big")
 	assert.False(t, ok)
 	assert.Equal(t, int64(1), atomic.LoadInt64(&calls), "an oversized record is not retried")
+}
+
+func TestQueryBatch_OversizedResponse_Error(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[{"vulns":[{"id":"`))
+		_, _ = w.Write([]byte(strings.Repeat("x", maxBatchResponseBytes)))
+		_, _ = w.Write([]byte(`"}]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	s := New(Config{APIURL: srv.URL, Timeout: 10 * time.Second})
+	_, err := s.queryBatch(context.Background(), []batchQuery{{Package: batchPackage{Name: "x", Ecosystem: "PyPI"}, Version: "1"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds")
 }

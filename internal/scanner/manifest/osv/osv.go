@@ -42,6 +42,9 @@ const (
 	// maxVulnResponseBytes caps one /v1/vulns/{id} body. The largest real
 	// records (kernel CVEs listing every affected release) stay well below.
 	maxVulnResponseBytes = 8 << 20
+	// maxBatchResponseBytes caps one /v1/querybatch body (IDs + modified
+	// only: 1000 queries x ~60 IDs x ~70 bytes is about 4 MiB).
+	maxBatchResponseBytes = 32 << 20
 
 	hydrateMaxAttempts = 4
 	hydrateRetryBase   = 250 * time.Millisecond
@@ -326,6 +329,10 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		// hydrateFailed counts records that stayed unfetched after retries.
 		hydrateFailedMu sync.Mutex
 		hydrateFailed   int
+		// cutOffRecords counts records left unfetched because the scan
+		// context ended.
+		cutOffMu      sync.Mutex
+		cutOffRecords int
 	)
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -379,12 +386,17 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				}()
 			}
 			hwg.Wait()
-			if gctx.Err() != nil {
-				// Records left unfetched by a cancelled or timed-out scan
-				// are not hydration failures; the run reports the timeout.
-				failed = map[string]bool{}
+			// Records left unfetched by a cancelled or timed-out scan are not
+			// hydration failures (the run reports the timeout and the counter
+			// stays untouched), but their findings keep the unknown-severity
+			// label and are logged, so they never pass as plain INFO.
+			cutOff := gctx.Err() != nil
+			if cutOff && len(failed) > 0 {
+				cutOffMu.Lock()
+				cutOffRecords += len(failed)
+				cutOffMu.Unlock()
 			}
-			if n := len(failed); n > 0 {
+			if n := len(failed); n > 0 && !cutOff {
 				hydrationFailuresTotal.Add(float64(n))
 				hydrateFailedMu.Lock()
 				hydrateFailed += n
@@ -407,6 +419,9 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 					unknown := failed[nv.osvID]
 					if unknown {
 						detail.Summary = "severity unknown: the OSV record could not be fetched"
+						if cutOff {
+							detail.Summary = "severity unknown: the OSV record fetch timed out (scan cancelled or timed out)"
+						}
 					}
 					local = append(local, manifest.Finding{
 						CVEID:           nv.findingID,
@@ -440,6 +455,11 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 	if err := ctx.Err(); err != nil {
 		// Cancelled or timed out mid-scan: report it as such (findings so far
 		// are kept), not as an OSV error or hydration failure.
+		if cutOffRecords > 0 {
+			log.Warn().Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
+				Int("records", cutOffRecords).Str("status", ctxStatus(ctx)).
+				Msg("osv: scan ended before vulnerability records were fetched; findings have unknown severity")
+		}
 		out.Status = ctxStatus(ctx)
 		out.Error = err
 		out.Findings = allFindings
@@ -485,8 +505,15 @@ func (s *OSVManifestScanner) queryBatch(ctx context.Context, qs []batchQuery) ([
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("osv: querybatch %d: %s", resp.StatusCode, string(respBody))
 	}
+	body, err = io.ReadAll(io.LimitReader(resp.Body, maxBatchResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxBatchResponseBytes {
+		return nil, fmt.Errorf("osv: querybatch response exceeds %d bytes", maxBatchResponseBytes)
+	}
 	var br batchResp
-	if err := json.NewDecoder(resp.Body).Decode(&br); err != nil {
+	if err := json.Unmarshal(body, &br); err != nil {
 		return nil, err
 	}
 	return br.Results, nil
