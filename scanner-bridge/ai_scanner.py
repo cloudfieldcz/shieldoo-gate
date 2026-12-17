@@ -1,6 +1,6 @@
 """AI Scanner — LLM-based supply chain security analysis.
 
-Uses a single-pass gpt-5.4-mini call to analyze extracted install-time scripts
+Uses a single-pass LLM call (default deployment gpt-6-luna) to analyze extracted install-time scripts
 for malicious patterns. Communicates with Azure OpenAI or OpenAI API.
 """
 
@@ -12,10 +12,14 @@ import pathlib
 from openai import AsyncAzureOpenAI, AsyncOpenAI
 
 from extractors import EXTRACTORS
+from llm_params import completion_params
 
 logger = logging.getLogger(__name__)
 
 MAX_INPUT_CHARS = 128_000  # ~32 000 tokens
+# Covers reasoning + visible output tokens (reasoning models spend part of
+# the budget before the JSON verdict starts).
+MAX_COMPLETION_TOKENS = 4096
 
 PROMPTS_DIR = pathlib.Path(__file__).parent / "prompts"
 
@@ -26,7 +30,7 @@ def _build_client() -> tuple:
     Returns (client, model) tuple. Supports both Azure OpenAI and standard OpenAI.
     """
     provider = os.environ.get("AI_SCANNER_PROVIDER", "azure_openai")
-    model = os.environ.get("AI_SCANNER_MODEL", "gpt-5.4-mini")
+    model = os.environ.get("AI_SCANNER_MODEL", "gpt-6-luna")
 
     if provider == "azure_openai":
         endpoint = os.environ.get("AI_SCANNER_AZURE_ENDPOINT", "")
@@ -86,9 +90,7 @@ async def _call_llm(content: str) -> dict:
     try:
         resp = await _client.chat.completions.create(
             model=_model,
-            max_completion_tokens=1024,
-            temperature=0,
-            response_format={"type": "json_object"},
+            **completion_params(MAX_COMPLETION_TOKENS, json_mode=True),
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
@@ -96,7 +98,11 @@ async def _call_llm(content: str) -> dict:
             timeout=40.0,
         )
 
-        parsed = json.loads(resp.choices[0].message.content)
+        raw = resp.choices[0].message.content
+        if not raw:
+            finish = getattr(resp.choices[0], "finish_reason", None)
+            return _unknown(f"LLM returned empty content (finish_reason={finish})")
+        parsed = json.loads(raw)
         # Ensure required fields.
         parsed.setdefault("verdict", "UNKNOWN")
         parsed.setdefault("confidence", 0.0)

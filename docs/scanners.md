@@ -183,7 +183,7 @@ Typosquat blocks are uniformly identified by `audit_log.event_type='BLOCKED' AND
 
 ### Version Diff Scanner — AI-Driven Cross-Version Analysis (v2.0)
 
-The version diff scanner (`version-diff`) detects malicious supply-chain attacks by comparing each new package version against its most recent CLEAN/SUSPICIOUS cached predecessor. Both versions are sent to the Python `scanner-bridge` over gRPC; the bridge extracts a `DiffPayload` (added/modified/removed files, install hooks, top-level executable code) and asks the LLM (gpt-5.4-mini default) whether the changes show malicious supply-chain intent. It lives in `internal/scanner/versiondiff/` (separate package due to cache dependency).
+The version diff scanner (`version-diff`) detects malicious supply-chain attacks by comparing each new package version against its most recent CLEAN/SUSPICIOUS cached predecessor. Both versions are sent to the Python `scanner-bridge` over gRPC; the bridge extracts a `DiffPayload` (added/modified/removed files, install hooks, top-level executable code) and asks the LLM (gpt-6-luna default) whether the changes show malicious supply-chain intent. It lives in `internal/scanner/versiondiff/` (separate package due to cache dependency).
 
 The v1.x static-heuristic implementation (file inventory, code-volume ratio, sensitive-pattern, entropy, dependency-newness) was retired in v2.0 — see [ADR-005](adr/ADR-005-ai-driven-version-diff.md) for the rebuild rationale and the operational reference in [docs/scanners/version-diff.md](scanners/version-diff.md).
 
@@ -306,7 +306,7 @@ This is the per-artifact proxy scanner. The SBOM-based manifest OSV scanner (`in
 | **Communication** | gRPC over Unix socket to Python sidecar (shared with GuardDog bridge) |
 | **Config key** | `scanners.ai.enabled`, `scanners.ai.provider`, `scanners.ai.model` |
 
-The AI scanner uses a single-pass LLM call (Azure OpenAI `gpt-5.4-mini`) to perform semantic security analysis of install-time scripts extracted from packages. Unlike pattern-based scanners, it can understand **intent** — detecting novel obfuscation techniques, credential harvesting patterns, and self-replication behaviors that rule-based scanners miss.
+The AI scanner uses a single-pass LLM call (Azure OpenAI `gpt-6-luna`) to perform semantic security analysis of install-time scripts extracted from packages. Unlike pattern-based scanners, it can understand **intent** — detecting novel obfuscation techniques, credential harvesting patterns, and self-replication behaviors that rule-based scanners miss.
 
 #### How It Works
 
@@ -358,7 +358,7 @@ scanners:
   ai:
     enabled: false                    # opt-in
     provider: "azure_openai"          # "azure_openai" or "openai"
-    model: "gpt-5.4-mini"
+    model: "gpt-6-luna"
     api_key_env: "AI_SCANNER_API_KEY" # env var name for API key
     timeout: "45s"                    # gRPC call deadline to the scanner-bridge (code default 45s).
                                       # NOT the LLM API-call timeout — the bridge's own LLM timeout is a
@@ -368,7 +368,7 @@ scanners:
     bridge_socket: "/tmp/shieldoo-bridge.sock"
     # Azure OpenAI settings:
     azure_endpoint: ""                # e.g. "https://<instance>.openai.azure.com/"
-    azure_deployment: "gpt-54-mini"
+    azure_deployment: "gpt-6-luna"
 ```
 
 **Environment variables** (set in `.env` or `docker-compose.yml`):
@@ -380,7 +380,17 @@ scanners:
 | `AI_SCANNER_PROVIDER` | `"azure_openai"` (default) or `"openai"` |
 | `AI_SCANNER_MODEL` | Model name (only for `provider: "openai"`; Azure uses deployment name) |
 | `AI_SCANNER_AZURE_ENDPOINT` | Azure OpenAI endpoint URL (required for Azure provider) |
-| `AI_SCANNER_AZURE_DEPLOYMENT` | Azure deployment name (required for Azure provider) |
+| `AI_SCANNER_AZURE_DEPLOYMENT` | Azure deployment name (required for Azure provider; default `gpt-6-luna`) |
+| `AI_SCANNER_AZURE_API_VERSION` | Azure OpenAI API version (default `2025-04-01-preview`) |
+| `AI_SCANNER_REASONING_EFFORT` | `reasoning_effort` sent to the model: `none`, `minimal`, `low`, `medium`, `high` or `xhigh`. Empty or unset = parameter omitted, deployment default applies. Invalid values are logged and ignored. The compose files default to `low`. `gpt-6-luna` rejects `minimal`. |
+
+#### Model parameters
+
+All four LLM call sites in the bridge (`ai_scanner.py`, `diff_scanner.py`, `ai_triage.py`, `vuln_drafter.py`) build their parameters through `scanner-bridge/llm_params.py`, so the bridge works with reasoning and non-reasoning deployments alike:
+
+- **No `temperature`.** Reasoning models (`gpt-6-luna`, and `gpt-5.x` once `reasoning_effort` is set) reject any non-default value with HTTP 400, which would turn every scan into `UNKNOWN`.
+- **`max_completion_tokens` covers reasoning tokens too.** Budgets: 4096 for the AI scanner and version-diff (JSON mode), 2048 for triage, 1024 for the ignore-reason drafter. Observed use with `reasoning_effort: low` is 60–300 tokens, so the budgets leave room for larger inputs.
+- **Empty content** (`finish_reason=length` or `content_filter`) yields `UNKNOWN` for the scanners and `QUARANTINE` for triage.
 
 #### Performance
 

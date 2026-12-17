@@ -32,10 +32,14 @@ import json
 import logging
 import re
 
+from llm_params import completion_params
+
 logger = logging.getLogger(__name__)
 
 MAX_FIELD_CHARS = 200
 MAX_REASON_CHARS = 500
+# Reasoning + output tokens. 400 left no headroom for reasoning models.
+MAX_COMPLETION_TOKENS = 1024
 
 
 def _sanitize_text(text: str, max_chars: int) -> str:
@@ -99,8 +103,7 @@ async def draft(request, client, model: str) -> dict:
         response = await client.chat.completions.create(
             model=model,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-            max_completion_tokens=400,
+            **completion_params(MAX_COMPLETION_TOKENS),
         )
         raw = (response.choices[0].message.content or "").strip()
         tokens_used = response.usage.total_tokens if response.usage else 0

@@ -6,7 +6,7 @@ Pipeline:
   3. Strict empty-diff shortcut: if raw_counts == (0,0,0), return CLEAN.
   4. Redact known secret patterns from inspected content.
   5. Build the prompt under MAX_INPUT_CHARS, reserving 32 KB for install hooks.
-  6. Single-shot LLM call (temperature=0, JSON response_format).
+  6. Single-shot LLM call (JSON response_format, optional reasoning_effort).
 """
 
 from __future__ import annotations
@@ -21,11 +21,12 @@ import re
 from extractors_diff import EXTRACTORS, DiffPayload, empty_payload
 
 import ai_scanner  # shared OpenAI client + model
+from llm_params import completion_params
 
 logger = logging.getLogger(__name__)
 
 PROMPTS_DIR = pathlib.Path(__file__).parent / "prompts"
-MAX_INPUT_CHARS = 128_000               # ~32k tokens for gpt-5.4-mini
+MAX_INPUT_CHARS = 128_000               # ~32k tokens
 INSTALL_HOOK_RESERVATION = 32 * 1024    # bytes reserved for install hooks
 LLM_TIMEOUT_SECONDS = 40.0              # bridge handler timeout is 50 s; this is the openai call cap
 PROMPT_VERSION_PREFIX_LEN = 12          # SHA256[:12] of system prompt — Go uses for cache key
@@ -275,9 +276,7 @@ async def _call_llm(prompt: str, prompt_version: str) -> dict:
     try:
         resp = await ai_scanner._client.chat.completions.create(
             model=ai_scanner._model,
-            max_completion_tokens=1024,
-            temperature=0,
-            response_format={"type": "json_object"},
+            **completion_params(ai_scanner.MAX_COMPLETION_TOKENS, json_mode=True),
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
