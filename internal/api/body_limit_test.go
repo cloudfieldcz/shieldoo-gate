@@ -63,7 +63,7 @@ func TestAdminBodyLimit_AtCap_ReachesHandler(t *testing.T) {
 	}
 }
 
-// The SBOM upload has its own, larger cap (sbom max_bytes) and must not be
+// The SBOM upload has its own, larger cap (vuln_scan.max_sbom_bytes) and must not be
 // cut by the admin JSON cap.
 func TestAdminBodyLimit_ScanUpload_NotCapped(t *testing.T) {
 	s := newBodyLimitServer(t)

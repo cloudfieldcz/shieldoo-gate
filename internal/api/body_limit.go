@@ -11,7 +11,7 @@ import (
 // /api/v1 (1 MiB). Admin requests are small JSON documents; routes that need
 // a tighter cap (the override endpoints, 64 KiB) keep their own on top.
 // The SBOM upload is mounted outside /api/v1's admin group and keeps its own,
-// larger sbom.max_bytes cap.
+// larger vuln_scan.max_sbom_bytes cap.
 const maxAdminBodyBytes = 1 << 20
 
 // limitAdminBody rejects a request whose body is over limit with 413. A body
