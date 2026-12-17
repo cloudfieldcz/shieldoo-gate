@@ -623,7 +623,7 @@ func (a *NuGetAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		}
 		// Tag mutability check on cache hit.
 		if adapter.HandleTagMutability(ctx, a.tagMutabilityCfg, a.db, a.httpClient,
-			string(scanner.EcosystemNuGet), pkgID, version, artifactID, upstreamURL, r, w) {
+			eco, pkgID, version, artifactID, upstreamURL, r, w) {
 			return
 		}
 		if adapter.CheckCacheHitLicensePolicy(w, r.Context(), a.policyEngine, a.db, artifactID) {

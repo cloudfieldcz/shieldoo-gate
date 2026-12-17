@@ -228,6 +228,14 @@ ID_NUGET_CANON="nuget:microsoft.netcore.platforms:1.1.0"
 ID_NUGET_LEGACY="nuget:Microsoft.NETCore.Platforms:1.1.0"
 ID_NPM_ISARRAY="npm:isarray:2.0.5"
 ID_DOCKER_HELLO_OLD="docker:docker_io_library_hello-world:latest"
+# SQL migration 046: cached extra-index (namespaced ecosystem) artifacts.
+ID_XI_BARE="npm__corp:upg-corp-bare:1.0.0"            # CLEAN, no scan result -> queued
+ID_XI_LICENSES="pypi__corp:upg_corp_lic:1.0"          # SUSPICIOUS, only extra-licenses -> queued
+ID_XI_SCANNED="npm__corp:upg-corp-scanned:1.0.0"      # CLEAN, has a guarddog result -> unchanged
+ID_XI_HARD="npm__corp:upg-corp-hard:1.0.0"            # hard quarantine -> unchanged
+ID_XI_SOFT="npm__corp:upg-corp-soft:1.0.0"            # unmarked scanner verdict (044 marks soft), no scan result -> queued
+ID_XI_SOFT_SCANNED="npm__corp:upg-corp-soft-scanned:1.0.0"  # same, with a guarddog result -> stays soft
+ID_BASE_BARE="npm:upg-public-bare:1.0.0"              # base ecosystem, no scan result -> unchanged
 ID_DOCKER_HELLO_NEW="docker:_pull_docker.io_slibrary_shello-world:latest"
 ID_DOCKER_BUSYBOX_OLD="docker:docker_io_library_busybox:1.36.1"
 ID_DOCKER_BUSYBOX_NEW="docker:_pull_docker.io_slibrary_sbusybox:1.36.1"
@@ -434,6 +442,38 @@ INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind,
 VALUES ('docker', '${DOCKER_COLL_LEGACY}', '', 'package', ${P_ALPHA}, 'deny', 'alpha deny shared legacy name', 'upgrade-e2e', '${now}', FALSE);
 INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
 VALUES ('docker', '${DOCKER_COLL_LEGACY}', '', 'package', ${P_ALPHA}, 'allow', 'alpha allow shared legacy name', 'upgrade-e2e', '${now}', FALSE);
+-- SQL 046: extra-index artifacts cached before scanners matched the base ecosystem.
+INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+VALUES ('${ID_XI_BARE}', 'npm__corp', 'upg-corp-bare', '1.0.0', '', 'x1', 1, '${now}', '${now}', '');
+INSERT INTO artifact_status (artifact_id, status) VALUES ('${ID_XI_BARE}', 'CLEAN');
+INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+VALUES ('${ID_XI_LICENSES}', 'pypi__corp', 'upg_corp_lic', '1.0', '', 'x2', 1, '${now}', '${now}', '');
+INSERT INTO artifact_status (artifact_id, status) VALUES ('${ID_XI_LICENSES}', 'SUSPICIOUS');
+INSERT INTO scan_results (artifact_id, scanned_at, scanner_name, scanner_version, verdict, confidence, findings_json, duration_ms)
+VALUES ('${ID_XI_LICENSES}', '${now}', 'extra-licenses', 'legacy', 'CLEAN', 1.0, '[]', 0);
+INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+VALUES ('${ID_XI_SCANNED}', 'npm__corp', 'upg-corp-scanned', '1.0.0', '', 'x3', 1, '${now}', '${now}', '');
+INSERT INTO artifact_status (artifact_id, status) VALUES ('${ID_XI_SCANNED}', 'CLEAN');
+INSERT INTO scan_results (artifact_id, scanned_at, scanner_name, scanner_version, verdict, confidence, findings_json, duration_ms)
+VALUES ('${ID_XI_SCANNED}', '${now}', 'guarddog', 'legacy', 'CLEAN', 1.0, '[]', 1);
+INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+VALUES ('${ID_XI_HARD}', 'npm__corp', 'upg-corp-hard', '1.0.0', '', 'x4', 1, '${now}', '${now}', '');
+INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at) VALUES ('${ID_XI_HARD}', 'QUARANTINED', '', '${now}');
+INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+VALUES ('${ID_XI_SOFT}', 'npm__corp', 'upg-corp-soft', '1.0.0', '', 'x6', 1, '${now}', '${now}', '');
+INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at) VALUES ('${ID_XI_SOFT}', 'QUARANTINED', 'suspicious verdict from scanner', '${now}');
+INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+VALUES ('${ID_XI_SOFT_SCANNED}', 'npm__corp', 'upg-corp-soft-scanned', '1.0.0', '', 'x7', 1, '${now}', '${now}', '');
+INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at) VALUES ('${ID_XI_SOFT_SCANNED}', 'QUARANTINED', 'suspicious verdict from scanner', '${now}');
+INSERT INTO scan_results (artifact_id, scanned_at, scanner_name, scanner_version, verdict, confidence, findings_json, duration_ms)
+VALUES ('${ID_XI_SOFT_SCANNED}', '${now}', 'guarddog', 'legacy', 'SUSPICIOUS', 0.9, '[]', 1);
+-- SQL 046: base-keyed tag history of a private npm package (deleted) and of a
+-- public-only package (kept).
+INSERT INTO tag_digest_history (ecosystem, name, tag_or_version, digest, first_seen_at) VALUES ('npm', 'upg-corp-bare', '1.0.0', 'sha256:upgprivhist', '${now}');
+INSERT INTO tag_digest_history (ecosystem, name, tag_or_version, digest, first_seen_at) VALUES ('npm', 'upg-public-bare', '1.0.0', 'sha256:upgpubhist', '${now}');
+INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+VALUES ('${ID_BASE_BARE}', 'npm', 'upg-public-bare', '1.0.0', '', 'x5', 1, '${now}', '${now}', '');
+INSERT INTO artifact_status (artifact_id, status) VALUES ('${ID_BASE_BARE}', 'CLEAN');
 -- 042: a historical run with a new CRITICAL must not be mailed after the upgrade.
 UPDATE scan_runs SET new_critical_count = 1 WHERE id = ${SCAN_RUN_ID:-0};
 " >"${WORK}/seed.out" 2>&1; then
@@ -454,10 +494,10 @@ UPDATE scan_runs SET new_critical_count = 1 WHERE id = ${SCAN_RUN_ID:-0};
 check_migrations_recorded() {
     section "schema_migrations / data_migrations"
     local v
-    for v in 41 42 43 44 45; do
+    for v in 41 42 43 44 45 46 47; do
         assert_eq "schema_migrations has ${v}" "1" "$(q "SELECT COUNT(*) FROM schema_migrations WHERE version = ${v}")"
     done
-    assert_eq "schema_migrations: nothing above the newest file" "45" "$(q "SELECT MAX(version) FROM schema_migrations")"
+    assert_eq "schema_migrations: nothing above the newest file" "47" "$(q "SELECT MAX(version) FROM schema_migrations")"
     local m
     for m in 024_pypi_canonical_names 025_override_canonical_names 045_override_unique_index_canonical_name \
              046_cve_ignore_expiry_utc 047_maven_artifact_file_ids 048_npm_scoped_artifact_ids \
@@ -574,6 +614,34 @@ check_artifact_rows() {
         "$(q "SELECT COUNT(*) FROM docker_blob_uploads WHERE blob_digest = 'sha256:upgsololayer'")"
     assert_eq "042 (SQL): historical CRITICAL run marked handled" "1" \
         "$(q "SELECT COUNT(*) FROM scan_run_notifications WHERE scan_run_id = ${SCAN_RUN_ID:-0}")"
+}
+
+check_extra_index_rescan() {
+    section "extra-index artifacts without scanner results queued for rescan (SQL 046)"
+    local pending="PENDING_SCAN|scan pending: required scanner unavailable|1"
+    local cols="status || '|' || COALESCE(quarantine_reason, '') || '|' || CASE WHEN rescan_due_at IS NULL THEN 0 ELSE 1 END"
+    assert_eq "SQL 046: CLEAN extra-index artifact without scan results is pending and blocked" "$pending" \
+        "$(q "SELECT ${cols} FROM artifact_status WHERE artifact_id = '${ID_XI_BARE}'")"
+    assert_eq "SQL 046: SUSPICIOUS extra-index artifact with only extra-licenses is pending and blocked" "$pending" \
+        "$(q "SELECT ${cols} FROM artifact_status WHERE artifact_id = '${ID_XI_LICENSES}'")"
+    assert_eq "SQL 046: extra-index artifact with a scanner result stays CLEAN" "CLEAN" \
+        "$(q "SELECT status FROM artifact_status WHERE artifact_id = '${ID_XI_SCANNED}'")"
+    assert_eq "SQL 046: hard-quarantined extra-index artifact untouched" "QUARANTINED|" \
+        "$(q "SELECT status || '|' || COALESCE(quarantine_reason, '') FROM artifact_status WHERE artifact_id = '${ID_XI_HARD}'")"
+    assert_eq "SQL 046: soft-quarantined extra-index artifact without scan results is pending and blocked" "$pending" \
+        "$(q "SELECT ${cols} FROM artifact_status WHERE artifact_id = '${ID_XI_SOFT}'")"
+    assert_eq "SQL 046: soft-quarantined extra-index artifact with a scanner result stays soft" "QUARANTINED|soft quarantine: suspicious verdict from scanner" \
+        "$(q "SELECT status || '|' || COALESCE(quarantine_reason, '') FROM artifact_status WHERE artifact_id = '${ID_XI_SOFT_SCANNED}'")"
+    assert_eq "SQL 046: base-keyed npm tag history of an extra-index package deleted, public-only kept" "0|1" \
+        "$(q "SELECT (SELECT COUNT(*) FROM tag_digest_history WHERE ecosystem = 'npm' AND name = 'upg-corp-bare') || '|' || (SELECT COUNT(*) FROM tag_digest_history WHERE ecosystem = 'npm' AND name = 'upg-public-bare')")"
+    assert_eq "SQL 046: base-ecosystem artifact without scan results untouched" "CLEAN" \
+        "$(q "SELECT status FROM artifact_status WHERE artifact_id = '${ID_BASE_BARE}'")"
+    assert_eq "SQL 047: artifact_status.rescan_attempts added, 0 on every migrated row" "0" \
+        "$(q "SELECT COUNT(*) FROM artifact_status WHERE rescan_attempts <> 0")"
+    assert_eq "SQL 047: rescan_attempts column present" "1" \
+        "$(q "SELECT COUNT(*) FROM artifact_status WHERE artifact_id = '${ID_XI_BARE}' AND rescan_attempts = 0")"
+    assert_eq "SQL 046: one RESCAN_QUEUED audit row per queued artifact, none for the rest" "1|0|1|1|0|0|0" \
+        "$(q "SELECT (SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED' AND artifact_id = '${ID_XI_SOFT}') || '|' || (SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED' AND artifact_id = '${ID_XI_SOFT_SCANNED}') || '|' || (SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED' AND artifact_id = '${ID_XI_BARE}') || '|' || (SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED' AND artifact_id = '${ID_XI_LICENSES}') || '|' || (SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED' AND artifact_id = '${ID_XI_SCANNED}') || '|' || (SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED' AND artifact_id = '${ID_XI_HARD}') || '|' || (SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED' AND artifact_id = '${ID_BASE_BARE}')")"
 }
 
 check_docker_upstream_rows() {
@@ -714,6 +782,7 @@ fingerprint() {
         echo "overrides:"; q "SELECT id || '|' || ecosystem || '|' || name || '|' || version || '|' || COALESCE(project_id, 0) || '|' || kind || '|' || CASE WHEN revoked THEN 1 ELSE 0 END || '|' || reason FROM policy_overrides ORDER BY id"
         echo "artifacts:"; q "SELECT id || '|' || name || '|' || version || '|' || sha256 FROM artifacts ORDER BY id"
         echo "status:"; q "SELECT artifact_id || '|' || status || '|' || COALESCE(quarantine_reason, '') FROM artifact_status ORDER BY artifact_id"
+        echo "rescan-queued:"; q "SELECT COUNT(*) FROM audit_log WHERE event_type = 'RESCAN_QUEUED'"
         echo "migration-audit:"; q "SELECT event_type || '|' || artifact_id || '|' || user_email || '|' || COALESCE(reason, '') FROM audit_log WHERE user_email LIKE 'migration:%' ORDER BY id"
         echo "docker_tags:"; q "SELECT repo_id || '|' || tag || '|' || COALESCE(artifact_id, '') FROM docker_tags ORDER BY repo_id, tag"
         echo "cve_ignores:"; q "SELECT id || '|' || CAST(expires_at AS TEXT) FROM cve_ignores ORDER BY id"
@@ -786,6 +855,7 @@ run_backend() {
     check_migrations_recorded
     check_override_rows
     check_artifact_rows
+    check_extra_index_rescan
     check_docker_upstream_rows
     check_cve_ignores
     check_behaviour

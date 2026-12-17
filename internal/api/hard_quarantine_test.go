@@ -124,3 +124,17 @@ func TestHandleReleaseArtifact_InactiveDenyOverride_Returns200(t *testing.T) {
 	resp := doJSON(t, srv, http.MethodPost, "/api/v1/artifacts/pypi:evil:0.1.0/release", map[string]any{"project_id": pid})
 	assert.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 }
+
+func TestHandleRescanQuarantined_ResetsRescanAttempts(t *testing.T) {
+	srv, db := newTestServer(t)
+	insertTestArtifact(t, db, "pypi:soft:1.0", "pypi", "soft", "1.0")
+	insertQuarantinedStatus(t, db, "pypi:soft:1.0", "soft quarantine: verdict MALICIOUS meets block threshold")
+	_, err := db.Exec(`UPDATE artifact_status SET rescan_attempts = 5 WHERE artifact_id = 'pypi:soft:1.0'`)
+	require.NoError(t, err)
+
+	resp := doJSON(t, srv, http.MethodPost, "/api/v1/admin/rescan-quarantined", nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	var attempts int
+	require.NoError(t, db.Get(&attempts, `SELECT rescan_attempts FROM artifact_status WHERE artifact_id = 'pypi:soft:1.0'`))
+	assert.Equal(t, 0, attempts)
+}

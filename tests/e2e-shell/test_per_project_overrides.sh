@@ -77,9 +77,11 @@ test_per_project_overrides() {
     # ------------------------------------------------------------------
     local six_page six_path
     six_page=$(curl -sf -u "${label_b}:${SGW_PROXY_TOKEN}" "${E2E_PYPI_URL}/simple/six/" 2>/dev/null || true)
-    six_path=$(printf '%s' "$six_page" | grep -o '/packages/[^"#]*six-1\.16\.0-py2\.py3-none-any\.whl' | head -n1)
+    # `|| true`: run_all.sh runs with pipefail, and a grep without a match
+    # would otherwise abort the whole run instead of reaching the FAIL below.
+    six_path=$(printf '%s' "$six_page" | grep -o '/packages/[^"#]*six-1\.16\.0-py2\.py3-none-any\.whl' | head -n1 || true)
     if [ -z "$six_path" ]; then
-        log_skip "PyPI deny: six-1.16.0 wheel not on the simple page"
+        log_fail "PyPI deny: six-1.16.0 wheel not on the simple page (HTTP $(curl -s -o /dev/null -w '%{http_code}' -u "${label_b}:${SGW_PROXY_TOKEN}" "${E2E_PYPI_URL}/simple/six/"), ${#six_page} bytes)"
     else
         local six_url="${E2E_PYPI_URL}${six_path}"
         id=$(e2e_create_override "$pid_a" pypi six deny)

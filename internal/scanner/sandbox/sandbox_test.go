@@ -423,3 +423,21 @@ func TestNewSandboxScanner_InvalidTimeout(t *testing.T) {
 func newTestSemaphore(n int) *semaphore.Weighted {
 	return semaphore.NewWeighted(int64(n))
 }
+
+// The sandbox is triggered directly by the adapters (not through
+// Engine.ScanAll), so it receives the namespaced ecosystem of an artifact
+// from an extra upstream index and must map it to the base ecosystem itself.
+func TestSandboxScanner_SupportsEcosystem_NamespacedEcosystem_UsesBase(t *testing.T) {
+	s := &SandboxScanner{baseImages: map[scanner.Ecosystem]string{
+		scanner.EcosystemPyPI: "python:3.12-slim",
+		scanner.EcosystemNPM:  "node:20-slim",
+	}}
+	assert.True(t, s.supportsEcosystem("npm__private"))
+	assert.True(t, s.supportsEcosystem("pypi__corp"))
+	assert.False(t, s.supportsEcosystem("docker"))
+}
+
+func TestInstallCommand_NamespacedEcosystem_UsesBase(t *testing.T) {
+	assert.Equal(t, []string{"npm", "install", "/artifact.tgz"}, installCommand("npm__private", "/artifact.tgz"))
+	assert.Equal(t, []string{"gem", "install", "/artifact.gem", "--local"}, installCommand("rubygems__corp", "/artifact.gem"))
+}

@@ -401,7 +401,7 @@ threat_feed:
 rescan:
   enabled: true
   interval: "24h"                  # How often the scheduler checks for pending rescans
-  batch_size: 100                  # Max artifacts per cycle
+  batch_size: 100                  # Artifacts per query; a cycle runs at most 5 queries
   max_concurrent: 5                # Max parallel scans
 
 # Public-facing URLs for each ecosystem proxy, displayed in the admin UI

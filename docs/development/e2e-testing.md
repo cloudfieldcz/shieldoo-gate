@@ -171,11 +171,15 @@ fetches of small public npm/PyPI/Maven/NuGet packages and Docker manifests, a
 vulnerability component with CVE ignores), adds the legacy row shapes only old
 code wrote (direct SQL: non-canonical override names, mixed-case NuGet ids,
 internal and colliding pull-through Docker ids, unmarked soft-quarantine
-reasons), then starts an image built from the current branch on the **same
+reasons, extra-index artifacts cached without scanner results), then starts an image built from the current branch on the **same
 database**. It checks that the pending SQL and Go data migrations ran (rows,
 audit rows written by the migrations, 041 replication markers, 044 soft
-marking, rewritten artifact ids for 047–051), that overrides keep their
-per-project scope and quarantines keep blocking through the proxy (hard stays
+marking, rewritten artifact ids for 047–051, SQL 046 queueing unscanned
+extra-index artifacts as blocked `PENDING_SCAN` with one `RESCAN_QUEUED` audit
+row each (incl. soft-quarantined ones) while scanned, hard-quarantined and
+base-ecosystem rows stay as they were and base-keyed npm/NuGet tag history
+of extra-index packages is dropped, SQL 047 adding
+`artifact_status.rescan_attempts`), that overrides keep their per-project scope and quarantines keep blocking through the proxy (hard stays
 hard for every project; a legacy manual quarantine with a NULL reason is a hard
 quarantine: 403 plus a `BLOCKED` audit row per request, a 503 fails the run),
 and that restarting the new gate changes nothing
@@ -527,10 +531,20 @@ Artifacts served from an extra index are stored under a **namespaced ecosystem**
 `rubygems__private`, `go__private`, `maven__private`); the default index keeps the
 bare `eco`. The gate persists the artifact row **synchronously, after the scan,
 before serving** — so once the artifact-fetch step returns 200 the row must
-already exist. **An artifact row under `eco__<index>` therefore proves the
-download→scan→policy→cache pipeline ran** (it is not a timing race). If that row is
-missing, the artifact was served without being scanned and the phase is **not
-done**. (The PyPI suite additionally emits a bypass diagnostic that distinguishes
+already exist (it is not a timing race). If that row is missing, the artifact was
+served without going through the pipeline and the phase is **not done**.
+
+An artifact row alone does **not** prove that any scanner ran: the row is written
+even when the engine selected no scanner for the artifact's ecosystem. Each suite
+therefore also asserts stored scanner results with `e2e_assert_scanned_by`
+(`helpers.sh`): at least one `scan_results` row other than the adapter's
+`extra-licenses` row, and a row from each named scanner of the base ecosystem
+(N2d, S2d, G2d, MV2b, R2a2, M2b):
+
+```bash
+e2e_assert_scanned_by "N2d" "$(e2e_artifact_id_by_name npm__private mycompany-npm-lib)" \
+    guarddog builtin-threat-feed builtin-typosquat
+``` (The PyPI suite additionally emits a bypass diagnostic that distinguishes
 "a `SERVED` audit row exists but no artifact row" — an outright bypass — from "no
 `SERVED` row either" — never reached the pipeline.)
 

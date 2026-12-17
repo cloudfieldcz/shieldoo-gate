@@ -70,6 +70,12 @@ _test_medium_cve_package() {
 # Scanner category floor: behavioral findings → effective severity HIGH → QUARANTINE.
 _test_behavioral_always_quarantined() {
     log_info "[ALL modes] Behavioral scanner finding must be quarantined (mode=$POLICY_MODE)"
+    # The finding comes from the AI scanner (GuardDog reports no risk for this
+    # package), and the Makefile enables AI only in pass 4.
+    if [ "${AI_SCANNER_ENABLED:-false}" != "true" ]; then
+        log_skip "Behavioral finding: needs the AI scanner (AI_SCANNER_ENABLED=true, pass 4)"
+        return
+    fi
     local status
     # @protobufjs/inquire triggers ai-scanner SUSPICIOUS+MEDIUM → floor = HIGH → 403
     status=$(curl -s -o /dev/null -w "%{http_code}" "${E2E_CURL_AUTH[@]}" \

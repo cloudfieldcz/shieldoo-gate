@@ -594,7 +594,7 @@ policy:
 ### Detection Flow
 
 1. On cache hit, if `check_on_cache_hit` is enabled, the adapter resolves the upstream tag to its current digest.
-2. The digest is compared against the `tag_digest_history` table.
+2. The digest is compared against the `tag_digest_history` table. The history is keyed on the stored ecosystem of the artifact ID, so an extra-index artifact (`npm__private:pkg:1.0.0`) and the public `npm:pkg:1.0.0` never share digest history. Whether the ecosystem is checked at all (PyPI, npm and NuGet) is decided on the base ecosystem. History rows that private npm/NuGet artifacts wrote under the base ecosystem before this change are no longer read for them; the next cache hit records a fresh first digest.
 3. If a new digest is observed for a previously-seen tag:
    - **`quarantine`** (default) — Quarantine the new artifact, keep old cached as CLEAN
    - **`block`** — Return 403 immediately

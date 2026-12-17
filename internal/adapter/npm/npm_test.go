@@ -1,6 +1,7 @@
 package npm_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -431,14 +432,14 @@ func TestNPMAdapter_ScopedMetadata_RewritesTarballURLs(t *testing.T) {
 
 // ---- Multi-upstream-index tests (Phase 5, issue #32) ----
 
-func newMultiIndexNPM(t *testing.T, defaultURL string, extras []config.UpstreamIndex) *npm.NPMAdapter {
+func newMultiIndexNPM(t *testing.T, defaultURL string, extras []config.UpstreamIndex, scanners ...scanner.Scanner) *npm.NPMAdapter {
 	t.Helper()
 	db, err := config.InitDB(config.SQLiteMemoryConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
 	cacheStore, err := local.NewLocalCacheStore(t.TempDir(), 10)
 	require.NoError(t, err)
-	scanEngine := scanner.NewEngine(nil, 30*time.Second, 0)
+	scanEngine := scanner.NewEngine(scanners, 30*time.Second, 0)
 	policyEngine := policy.NewEngine(policy.EngineConfig{
 		BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious, MinimumConfidence: 0.7,
 	}, nil)
@@ -524,4 +525,59 @@ func TestNPMAdapter_ExtraIndexTarballDownload_ScansAndNamespaces(t *testing.T) {
 	status, err := adapter.GetArtifactStatus(a.DB(), "npm__corp:mycompany-lib:1.0.0")
 	require.NoError(t, err)
 	require.NotNil(t, status)
+}
+
+// verdictScanner returns a fixed verdict for npm and records the ecosystem
+// it was handed.
+type verdictScanner struct {
+	verdict scanner.Verdict
+	seen    []scanner.Ecosystem
+}
+
+func (v *verdictScanner) Name() string    { return "verdict-stub" }
+func (v *verdictScanner) Version() string { return "1" }
+func (v *verdictScanner) SupportedEcosystems() []scanner.Ecosystem {
+	return []scanner.Ecosystem{scanner.EcosystemNPM}
+}
+func (v *verdictScanner) HealthCheck(context.Context) error { return nil }
+func (v *verdictScanner) Scan(_ context.Context, a scanner.Artifact) (scanner.ScanResult, error) {
+	v.seen = append(v.seen, a.Ecosystem)
+	return scanner.ScanResult{Verdict: v.verdict, Confidence: 1, ScannerID: v.Name(), ScannedAt: time.Now()}, nil
+}
+
+// An extra-index tarball (npm__corp) goes through the npm scanners: the
+// scanner sees the base ecosystem, its verdict applies, and the result is
+// stored under the namespaced artifact ID.
+func TestNPMAdapter_ExtraIndexTarballDownload_RunsBaseEcosystemScanners(t *testing.T) {
+	for _, tc := range []struct {
+		verdict  scanner.Verdict
+		wantCode int
+	}{
+		{scanner.VerdictClean, http.StatusOK},
+		{scanner.VerdictMalicious, http.StatusForbidden},
+	} {
+		t.Run(string(tc.verdict), func(t *testing.T) {
+			corp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/mycompany-lib-1.0.0.tgz") {
+					_, _ = w.Write([]byte("dummy-tgz-bytes"))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(corp.Close)
+			vs := &verdictScanner{verdict: tc.verdict}
+			a := newMultiIndexNPM(t, "https://registry.invalid", []config.UpstreamIndex{{
+				Name: "corp", URL: corp.URL, Packages: []string{"mycompany-*"},
+			}}, vs)
+
+			rec := httptest.NewRecorder()
+			a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/mycompany-lib/-/mycompany-lib-1.0.0.tgz", nil))
+
+			assert.Equal(t, tc.wantCode, rec.Code)
+			assert.Equal(t, []scanner.Ecosystem{scanner.EcosystemNPM}, vs.seen)
+			var names []string
+			require.NoError(t, a.DB().Select(&names, `SELECT scanner_name FROM scan_results WHERE artifact_id = ?`, "npm__corp:mycompany-lib:1.0.0"))
+			assert.Equal(t, []string{"verdict-stub"}, names)
+		})
+	}
 }

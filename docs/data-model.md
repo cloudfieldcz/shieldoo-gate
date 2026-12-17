@@ -54,6 +54,8 @@ Shieldoo Gate uses **SQLite** (default, WAL mode, foreign keys enabled) or **Pos
 - `043_component_packages.sql` — Vuln-scan `component_packages` inventory (packages of each component's latest SBOM) for the artifact list Components column/filter
 - `044_mark_soft_quarantines.sql` — Data-only: adds the `soft quarantine: ` marker to legacy `QUARANTINED` reasons from scanner verdicts, license policy (mapped to `soft quarantine: license policy:`), typosquat and scanner outages; leaves hard sources (integrity, tag mutability, sandbox, manual, empty/NULL reason, threat feed / hash verifier MALICIOUS, and any artifact whose latest `QUARANTINED` audit event is a manual quarantine, even with a stale scanner reason) unchanged; idempotent (ADR-023)
 - `045_docker_blob_uploads.sql` — `docker_blob_uploads`: which internal repository a pushed blob (layer, config, manifest) was uploaded to; scopes blob `HEAD` and manifest references to the repository (#414). Backfilled from `docker_blob_refs`; idempotent
+- `046_rescan_extra_index_artifacts.sql` — Data fix: every `CLEAN`, `SUSPICIOUS` or soft-`QUARANTINED` artifact with a namespaced ecosystem (`<ecosystem>__<index>`) and no scan result other than `extra-licenses` becomes `PENDING_SCAN` with reason `scan pending: required scanner unavailable` (blocked until the rescan has a verdict, unless the project holds an ALLOW override) and gets one `RESCAN_QUEUED` audit row; hard quarantines are untouched. Drops `tag_digest_history` rows keyed on `npm`/`nuget` for a name@version that also exists under a namespaced ecosystem. One transaction (explicit on SQLite). Idempotent. See [Extra-index artifacts are rescanned](deployment.md#extra-index-artifacts-are-rescanned-sql-migration-046)
+- `047_rescan_attempts.sql` — `artifact_status.rescan_attempts` (INTEGER NOT NULL DEFAULT 0): consecutive failed rescan attempts; drives the rescan backoff. PostgreSQL uses `ADD COLUMN IF NOT EXISTS`. On SQLite the SQL body is empty and the schema hook in `internal/config/db.go` (`schemaHooks`) adds the column after checking `pragma_table_info`: no table rebuild, so leftover status rows whose artifact is gone are kept
 
 **PostgreSQL** (`internal/config/migrations/postgres/`) — same migrations with PostgreSQL syntax.
 
@@ -121,6 +123,7 @@ PRAGMA busy_timeout=5000;
                       │   │ quarantined_at   │
                       │   │ released_at      │
                       │   │ rescan_due_at    │
+                      │   │ rescan_attempts  │
                       │   │ FK last_scan_id  │──▶ scan_results.id
                       │   └──────────────────┘
                       │
@@ -295,6 +298,7 @@ The status is shared by all projects. Writers use the **shared policy verdict**:
 | `released_at` | DATETIME | When the artifact was released from quarantine |
 | `rescan_due_at` | DATETIME | When a rescan should be triggered (used by manual rescan) |
 | `last_scan_id` | INTEGER FK | References `scan_results.id` — the most recent scan |
+| `rescan_attempts` | INTEGER NOT NULL | Consecutive failed rescan attempts of a `PENDING_SCAN` row (default 0). The scheduler doubles the retry delay per failure and writes `SCAN_UNAVAILABLE` only on the first one. A successful rescan, a manual rescan and a fresh fetch reset it to 0 |
 
 **Go struct:** `model.ArtifactStatus` (`internal/model/artifact.go`)
 
@@ -398,7 +402,7 @@ Stores entries from the community threat feed. Used by the built-in threat feed 
 | Column | Type | Description |
 |---|---|---|
 | `sha256` | TEXT PK | SHA-256 hash of the known-malicious artifact |
-| `ecosystem` | TEXT NOT NULL | Package ecosystem |
+| `ecosystem` | TEXT NOT NULL | Stored ecosystem of the artifact ID, namespaced for an extra upstream index (`npm__private`), so a public and a private package with the same name@version keep separate histories |
 | `package_name` | TEXT NOT NULL | Package name |
 | `version` | TEXT | Specific version (may be null) |
 | `reported_at` | DATETIME NOT NULL | When the threat was first reported |

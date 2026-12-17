@@ -14,6 +14,7 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 )
 
 // headCacheEntry stores the result of a HEAD/metadata check with a TTL.
@@ -68,7 +69,9 @@ func CheckDigestChanged(ctx context.Context, ecosystem, upstreamURL, cachedSHA25
 	var digest string
 	var err error
 
-	switch ecosystem {
+	// A namespaced ecosystem (`pypi__corp`, extra upstream index) gets the
+	// check of its base ecosystem; the cache key above keeps the full form.
+	switch scanner.BaseEcosystem(scanner.Ecosystem(ecosystem)) {
 	case "pypi":
 		changed, digest, err = checkPyPIDigest(ctx, upstreamURL, cachedSHA256, httpClient)
 	case "npm":
@@ -331,6 +334,15 @@ func HandleTagMutability(
 		return false
 	}
 
+	// Key the digest history (and the HEAD cache) on the stored ecosystem of
+	// the artifact ID (`npm__private` for an extra upstream index), never on
+	// the base ecosystem: a public and a private package with the same
+	// name@version are different artifacts with different digests, and a
+	// shared history would read every cache hit as an upstream mutation (a
+	// hard quarantine). Only CheckDigestChanged's "is this ecosystem checked"
+	// switch uses the base ecosystem.
+	ecosystem = historyEcosystem(ecosystem, artifactID)
+
 	// Get the LAST OBSERVED upstream digest from tag_digest_history.
 	// On first encounter this will be empty — we record and move on.
 	var lastDigest string
@@ -423,6 +435,16 @@ func HandleTagMutability(
 		log.Warn().Str("action", cfg.Action).Msg("mutability: unknown action, treating as warn")
 		return false
 	}
+}
+
+// historyEcosystem returns the stored ecosystem of artifactID (the segment
+// before the first ':'), or ecosystem when the ID carries none. Artifact IDs
+// always start with the stored, possibly namespaced, ecosystem.
+func historyEcosystem(ecosystem, artifactID string) string {
+	if eco, _, ok := strings.Cut(artifactID, ":"); ok && eco != "" {
+		return eco
+	}
+	return ecosystem
 }
 
 // ClearHeadCache clears the in-memory HEAD result cache. Intended for testing.

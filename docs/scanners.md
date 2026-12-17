@@ -6,7 +6,7 @@
 
 The scan engine (`internal/scanner/engine.go`) orchestrates multiple scanners in parallel. When an adapter downloads an artifact, it calls `engine.ScanAll()` which:
 
-1. Filters scanners to those supporting the artifact's ecosystem
+1. Filters scanners to those supporting the artifact's **base** ecosystem (see [Extra-index artifacts](#extra-index-artifacts-namespaced-ecosystems))
 2. Creates a shared `context.WithTimeout` (default 60 seconds)
 3. Runs all applicable scanners concurrently using goroutines, retrying retryable errors per `scanners.retry`
 4. Collects a `ScanReport` with `sync.WaitGroup` + `sync.Mutex`
@@ -15,7 +15,8 @@ The scan engine (`internal/scanner/engine.go`) orchestrates multiple scanners in
 ```go
 // Simplified flow
 func (e *Engine) ScanAll(ctx context.Context, artifact Artifact, excludeNames ...string) (ScanReport, error) {
-    applicable := filterByEcosystem(e.scanners, artifact.Ecosystem)
+    if !IsKnownEcosystem(artifact.Ecosystem) { /* fail closed: scan-engine terminal error */ }
+    applicable := filterByEcosystem(e.scanners, BaseEcosystem(artifact.Ecosystem))
     // Optional excludeNames filters out best-effort scanners (e.g., AI scanner during
     // rescan); required scanners cannot be excluded.
     scanCtx, cancel := context.WithTimeout(ctx, e.timeout)
@@ -45,6 +46,20 @@ Criticality is keyed by scanner `Name()`; any scanner not listed defaults to `be
 - `osv`
 
 There is **no hardcoded default criticality** — a scanner is `required` only if it is listed as such under `scanners.criticality`. The shipped `config.example.yaml` marks `builtin-threat-feed` and `guarddog` as `required`; everything else is best-effort.
+
+### Extra-index artifacts (namespaced ecosystems)
+
+An artifact from an extra upstream index carries a namespaced ecosystem, `<ecosystem>__<index>` (for example `npm__private`, see [ADR-017](adr/ADR-017-multi-upstream-indexes.md)). The scan engine treats it like an artifact of its base ecosystem:
+
+- **Scanner set.** `ScanAll` selects scanners on the base ecosystem (`scanner.BaseEcosystem`), so `npm__private` gets every scanner `npm` gets. Criticality, `excludeNames`, retries and the circuit breaker apply exactly as for the base ecosystem.
+- **What a scanner receives.** Each scanner gets a copy of the artifact with `Ecosystem` set to the base ecosystem and `SourceEcosystem` set to the namespaced one. External lookups and the bridge (OSV ecosystem names, GuardDog, AI, Trivy, typosquat, reputation, the threat feed) therefore see only base ecosystem names. `Artifact.StoredEcosystem()` returns the namespaced form.
+- **What stays namespaced.** The artifact ID, the `artifacts` and `artifact_status` rows, cache keys, project overrides and the policy evaluation keep the namespaced ecosystem. The rescan scheduler reads the namespaced ecosystem from the `artifacts` row and passes it to `ScanAll` like an adapter does.
+- **Version diff.** `version-diff` looks up the previous version on `StoredEcosystem()`, so the baseline comes from the same index only: a public version is never the baseline of a private package, and a private version never the baseline of a public one.
+- **Sandbox.** The adapters trigger the sandbox directly, not through `ScanAll`, so the sandbox maps a namespaced ecosystem to its base itself.
+- **Tag mutability** (cache-hit digest check, an adapter feature, not a scanner) keys `tag_digest_history` on the namespaced ecosystem of the artifact ID and decides only *whether* to check on the base ecosystem, so public and private packages with the same name@version never share digest history.
+- **Reputation and typosquat** look the name up in the public base-ecosystem data. A private package that the public registry does not know gets a zero-score `CLEAN` from reputation (no error), as before.
+
+**Fail closed on an unknown ecosystem.** If an artifact's ecosystem is neither a known base ecosystem nor `<known base>__<index>` with a valid index name (`^[a-z0-9-]+$`), `ScanAll` runs no scanner. It reports the pseudo-scanner `scan-engine` (`scanner.EngineScannerName`) in `Expected` and as a `terminal` error in `Errored`, and returns an error. The policy engine always treats `scan-engine` as required, whatever `scanners.criticality` says, so the artifact is blocked under `on_scan_error: quarantine` (terminal error → block) and `block`, and served only under the explicit `fail_open` escape hatch, with a `SCAN_UNAVAILABLE` audit row. A known base ecosystem that no registered scanner supports (for example `go` with the typosquat scanner disabled) is not an engine fault: it gets an empty report, as before.
 
 ### Startup validation
 

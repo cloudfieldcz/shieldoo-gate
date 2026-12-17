@@ -1,0 +1,11 @@
+-- Migration 047_rescan_attempts
+-- Adds artifact_status.rescan_attempts INTEGER NOT NULL DEFAULT 0: the count
+-- of consecutive failed rescan attempts of a PENDING_SCAN row. The rescan
+-- scheduler backs off per failure and writes SCAN_UNAVAILABLE only on the
+-- first one. A successful rescan, a manual rescan and a fresh fetch reset it.
+--
+-- SQLite has no ADD COLUMN IF NOT EXISTS, and a table rebuild would fail on
+-- leftover status rows whose artifact is gone. The column is therefore added
+-- by schemaHooks (internal/config/db.go), which checks
+-- pragma_table_info first. This body is intentionally empty.
+SELECT 1;

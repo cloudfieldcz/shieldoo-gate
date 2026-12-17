@@ -124,8 +124,11 @@ func (s *SandboxScanner) SupportedEcosystems() []scanner.Ecosystem {
 }
 
 // supportsEcosystem checks if the given ecosystem is supported.
+// An artifact from an extra upstream index (`npm__private`) is matched on its
+// base ecosystem: the adapters call the sandbox directly, not through
+// Engine.ScanAll, so the namespaced form reaches it unmapped.
 func (s *SandboxScanner) supportsEcosystem(eco scanner.Ecosystem) bool {
-	_, ok := s.baseImages[eco]
+	_, ok := s.baseImages[scanner.BaseEcosystem(eco)]
 	return ok
 }
 
@@ -244,8 +247,9 @@ func (s *SandboxScanner) scan(ctx context.Context, artifact scanner.Artifact, lo
 }
 
 // installCommand returns the ecosystem-specific install command for the sandbox.
+// A namespaced ecosystem (`npm__private`) uses its base ecosystem's command.
 func installCommand(eco scanner.Ecosystem, artifactPath string) []string {
-	switch eco {
+	switch scanner.BaseEcosystem(eco) {
 	case scanner.EcosystemPyPI:
 		return []string{"pip", "install", "--no-deps", artifactPath}
 	case scanner.EcosystemNPM:

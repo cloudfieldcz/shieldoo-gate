@@ -75,6 +75,12 @@ test_nuget_multi_index() {
         1 \
         "$private_count"
 
+    # G2d — the private artifact went through the scanners of the base nuget
+    # ecosystem (same set as a public nuget package), not just into the cache.
+    e2e_assert_scanned_by "G2d" \
+        "$(e2e_artifact_id_by_name nuget__private mycompany.nuget.lib)" \
+        builtin-threat-feed builtin-typosquat
+
     # -----------------------------------------------------------------------
     # G3 — Scoped-miss: mycompany.ghost claimed by mycompany.*, absent → 404 + audit
     # -----------------------------------------------------------------------
