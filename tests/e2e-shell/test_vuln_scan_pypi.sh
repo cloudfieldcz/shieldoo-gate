@@ -68,9 +68,13 @@ test_vuln_scan_pypi() {
     local findings
     findings=$(admin_curl -sf "${E2E_ADMIN_URL}/api/v1/vulnerabilities/scan-runs/${scan_run_id}/findings" \
         "${bearer[@]}" | jq '.items | length')
+    # The pypi run is the OSV reachability probe for the later vuln suites
+    # (test_vuln_scan_docker): findings here mean the gate reached OSV.
     if [ "${findings:-0}" -gt 0 ]; then
+        E2E_OSV_REACHABLE=true
         log_pass "Vuln-scan pypi: ${findings} findings reported (>0 expected)"
     else
+        E2E_OSV_REACHABLE=false # read by test_vuln_scan_docker.sh
         # OSV cache outage / network blip — degrade to warn rather than fail.
         log_skip "Vuln-scan pypi: 0 findings (likely OSV unreachable from test rig); ${status}"
     fi

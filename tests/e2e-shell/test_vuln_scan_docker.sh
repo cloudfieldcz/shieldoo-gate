@@ -2,6 +2,22 @@
 # test_vuln_scan_docker.sh — per-ecosystem upload smoke for docker SBOMs.
 # Sourced by run_all.sh; defines test_vuln_scan_docker().
 
+# _vs_docker_osv_reachable → "true" / "false". Uses the result of the pypi
+# upload (test_vuln_scan_pypi sets E2E_OSV_REACHABLE: its fixture always has
+# OSV findings). When that suite did not run (E2E_ONLY), probe api.osv.dev
+# from the runner directly.
+_vs_docker_osv_reachable() {
+    if [ -n "${E2E_OSV_REACHABLE:-}" ]; then
+        echo "$E2E_OSV_REACHABLE"
+        return
+    fi
+    local n
+    n=$(curl -s --max-time 15 -X POST https://api.osv.dev/v1/query \
+        -d '{"package":{"name":"requests","ecosystem":"PyPI"},"version":"2.10.0"}' 2>/dev/null \
+        | jq '.vulns | length' 2>/dev/null || echo 0)
+    if [ "${n:-0}" -gt 0 ] 2>/dev/null; then echo true; else echo false; fi
+}
+
 test_vuln_scan_docker() {
     log_section "Vuln-scan: docker ecosystem upload"
 
@@ -70,8 +86,12 @@ test_vuln_scan_docker() {
         "${bearer[@]}" | jq '.items | length')
     if [ "${findings:-0}" -gt 0 ]; then
         log_pass "Vuln-scan docker: ${findings} findings reported (>0 expected)"
+    elif [ "$(_vs_docker_osv_reachable)" = "false" ]; then
+        # OSV itself is unreachable: nothing to assert about OS packages.
+        log_skip "Vuln-scan docker: 0 findings and OSV is unreachable from the gate (pypi probe found nothing)"
     else
-        # OSV cache outage / network blip — degrade to warn rather than fail.
-        log_skip "Vuln-scan docker: 0 findings (likely OSV unreachable from test rig); ${status}"
+        # OSV answers (the pypi probe found findings), so 0 findings for
+        # alpine 3.10 openssl 1.1.1c-r0 means OS packages are not matched.
+        log_fail "Vuln-scan docker: 0 findings for alpine-3.10 apk packages although OSV is reachable"
     fi
 }
