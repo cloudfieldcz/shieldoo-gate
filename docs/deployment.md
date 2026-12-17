@@ -307,6 +307,13 @@ The PostgreSQL migration lock serialises the start of the **new** replicas only.
 
 **Rollback** needs the database backup taken before the upgrade. From this release on the gate refuses to start when the database holds a data migration it does not know (`database was migrated by a newer release`, see [Data model](data-model.md#data_migrations)). A rollback without restoring the backup, or an old replica that restarts later, then fails at startup instead of serving. Releases older than this one lack the check, so for them only stopping them first helps.
 
+Restoring the backup also drops every `audit_log` row written since the upgrade, although the audit log is meant to be append-only. Export those rows before the restore and archive them next to the backup. Stop the gate first, read the highest `id` in the backup (`SELECT MAX(id) FROM audit_log`), then export the newer rows from the live database:
+
+- SQLite (path from `database.sqlite.path`): `sqlite3 -header -csv /var/lib/shieldoo-gate/gate.db "SELECT * FROM audit_log WHERE id > <max_id_in_backup> ORDER BY id" > audit-since-upgrade.csv`
+- PostgreSQL: `psql "$DSN" -c "\copy (SELECT * FROM audit_log WHERE id > <max_id_in_backup> ORDER BY id) TO 'audit-since-upgrade.csv' CSV HEADER"`
+
+Keep the export as an archive; do not insert it into the restored database. Its rows describe the upgraded database and can reference artifact IDs in the new scheme.
+
 ### PostgreSQL: direct or session-mode connection only
 
 Every PostgreSQL start takes a session advisory lock (`pg_try_advisory_lock`) on a dedicated connection before it runs the migrations (`internal/config/db.go`). This applies to a single replica too.
