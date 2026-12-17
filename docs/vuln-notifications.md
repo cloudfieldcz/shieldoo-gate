@@ -71,7 +71,14 @@ is what makes the notifier idempotent:
 - A second call of the same cycle, a scheduler restart, or a second replica finds the
   runs already claimed and sends nothing.
 - If the SMTP send fails, the claim is released and the runs are retried in the next
-  cycle. The error is logged at `ERROR`.
+  cycle. The error is logged at `ERROR`. This includes a send aborted by shutdown
+  (`context.Canceled`): the release runs on a context detached from the cycle's
+  cancellation (5 s timeout), so the claim does not outlive the aborted send.
+- A message counts as sent once the SMTP server accepts it (the `250` reply after
+  `DATA`). A failure of the closing `QUIT` is logged at `DEBUG` and ignored, so a dropped
+  connection after acceptance does not release the claim and mail the same findings twice.
+  The `vuln_notification_sent` audit row is likewise written on a detached context, so a
+  shutdown right after delivery still records it.
 - If the process dies between the claim and the send, that message is lost (at-most-once).
   A duplicate security mail every time the gate restarts would be worse than a rare miss;
   the findings stay visible on the Vulnerabilities page.

@@ -26,11 +26,18 @@ type fakeMailer struct {
 	mu   sync.Mutex
 	sent []sentMail
 	err  error
+	// onSend, when set, runs before delivery; a non-nil return fails the send.
+	onSend func(ctx context.Context) error
 }
 
-func (m *fakeMailer) Send(_ context.Context, to []string, subject, body string) error {
+func (m *fakeMailer) Send(ctx context.Context, to []string, subject, body string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.onSend != nil {
+		if err := m.onSend(ctx); err != nil {
+			return err
+		}
+	}
 	if m.err != nil {
 		return m.err
 	}
@@ -41,12 +48,14 @@ func (m *fakeMailer) Send(_ context.Context, to []string, subject, body string) 
 type fakeAudit struct {
 	mu      sync.Mutex
 	entries []model.AuditEntry
+	ctxErrs []error
 }
 
-func (a *fakeAudit) WriteVulnEvent(_ context.Context, e model.AuditEntry) error {
+func (a *fakeAudit) WriteVulnEvent(ctx context.Context, e model.AuditEntry) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.entries = append(a.entries, e)
+	a.ctxErrs = append(a.ctxErrs, ctx.Err())
 	return nil
 }
 
@@ -280,6 +289,56 @@ func TestCriticalNotifier_RunCycle_SendFailure_RetriedNextCycle(t *testing.T) {
 	require.NoError(t, h.n.RunCycle(ctx))
 	assert.Len(t, h.mailer.sent, 1)
 	assert.Len(t, h.audit.entries, 1)
+}
+
+func TestCriticalNotifier_RunCycle_ContextCanceledDuringSend_ReleasesClaim(t *testing.T) {
+	h := newHarness(t)
+	p := seedProject(t, h.db, "shop")
+	h.setRecipients(t, p, "ops@example.com")
+	c := seedComponent(t, h.db, p, "api")
+	seedRun(t, h.db, c, "upload", 0)
+	seedRun(t, h.db, c, "rescan", 1, finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"})
+
+	// Shutdown mid-send: the cycle context is cancelled before the mail is out.
+	ctx, cancel := context.WithCancel(context.Background())
+	h.mailer.onSend = func(sendCtx context.Context) error {
+		cancel()
+		return sendCtx.Err()
+	}
+	require.ErrorIs(t, h.n.RunCycle(ctx), context.Canceled)
+	assert.Empty(t, h.mailer.sent)
+
+	var claims int
+	require.NoError(t, h.db.Get(&claims, `SELECT COUNT(*) FROM scan_run_notifications`))
+	assert.Zero(t, claims, "claim must be released even though the cycle context is cancelled")
+
+	h.mailer.onSend = nil
+	require.NoError(t, h.n.RunCycle(context.Background()))
+	assert.Len(t, h.mailer.sent, 1)
+}
+
+func TestCriticalNotifier_RunCycle_ContextCanceledAfterDelivery_AuditsWithLiveContext(t *testing.T) {
+	h := newHarness(t)
+	p := seedProject(t, h.db, "shop")
+	h.setRecipients(t, p, "ops@example.com")
+	c := seedComponent(t, h.db, p, "api")
+	seedRun(t, h.db, c, "upload", 0)
+	seedRun(t, h.db, c, "rescan", 1, finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"})
+
+	// Shutdown lands right after the server accepted the mail.
+	ctx, cancel := context.WithCancel(context.Background())
+	h.mailer.onSend = func(context.Context) error {
+		cancel()
+		return nil
+	}
+	require.NoError(t, h.n.RunCycle(ctx))
+	assert.Len(t, h.mailer.sent, 1)
+	require.Len(t, h.audit.entries, 1)
+	assert.NoError(t, h.audit.ctxErrs[0], "audit write must not inherit the cancelled cycle context")
+
+	h.mailer.onSend = nil
+	require.NoError(t, h.n.RunCycle(context.Background()))
+	assert.Len(t, h.mailer.sent, 1, "delivered run stays claimed")
 }
 
 func TestCriticalNotifier_RunCycle_UploadTrigger_NotNotified(t *testing.T) {

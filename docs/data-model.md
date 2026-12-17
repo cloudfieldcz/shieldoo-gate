@@ -965,7 +965,8 @@ marker that makes the notifier send at most one message per scan run.
 
 A separate table rather than a `scan_runs` column: SQLite has no `ADD COLUMN IF NOT
 EXISTS`, and rebuilding `scan_runs` would cascade-delete `scan_findings`. A failed SMTP
-send deletes the claim so the next cycle retries.
+send (also one aborted by shutdown) deletes the claim so the next cycle retries; a failed
+`QUIT` after the server accepted the message is not a failed send.
 
 ### `audit_log` (vuln-scan extensions)
 
