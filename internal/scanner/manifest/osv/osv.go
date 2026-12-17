@@ -39,6 +39,10 @@ const hydrateConcurrency = 8
 // 5xx and transport errors are retried with exponential backoff (honouring
 // Retry-After up to hydrateMaxBackoff).
 const (
+	// maxVulnResponseBytes caps one /v1/vulns/{id} body. The largest real
+	// records (kernel CVEs listing every affected release) stay well below.
+	maxVulnResponseBytes = 8 << 20
+
 	hydrateMaxAttempts = 4
 	hydrateRetryBase   = 250 * time.Millisecond
 	hydrateMaxBackoff  = 5 * time.Second
@@ -375,6 +379,11 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				}()
 			}
 			hwg.Wait()
+			if gctx.Err() != nil {
+				// Records left unfetched by a cancelled or timed-out scan
+				// are not hydration failures; the run reports the timeout.
+				failed = map[string]bool{}
+			}
 			if n := len(failed); n > 0 {
 				hydrationFailuresTotal.Add(float64(n))
 				hydrateFailedMu.Lock()
@@ -395,19 +404,21 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				for _, nv := range normalizeVulnIDs(vulnIDs, details) {
 					detail := details[nv.osvID]
 					severity, score := severityFromOSV(detail)
-					if failed[nv.osvID] {
-						detail.Summary = "severity unknown: the OSV record could not be fetched (see scanner status)"
+					unknown := failed[nv.osvID]
+					if unknown {
+						detail.Summary = "severity unknown: the OSV record could not be fetched"
 					}
 					local = append(local, manifest.Finding{
-						CVEID:          nv.findingID,
-						PackageName:    c.Name,
-						PackageVersion: c.Version,
-						Ecosystem:      c.Ecosystem,
-						Severity:       severity,
-						CVSSScore:      score,
-						FixedVersion:   firstFixedVersion(detail, c.OSVName, c.OSVEcosystem),
-						Summary:        detail.Summary,
-						URL:            "https://osv.dev/vulnerability/" + nv.osvID,
+						CVEID:           nv.findingID,
+						PackageName:     c.Name,
+						PackageVersion:  c.Version,
+						Ecosystem:       c.Ecosystem,
+						Severity:        severity,
+						CVSSScore:       score,
+						FixedVersion:    firstFixedVersion(detail, c.OSVName, c.OSVEcosystem),
+						Summary:         detail.Summary,
+						URL:             "https://osv.dev/vulnerability/" + nv.osvID,
+						SeverityUnknown: unknown,
 					})
 				}
 			}
@@ -421,10 +432,19 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 	}
 	if err := g.Wait(); err != nil {
 		// Only ctx-cancellation reaches here (queryBatch errors swallow into firstErr).
-		out.Status = "error"
+		out.Status = ctxStatus(ctx)
 		out.Error = err
 		out.Duration = time.Since(start)
 		return out, err
+	}
+	if err := ctx.Err(); err != nil {
+		// Cancelled or timed out mid-scan: report it as such (findings so far
+		// are kept), not as an OSV error or hydration failure.
+		out.Status = ctxStatus(ctx)
+		out.Error = err
+		out.Findings = allFindings
+		out.Duration = time.Since(start)
+		return out, nil
 	}
 	if firstErr == nil && hydrateFailed > 0 {
 		// Never under-report silently: findings without their record carry
@@ -561,11 +581,26 @@ func (s *OSVManifestScanner) fetchVuln(ctx context.Context, vulnID string) (vuln
 		}
 		return vulnDetail{}, -1, err
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxVulnResponseBytes+1))
+	if err != nil {
+		return vulnDetail{}, 0, err
+	}
+	if len(body) > maxVulnResponseBytes {
+		return vulnDetail{}, -1, fmt.Errorf("osv: vulns/%s: response exceeds %d bytes", vulnID, maxVulnResponseBytes)
+	}
 	var d vulnDetail
-	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
+	if err := json.Unmarshal(body, &d); err != nil {
 		return vulnDetail{}, 0, err
 	}
 	return d, 0, nil
+}
+
+// ctxStatus maps a done scan context to the ScanOutcome status vocabulary.
+func ctxStatus(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "error"
 }
 
 // cachePut stores a hydrated record. The cache is bounded by maxCacheEntries:

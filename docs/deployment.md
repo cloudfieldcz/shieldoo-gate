@@ -807,6 +807,25 @@ shieldoo_gate_osv_os_packages_skipped_total{ecosystem, reason} # counter: OS pac
 shieldoo_gate_osv_hydration_failures_total             # counter: OSV records not fetched after retries (finding severity unknown, run marked osv: error)
 ```
 
+### OSV manifest scanner health
+
+`shieldoo_gate_osv_hydration_failures_total` counts OSV vulnerability records the
+vulnerability scan could not fetch after retries (429 / 5xx from OSV). Their findings are
+stored with severity INFO ("severity unknown") unless Trivy reports the same CVE, so they
+neither trip `shdg --fail-on` nor send New-CRITICAL mail, and the UI does not show the
+run's `scanner_status`. Alert on the counter:
+
+```yaml
+- alert: OSVHydrationFailures
+  expr: increase(shieldoo_gate_osv_hydration_failures_total[1h]) > 0
+  labels: {severity: warning}
+  annotations:
+    summary: "OSV records could not be fetched; some vulnerability findings have unknown severity until the next rescan"
+```
+
+`shieldoo_gate_osv_os_packages_skipped_total{reason="no_release"}` rising means CI SBOMs
+lack distro data. See [OS package coverage](vulnerability-scan.md#os-package-coverage).
+
 ### Threat feed health
 
 ```

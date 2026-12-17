@@ -62,3 +62,24 @@ func TestParseCycloneDX(t *testing.T) {
 		t.Errorf("expected PyPI ecosystem, got %s", comps[0].Ecosystem)
 	}
 }
+
+func TestAggregate_SeverityUnknownPlaceholder_NeverWinsOverKnownSummary(t *testing.T) {
+	unknown := Finding{CVEID: "CVE-1", PackageName: "p", PackageVersion: "1", Severity: scanner.SeverityInfo,
+		Summary: "severity unknown", SeverityUnknown: true}
+	known := Finding{CVEID: "CVE-1", PackageName: "p", PackageVersion: "1", Severity: scanner.SeverityCritical,
+		Summary: "real summary"}
+	for _, order := range [][]ScanOutcome{
+		{{ScannerID: "osv", Findings: []Finding{unknown}}, {ScannerID: "trivy", Findings: []Finding{known}}},
+		{{ScannerID: "trivy", Findings: []Finding{known}}, {ScannerID: "osv", Findings: []Finding{unknown}}},
+	} {
+		agg := Aggregate(order)
+		if len(agg) != 1 || agg[0].Summary != "real summary" || agg[0].SeverityUnknown || agg[0].Severity != scanner.SeverityCritical {
+			t.Fatalf("got %+v", agg)
+		}
+	}
+	// Alone, the placeholder stays.
+	agg := Aggregate([]ScanOutcome{{ScannerID: "osv", Findings: []Finding{unknown}}})
+	if len(agg) != 1 || !agg[0].SeverityUnknown || agg[0].Summary != "severity unknown" {
+		t.Fatalf("got %+v", agg)
+	}
+}

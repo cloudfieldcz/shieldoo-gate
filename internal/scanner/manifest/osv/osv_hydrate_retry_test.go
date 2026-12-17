@@ -91,3 +91,69 @@ func TestOSVManifestScanner_Hydrate_RespectsRateLimiter(t *testing.T) {
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond, "hydration waited for the limiter")
 }
+
+// n1: an OSV placeholder summary (record not fetched) must not win over the
+// summary of the scanner that supplied the severity.
+func TestAggregate_OSVSeverityUnknownAndTrivy_TrivySummaryWins(t *testing.T) {
+	var calls int64
+	srv := flakyOSV(t, 1<<30, http.StatusServiceUnavailable, &calls)
+	s := New(Config{APIURL: srv.URL, Timeout: 2 * time.Second})
+	s.retryBase = time.Millisecond
+	osvOut, err := s.Scan(context.Background(), manifest.Manifest{SBOMBytes: []byte(pypiSBOM)})
+	require.NoError(t, err)
+	require.Len(t, osvOut.Findings, 1)
+	osvOut.ScannerID = "osv"
+	trivyOut := manifest.ScanOutcome{ScannerID: "trivy", Findings: []manifest.Finding{{
+		CVEID: "GHSA-crit", PackageName: "requests", PackageVersion: "2.0.0",
+		Severity: scanner.SeverityCritical, CVSSScore: 9.8, Summary: "requests: remote code execution",
+	}}}
+	agg := manifest.Aggregate([]manifest.ScanOutcome{osvOut, trivyOut})
+	require.Len(t, agg, 1)
+	assert.Equal(t, scanner.SeverityCritical, agg[0].Severity)
+	assert.Equal(t, "requests: remote code execution", agg[0].Summary)
+	assert.False(t, agg[0].SeverityUnknown)
+}
+
+// n4: records left unfetched because the scan was cancelled or timed out are
+// not hydration failures; the run reports timeout.
+func TestOSVManifestScanner_ScanDeadlineDuringHydration_TimeoutNotCounted(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/querybatch":
+			_, _ = w.Write([]byte(`{"results":[{"vulns":[{"id":"GHSA-slow"}]}]}`))
+		default:
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	s := New(Config{APIURL: srv.URL, Timeout: 5 * time.Second})
+	before := testutil.ToFloat64(hydrationFailuresTotal)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	out, _ := s.Scan(ctx, manifest.Manifest{SBOMBytes: []byte(pypiSBOM)})
+	assert.Equal(t, "timeout", out.Status)
+	assert.Equal(t, before, testutil.ToFloat64(hydrationFailuresTotal), "cancelled records are not hydration failures")
+}
+
+func TestFetchVuln_OversizedResponse_PermanentFailure(t *testing.T) {
+	var calls int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&calls, 1)
+		_, _ = w.Write([]byte(`{"id":"GHSA-big","summary":"`))
+		_, _ = w.Write([]byte(strings.Repeat("x", maxVulnResponseBytes)))
+		_, _ = w.Write([]byte(`"}`))
+	}))
+	t.Cleanup(srv.Close)
+	s := New(Config{APIURL: srv.URL, Timeout: 5 * time.Second})
+	s.retryBase = time.Millisecond
+	_, ok := s.hydrateDetail(context.Background(), "GHSA-big")
+	assert.False(t, ok)
+	assert.Equal(t, int64(1), atomic.LoadInt64(&calls), "an oversized record is not retried")
+}

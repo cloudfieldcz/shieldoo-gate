@@ -31,6 +31,11 @@ type Finding struct {
 	FixedVersion   string
 	Summary        string
 	URL            string // upstream advisory URL
+	// SeverityUnknown marks a finding whose scanner could not determine the
+	// severity (e.g. the OSV record could not be fetched): Severity is INFO
+	// and Summary a placeholder. Aggregate lets another scanner's summary
+	// replace it and clears the flag when that scanner supplied a severity.
+	SeverityUnknown bool
 }
 
 // ScanOutcome aggregates one scanner's contribution to a manifest scan.
