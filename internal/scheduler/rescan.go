@@ -154,6 +154,8 @@ const maxCycleBatches = 5
 // after the last ID of the previous batch: a row that stays PENDING_SCAN
 // after its attempt (scan error, cache miss, retry later) neither repeats
 // within the cycle nor hides the rows after it.
+// A cancelled ctx (Stop) ends the cycle before the next row and the next
+// batch; a scan it cuts off writes nothing.
 func (s *RescanScheduler) runCycle(ctx context.Context) {
 	total := 0
 	afterID := ""
@@ -292,6 +294,15 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 		exclude = append(exclude, "ai-scanner")
 	}
 	scanReport, scanErr := s.scanEngine.ScanAll(ctx, scanArtifact, exclude...)
+	// A cancel (scheduler Stop) cuts the scan off: the scanners that did not
+	// finish report the context error, and a best-effort one would fail open
+	// to CLEAN. A shutdown is not a scanner outage and not a verdict, so
+	// write nothing: the row stays PENDING_SCAN with its attempt count, and
+	// the next cycle scans it again.
+	if ctx.Err() != nil {
+		log.Info().Str("artifact", art.ID).Msg("rescan scheduler: cancelled during scan, leaving the row pending")
+		return
+	}
 	if scanErr != nil {
 		log.Error().Err(scanErr).Str("artifact", art.ID).Msg("rescan scheduler: scan error, preserving current status")
 		s.auditFirstFailure(ctx, art, scanner.EngineScannerName, scanErr)
