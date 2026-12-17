@@ -76,7 +76,7 @@ RUN CGO_ENABLED=1 GOOS=linux go build \
 FROM aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS trivy
 
 # Stage 3: Runtime image
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 
 # The base tag is pinned by digest for reproducibility (ADR-014); `apk
 # upgrade` deliberately widens the build-time surface beyond that pin (the
