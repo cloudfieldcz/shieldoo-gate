@@ -6,6 +6,6 @@
 --
 -- SQLite has no ADD COLUMN IF NOT EXISTS, and a table rebuild would fail on
 -- leftover status rows whose artifact is gone. The column is therefore added
--- by sqliteSchemaHooks (internal/config/db.go), which checks
+-- by schemaHooks (internal/config/db.go), which checks
 -- pragma_table_info first. This body is intentionally empty.
 SELECT 1;
