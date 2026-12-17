@@ -58,6 +58,11 @@ type PolicyResult struct {
 	// error, not a decision about the artifact. Callers that persist a
 	// verdict (license re-evaluation) skip such results.
 	LookupFailed bool
+
+	// LicenseMetadataMissing is set by EvaluateLicensesOnly when the license
+	// policy applied but no license metadata is stored, so Action came from
+	// the missing-metadata rule, not from evaluated licenses.
+	LicenseMetadataMissing bool
 }
 
 // SharedAction returns the project-independent action: BaseAction when set,

@@ -114,6 +114,14 @@ func TestEvaluateLicensesOnly_NoSBOM_OnSBOMErrorAllow_ReturnsAllow(t *testing.T)
 
 	result := engine.EvaluateLicensesOnly(context.Background(), "npm:unknown:1.0")
 	assert.Equal(t, policy.ActionAllow, result.Action)
+	assert.True(t, result.LicenseMetadataMissing, "the quarantine gate must know no license was evaluated")
+}
+
+func TestEvaluateLicensesOnly_StoredLicenses_MetadataMissingFalse(t *testing.T) {
+	engine, db, store := newLicenseEngine(t, []string{"GPL-3.0-only"}, nil, "")
+	seedArtifactWithLicenses(t, db, store, "npm:chalk:5.4.1", []string{"MIT"})
+
+	assert.False(t, engine.EvaluateLicensesOnly(context.Background(), "npm:chalk:5.4.1").LicenseMetadataMissing)
 }
 
 func TestEvaluateLicensesOnly_DisabledPolicy_ReturnsAllow(t *testing.T) {

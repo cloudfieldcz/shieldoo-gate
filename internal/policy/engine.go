@@ -782,6 +782,7 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		if r.Action == "" {
 			r.Action = ActionAllow
 		}
+		r.LicenseMetadataMissing = true
 		return r
 	}
 

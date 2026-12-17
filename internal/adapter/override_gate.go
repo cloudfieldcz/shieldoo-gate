@@ -19,7 +19,8 @@ import (
 // (ADR-023). It must run on every serve path that reads artifact_status.
 //   - A hard quarantine blocks every project.
 //   - A soft license quarantine is re-evaluated against the requesting
-//     project's own license policy and overrides.
+//     project's own license policy and overrides; without stored license
+//     metadata it blocks unless the project holds an ALLOW override.
 //   - Any other soft quarantine, and a PENDING_SCAN row written because a
 //     required scanner was unavailable, blocks unless the project holds an
 //     active ALLOW override (a DENY override wins).
@@ -53,8 +54,12 @@ func QuarantineBlocks(ctx context.Context, db *config.GateDB, eng *policy.Engine
 	}
 	if !ok {
 		if model.IsLicenseQuarantine(reason) {
-			// EvaluateLicensesOnly uses the requesting project's license policy.
-			return eng.EvaluateLicensesOnly(ctx, artifactID).Action == policy.ActionBlock
+			// EvaluateLicensesOnly uses the requesting project's license
+			// policy. Without stored license metadata the project's policy
+			// cannot have evaluated the licenses the global policy blocked,
+			// so the quarantine keeps blocking (fail closed).
+			r := eng.EvaluateLicensesOnly(ctx, artifactID)
+			return r.Action == policy.ActionBlock || r.LicenseMetadataMissing
 		}
 		return true
 	}

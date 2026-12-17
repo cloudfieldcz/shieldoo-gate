@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter/pypi"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache/local"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
@@ -35,6 +37,7 @@ type sharedPyPI struct {
 type sharedPyPIOpts struct {
 	scanFn        func(context.Context, scanner.Artifact) (scanner.ScanResult, error)
 	scannerName   string // default guarddog
+	mode          policy.PolicyMode
 	required      bool
 	globalBlocked []string
 	bBlocked      *string // project B override license policy block list
@@ -57,7 +60,7 @@ func setupSharedPyPI(t *testing.T, o sharedPyPIOpts) *sharedPyPI {
 	}
 	sc := &pypiTestScanner{name: name, ecosystems: []scanner.Ecosystem{scanner.EcosystemPyPI}, scanFn: o.scanFn}
 	var opts []scanner.EngineOption
-	cfg := policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious, MinimumConfidence: 0.7}
+	cfg := policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious, MinimumConfidence: 0.7, Mode: o.mode}
 	if o.required {
 		crit := map[string]scanner.Criticality{"guarddog": scanner.CriticalityRequired}
 		opts = append(opts, scanner.WithRetry(1, time.Millisecond), scanner.WithCriticality(crit))
@@ -251,4 +254,43 @@ func TestPyPIAdapter_ScanPendingCacheHit_DenyReturns403AndAuditsReason(t *testin
 		reasons[r]++
 	}
 	assert.Equal(t, map[string]int{"scan pending (cached)": 1, "quarantined (cached)": 1}, reasons)
+}
+
+type sbomCapture struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (c *sbomCapture) Write(_ context.Context, artifactID, _ string, _ []byte, _ []string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ids = append(c.ids, artifactID)
+	return nil
+}
+
+func (c *sbomCapture) written() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ids...)
+}
+
+// TestPyPIAdapter_AllowWithWarning_PersistsSBOM pins that the
+// allow-with-warning path stores license metadata like the allow path: the
+// cache-hit license gates read it, and a soft license quarantine without it
+// blocks every project without an override.
+func TestPyPIAdapter_AllowWithWarning_PersistsSBOM(t *testing.T) {
+	w := &sbomCapture{}
+	adapter.SetSBOMWriter(w)
+	t.Cleanup(func() { adapter.SetSBOMWriter(nil) })
+	f := setupSharedPyPI(t, sharedPyPIOpts{
+		scannerName: "trivy", mode: policy.PolicyModePermissive,
+		scanFn: func(_ context.Context, _ scanner.Artifact) (scanner.ScanResult, error) {
+			return scanner.ScanResult{ScannerID: "trivy", Verdict: scanner.VerdictSuspicious, Confidence: 1,
+				Findings:    []scanner.Finding{{Severity: scanner.SeverityMedium, Description: "medium"}},
+				SBOMContent: []byte(`{"bomFormat":"CycloneDX"}`), SBOMFormat: "cyclonedx-json", Licenses: []string{"MIT"}}, nil
+		},
+	})
+	require.Equal(t, http.StatusOK, f.get(t, f.projA))
+	require.Eventually(t, func() bool { return len(w.written()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{flaggedID}, w.written())
 }
