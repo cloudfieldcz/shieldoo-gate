@@ -39,4 +39,20 @@ func TestOSVManifestScanner_ChunkLimiterFails_KeepsFinishedChunkFindings(t *test
 	assert.Equal(t, "error", out.Status, "a chunk that never ran makes the outcome partial")
 	require.Error(t, out.Error)
 	require.Len(t, out.Findings, 1, "the chunk that finished keeps its finding")
+	assert.False(t, out.FindingsComplete, "a chunk was never queried: the finding set is partial")
+}
+
+// Every chunk was queried, only a record fetch failed permanently (404): the
+// outcome is "error" but the finding set is complete.
+func TestOSVManifestScanner_HydrationOnlyFailure_FindingsComplete(t *testing.T) {
+	var calls int64
+	srv := flakyOSV(t, 1<<30, http.StatusNotFound, &calls)
+	t.Cleanup(srv.Close)
+	s := New(Config{APIURL: srv.URL, Timeout: 5 * time.Second})
+	s.retryBase = time.Millisecond
+	out, err := s.Scan(context.Background(), manifest.Manifest{SBOMBytes: []byte(pypiSBOM)})
+	require.NoError(t, err)
+	assert.Equal(t, "error", out.Status)
+	require.Len(t, out.Findings, 1)
+	assert.True(t, out.FindingsComplete, "only details are missing, not findings")
 }

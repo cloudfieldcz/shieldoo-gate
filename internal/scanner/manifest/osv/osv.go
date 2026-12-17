@@ -453,18 +453,9 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
-		// No chunk returns an error today (limiter and queryBatch errors go to
-		// firstErr). Kept as a guard: report the outage but keep what finished.
-		log.Warn().Err(err).Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
-			Int("findings_kept", len(allFindings)).Int("chunks", len(chunks)).
-			Msg("osv: scan aborted before every chunk finished; findings are partial")
-		out.Status = ctxStatus(ctx)
-		out.Error = err
-		out.Findings = allFindings
-		out.Duration = time.Since(start)
-		return out, err
-	}
+	// No goroutine returns an error: querybatch and rate-limiter failures go to
+	// firstErr so one failed chunk never cancels its siblings.
+	_ = g.Wait()
 	if err := ctx.Err(); err != nil {
 		// Cancelled or timed out mid-scan: report it as such (findings so far
 		// are kept), not as an OSV error or hydration failure.
@@ -479,7 +470,8 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		out.Duration = time.Since(start)
 		return out, nil
 	}
-	if firstErr != nil {
+	chunkFailed := firstErr != nil
+	if chunkFailed {
 		// A chunk failed (querybatch or rate limiter): the outcome is partial.
 		log.Warn().Err(firstErr).Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
 			Int("findings_kept", len(allFindings)).Int("chunks", len(chunks)).
@@ -495,6 +487,9 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 	if firstErr != nil {
 		out.Status = "error"
 		out.Error = firstErr
+		// Every chunk was queried and only record details are missing: the
+		// finding set is complete, so a finding absent now really is gone.
+		out.FindingsComplete = !chunkFailed
 	}
 	out.Findings = allFindings
 	if out.Status == "" {

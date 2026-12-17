@@ -2,8 +2,6 @@ package component
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"sort"
 	"strings"
 
@@ -79,27 +77,25 @@ func sbomPackageSet(body []byte) (map[[2]string]struct{}, error) {
 // state — counts, Active tab, resolved CVEs — and the next healthy run, diffed against
 // it, would report every one of them as new again (scan.new_critical, shdg --fail-on).
 //
-// So for every finding of the previous done run that a degraded scanner contributed to:
-//   - missing from this run, and its package@version is still in this run's SBOM (or
-//     the SBOM is byte-identical): it is copied into this run, unsuppressed, so the
-//     active ignores are re-applied to it like any other finding;
-//   - present with a lower severity (an INFO placeholder): the previous severity, CVSS
-//     and summary are kept, as the max rule would have done with the scanner up;
+// So for every finding of prev (the previous done run) that a degraded scanner
+// contributed to:
+//   - missing from this run, the degraded scanner's finding set is partial (not in
+//     result.CompleteFindings), and its package@version is still in this run's SBOM
+//     (or the SBOM is byte-identical): it is copied into this run, unsuppressed, so
+//     the active ignores are re-applied to it like any other finding. A scanner that
+//     covered every package and only lacks details (OSV records it could not fetch)
+//     vouches for its finding set: a finding it no longer reports is resolved;
+//   - present with a lower severity: the previous severity, CVSS and summary are kept,
+//     as the max rule would have done with the scanner up. This also applies when the
+//     lower severity comes from a healthy scanner: detection wins over a possibly
+//     stale score until the degraded scanner answers again;
 //   - present either way: detected_by keeps the degraded scanner, so a second outage in
 //     a row still carries it.
 //
 // Must run before applyExistingIgnores and before the findings are persisted.
-func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run *ScanRun, result *ScanResult, body []byte) {
+func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run, prev *ScanRun, result *ScanResult, body []byte) {
 	degraded, all := degradedScanners(result.ScannerStatus)
 	if !all && len(degraded) == 0 {
-		return
-	}
-	prev, err := s.store.FindPreviousSuccessfulRun(ctx, run.ComponentID, run.ID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return
-	}
-	if err != nil {
-		log.Warn().Err(err).Int64("run_id", run.ID).Msg("scan_service: carry-forward previous run lookup")
 		return
 	}
 	prevFindings, err := s.store.FindingsByRun(ctx, prev.ID)
@@ -127,9 +123,13 @@ func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run *ScanRun
 	for _, pf := range prevFindings {
 		by := ParseDetectedBy(pf.DetectedBy)
 		var lost []string
+		partial := false
 		for _, id := range by {
 			if all || degraded[id] {
 				lost = append(lost, id)
+				if all || !result.CompleteFindings[id] {
+					partial = true
+				}
 			}
 		}
 		if len(lost) == 0 {
@@ -138,9 +138,9 @@ func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run *ScanRun
 		if cur, ok := current[keyOf(pf)]; ok {
 			if severityRank(pf.Severity) > severityRank(cur.Severity) {
 				cur.Severity = pf.Severity
-				if pf.Summary != "" {
-					cur.Summary = pf.Summary
-				}
+				// Always the previous summary, even empty: a placeholder
+				// ("severity unknown: …") must never sit next to a known severity.
+				cur.Summary = pf.Summary
 				raised++
 			}
 			if pf.CVSSScore > cur.CVSSScore {
@@ -151,6 +151,9 @@ func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run *ScanRun
 			}
 			cur.DetectedBy = manifest.DetectedByJSON(unionSorted(ParseDetectedBy(cur.DetectedBy), lost))
 			continue
+		}
+		if !partial {
+			continue // the degraded scanner covered every package: really resolved
 		}
 		if !sameSBOM {
 			if _, ok := present[[2]string{strings.ToLower(pf.PackageName), pf.PackageVersion}]; !ok {

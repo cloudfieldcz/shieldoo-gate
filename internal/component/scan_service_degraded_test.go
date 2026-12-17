@@ -19,12 +19,13 @@ import (
 type statusScanner struct {
 	findings []*component.ScanFinding
 	status   map[string]string
+	complete map[string]bool
 }
 
 var _ component.ScannerInvoker = (*statusScanner)(nil)
 
 func (s *statusScanner) Scan(context.Context, *component.ScanRun, []byte) (*component.ScanResult, error) {
-	return &component.ScanResult{Findings: s.findings, ScannerStatus: s.status}, nil
+	return &component.ScanResult{Findings: s.findings, ScannerStatus: s.status, CompleteFindings: s.complete}, nil
 }
 
 func detected(cve, pkg, version, severity, detectedBy string) *component.ScanFinding {
@@ -285,4 +286,101 @@ func TestScanServiceRun_ScannerError_CarriedFindingHonoursIgnores(t *testing.T) 
 	require.Contains(t, got, "CVE-A")
 	assert.True(t, got["CVE-A"].IsSuppressed)
 	assert.Zero(t, second.CriticalCount)
+}
+
+// #426 I1: OSV queried every package and only failed to fetch some records. Its
+// finding set is complete, so a finding it no longer reports is resolved; a
+// finding it still reports at the INFO placeholder keeps its known severity.
+func TestScanServiceRun_HydrationOnlyError_MissingFindingResolves(t *testing.T) {
+	db := newTestDB(t)
+	blobs := newMemBlobStore()
+	audit := &recordingAudit{}
+	compID := newComponent(t, db, "app")
+	body := sbomWith("lodash@4.17.20", "minimist@1.2.0")
+
+	runWith(t, db, blobs, audit, compID, body, &statusScanner{status: bothOK, findings: []*component.ScanFinding{
+		detected("CVE-A", "lodash", "4.17.20", component.SeverityCritical, `["osv"]`),
+		detected("CVE-B", "minimist", "1.2.0", component.SeverityHigh, `["osv"]`),
+	}})
+	placeholder := detected("CVE-B", "minimist", "1.2.0", "INFO", `["osv"]`)
+	placeholder.Summary = "severity unknown: the OSV record could not be fetched"
+	second := runWith(t, db, blobs, audit, compID, body, &statusScanner{
+		status:   map[string]string{"osv": "error", "trivy": "ok"},
+		complete: map[string]bool{"osv": true},
+		findings: []*component.ScanFinding{placeholder},
+	})
+	got := cvesOf(t, db, second.ID)
+	assert.NotContains(t, got, "CVE-A", "a complete finding set: the withdrawn advisory is resolved, not carried")
+	require.Contains(t, got, "CVE-B")
+	assert.Equal(t, component.SeverityHigh, got["CVE-B"].Severity, "the known severity is still kept")
+	assert.Empty(t, got["CVE-B"].Summary, "the placeholder never sits next to a known severity")
+}
+
+// A carried finding is not sticky: the first healthy run that no longer reports it
+// resolves it, without a NEW alert.
+func TestScanServiceRun_RecoveryWithoutCVE_CarriedFindingResolves(t *testing.T) {
+	db := newTestDB(t)
+	blobs := newMemBlobStore()
+	audit := &recordingAudit{}
+	compID := newComponent(t, db, "app")
+	body := sbomWith("lodash@4.17.20")
+
+	runWith(t, db, blobs, audit, compID, body, &statusScanner{status: bothOK, findings: []*component.ScanFinding{
+		detected("CVE-A", "lodash", "4.17.20", component.SeverityCritical, `["osv"]`),
+	}})
+	degraded := runWith(t, db, blobs, audit, compID, body, &statusScanner{status: map[string]string{"osv": "timeout", "trivy": "ok"}})
+	require.Contains(t, cvesOf(t, db, degraded.ID), "CVE-A")
+
+	audit.entries = nil
+	healthy := runWith(t, db, blobs, audit, compID, body, &statusScanner{status: bothOK})
+	assert.Empty(t, cvesOf(t, db, healthy.ID))
+	assert.Zero(t, healthy.CriticalCount)
+	assert.Zero(t, healthy.NewCriticalCount)
+	assert.Empty(t, audit.entries)
+}
+
+// A finding both scanners reported, where the one that still reports nothing failed:
+// carried, with both scanners kept in detected_by.
+func TestScanServiceRun_MultiScannerFinding_OneFailed_Carried(t *testing.T) {
+	db := newTestDB(t)
+	blobs := newMemBlobStore()
+	audit := &recordingAudit{}
+	compID := newComponent(t, db, "app")
+	body := sbomWith("lodash@4.17.20")
+
+	runWith(t, db, blobs, audit, compID, body, &statusScanner{status: bothOK, findings: []*component.ScanFinding{
+		detected("CVE-A", "lodash", "4.17.20", component.SeverityCritical, `["osv","trivy"]`),
+	}})
+	second := runWith(t, db, blobs, audit, compID, body, &statusScanner{status: map[string]string{"osv": "ok", "trivy": "error"}})
+	got := cvesOf(t, db, second.ID)
+	require.Contains(t, got, "CVE-A", "trivy failed: its share of the finding is not resolved")
+	assert.Equal(t, `["osv","trivy"]`, got["CVE-A"].DetectedBy)
+}
+
+// The healthy scanner reports the finding at a real, lower severity while the scanner
+// that scored it higher is down. Decision (documented): keep the higher severity until
+// the degraded scanner answers again, as the max rule would with it up.
+func TestScanServiceRun_HealthyScannerLowerSeverity_KeepsHigherWhileDegraded(t *testing.T) {
+	db := newTestDB(t)
+	blobs := newMemBlobStore()
+	audit := &recordingAudit{}
+	compID := newComponent(t, db, "app")
+	body := sbomWith("lodash@4.17.20")
+
+	prev := detected("CVE-A", "lodash", "4.17.20", component.SeverityCritical, `["osv","trivy"]`)
+	prev.Summary = "osv summary"
+	runWith(t, db, blobs, audit, compID, body, &statusScanner{status: bothOK, findings: []*component.ScanFinding{prev}})
+	cur := detected("CVE-A", "lodash", "4.17.20", component.SeverityHigh, `["trivy"]`)
+	cur.Summary = "trivy summary"
+	second := runWith(t, db, blobs, audit, compID, body, &statusScanner{
+		status:   map[string]string{"osv": "error", "trivy": "ok"},
+		findings: []*component.ScanFinding{cur},
+	})
+	got := cvesOf(t, db, second.ID)
+	require.Contains(t, got, "CVE-A")
+	assert.Equal(t, component.SeverityCritical, got["CVE-A"].Severity)
+	assert.Equal(t, "osv summary", got["CVE-A"].Summary)
+	assert.Equal(t, `["osv","trivy"]`, got["CVE-A"].DetectedBy)
+	assert.Equal(t, int64(1), second.CriticalCount)
+	assert.Zero(t, second.HighCount)
 }
