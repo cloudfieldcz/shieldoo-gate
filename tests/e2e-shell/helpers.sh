@@ -399,6 +399,36 @@ e2e_artifact_field() {
     api_jq "/api/v1/artifacts/$(e2e_urlencode "$1")" "$2" 2>/dev/null || true
 }
 
+# e2e_artifact_id_by_name ecosystem name_regex — id of the first cached
+# artifact of this (possibly namespaced) ecosystem whose name matches.
+e2e_artifact_id_by_name() {
+    api_jq "/api/v1/artifacts?ecosystem=$1&per_page=200" \
+        "[.data[] | select(.name | test(\"$2\"))][0].id // empty" 2>/dev/null || true
+}
+
+# e2e_assert_scanned_by label artifact_id scanner... — the artifact has stored
+# scanner results (the adapter-injected extra-licenses row does not count),
+# and one from every named scanner. An artifact row alone does not prove that
+# any scanner ran.
+e2e_assert_scanned_by() {
+    local label="$1" id="$2" names real s
+    shift 2
+    if [ -z "$id" ]; then
+        log_fail "${label}: no artifact id to check scanner results for"
+        return
+    fi
+    names=$(e2e_artifact_field "$id" '[.scan_results[]?.scanner_name] | unique | join(",")')
+    real=$(e2e_artifact_field "$id" '[.scan_results[]? | select(.scanner_name != "extra-licenses")] | length')
+    assert_gte "${label}: ${id} has scanner results (extra-licenses excluded)" 1 "${real:-0}"
+    for s in "$@"; do
+        if printf ',%s,' "$names" | grep -q ",${s},"; then
+            log_pass "${label}: ${id} scanned by ${s}"
+        else
+            log_fail "${label}: ${id} has no ${s} result (scanners: ${names:-none})"
+        fi
+    done
+}
+
 # e2e_audit_count event_type artifact_id [project_id] — number of audit rows.
 # Reads the DB in PostgreSQL passes; otherwise the newest 200 rows of the
 # audit API with this event type. Waits for the debounced audit writer.

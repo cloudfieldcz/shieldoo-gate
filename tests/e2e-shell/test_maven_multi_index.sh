@@ -56,6 +56,12 @@ test_maven_multi_index() {
         1 \
         "$private_count"
 
+    # MV2b — the private artifact went through the scanners of the base maven
+    # ecosystem, not only the adapter's extra-licenses row.
+    e2e_assert_scanned_by "MV2b" \
+        "$(e2e_artifact_id_by_name maven__private 'com.mycompany:lib')" \
+        builtin-typosquat
+
     # -----------------------------------------------------------------------
     # MV3 — Scoped-miss: com.mycompany:ghost claimed, absent → 404 + BLOCKED audit
     # -----------------------------------------------------------------------

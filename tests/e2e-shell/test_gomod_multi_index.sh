@@ -56,6 +56,12 @@ test_gomod_multi_index() {
         1 \
         "$private_count"
 
+    # M2b — the private module went through the scanners of the base go
+    # ecosystem, not just into the cache.
+    e2e_assert_scanned_by "M2b" \
+        "$(e2e_artifact_id_by_name go__private 'mycompany/lib')" \
+        builtin-typosquat
+
     # -----------------------------------------------------------------------
     # M3 — Scoped-miss: github.com/mycompany/ghost claimed, absent → 404 + audit
     # -----------------------------------------------------------------------

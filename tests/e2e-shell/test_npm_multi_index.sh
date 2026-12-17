@@ -66,6 +66,12 @@ test_npm_multi_index() {
         1 \
         "$private_count"
 
+    # N2d — the private artifact went through the scanners of the base npm
+    # ecosystem (same set as a public npm package), not just into the cache.
+    e2e_assert_scanned_by "N2d" \
+        "$(e2e_artifact_id_by_name npm__private mycompany-npm-lib)" \
+        guarddog builtin-threat-feed builtin-typosquat
+
     # -----------------------------------------------------------------------
     # N3 — Scoped-miss: mycompany-ghost claimed by mycompany-*, absent → 404 + audit
     # -----------------------------------------------------------------------

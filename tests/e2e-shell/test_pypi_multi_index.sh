@@ -135,6 +135,12 @@ test_pypi_multi_index() {
         1 \
         "$private_count"
 
+    # S2d — the private artifact went through the scanners of the base pypi
+    # ecosystem (same set as a public pypi package), not just into the cache.
+    e2e_assert_scanned_by "S2d" \
+        "$(e2e_artifact_id_by_name pypi__private mycompany-lib)" \
+        guarddog builtin-threat-feed builtin-typosquat pth-inspector
+
     # S2c diagnostics: the gate persists the artifact row SYNCHRONOUSLY before
     # serving (persistArtifact → http.ServeFile), so when S2b returned 200 the row
     # must already exist. If assert_gte above failed, this is NOT a timing race —

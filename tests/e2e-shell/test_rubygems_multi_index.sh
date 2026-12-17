@@ -64,6 +64,12 @@ test_rubygems_multi_index() {
         1 \
         "$private_count"
 
+    # R2a2 — the private gem went through the scanners of the base rubygems
+    # ecosystem, not just into the cache.
+    e2e_assert_scanned_by "R2a2" \
+        "$(e2e_artifact_id_by_name rubygems__private mycompany-gem)" \
+        builtin-typosquat
+
     # R2b — real `gem install` through the gate (best-effort client signal).
     if command -v gem >/dev/null 2>&1; then
         local geminstall

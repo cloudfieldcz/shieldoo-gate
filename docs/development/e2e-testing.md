@@ -527,10 +527,20 @@ Artifacts served from an extra index are stored under a **namespaced ecosystem**
 `rubygems__private`, `go__private`, `maven__private`); the default index keeps the
 bare `eco`. The gate persists the artifact row **synchronously, after the scan,
 before serving** — so once the artifact-fetch step returns 200 the row must
-already exist. **An artifact row under `eco__<index>` therefore proves the
-download→scan→policy→cache pipeline ran** (it is not a timing race). If that row is
-missing, the artifact was served without being scanned and the phase is **not
-done**. (The PyPI suite additionally emits a bypass diagnostic that distinguishes
+already exist (it is not a timing race). If that row is missing, the artifact was
+served without going through the pipeline and the phase is **not done**.
+
+An artifact row alone does **not** prove that any scanner ran: the row is written
+even when the engine selected no scanner for the artifact's ecosystem. Each suite
+therefore also asserts stored scanner results with `e2e_assert_scanned_by`
+(`helpers.sh`): at least one `scan_results` row other than the adapter's
+`extra-licenses` row, and a row from each named scanner of the base ecosystem
+(N2d, S2d, G2d, MV2b, R2a2, M2b):
+
+```bash
+e2e_assert_scanned_by "N2d" "$(e2e_artifact_id_by_name npm__private mycompany-npm-lib)" \
+    guarddog builtin-threat-feed builtin-typosquat
+``` (The PyPI suite additionally emits a bypass diagnostic that distinguishes
 "a `SERVED` audit row exists but no artifact row" — an outright bypass — from "no
 `SERVED` row either" — never reached the pipeline.)
 
