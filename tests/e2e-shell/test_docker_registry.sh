@@ -16,15 +16,20 @@ _check_docker_pull_result() {
     local desc="$1"
     local output="$2"
     local exit_code="$3"
-    local severity="$4"  # "fail" or "skip"
+    local severity="$4"  # "fail", "skip", or "clean" (a quarantine is a FAIL)
 
     if [ "$exit_code" -eq 0 ]; then
         log_pass "$desc"
         return 0
     fi
 
-    # Quarantined = scan pipeline worked correctly — this is a PASS.
+    # Quarantined = scan pipeline worked correctly — a PASS, unless the
+    # step needs a CLEAN image (moving tags can pick up new CVEs).
     if grep -qi "quarantined" <<< "$output"; then
+        if [ "$severity" = "clean" ]; then
+            log_fail "${desc} — expected CLEAN image was quarantined: ${output}"
+            return 1
+        fi
         log_pass "${desc} — image correctly quarantined by scan pipeline"
         return 0
     fi
@@ -189,10 +194,9 @@ test_docker_registry() {
         "Docker Registry: ghcr.io/jitesoft/alpine pull + scan via multi-upstream" \
         "$manifest_output" "$manifest_exit" "skip" || true
 
-    # ghcr.io/jitesoft/alpine:latest carries CRITICAL OS CVEs (Trivy), so
-    # every policy mode quarantines it: a quarantine is the expected outcome
-    # above. The cached-manifest checks and the push tests below use the
-    # distroless image, which scans CLEAN.
+    # ghcr.io/jitesoft/alpine:latest usually carries CRITICAL OS CVEs, so a
+    # quarantine above is tolerated. The cached-manifest checks and the push
+    # tests below need a CLEAN image: a distroless quarantine is a FAIL.
 
     # Pull gcr.io/distroless/static (~2MB) — proves multi-upstream routing
     log_info "Docker Registry: pulling gcr.io/distroless/static (multi-upstream routing test)..."
@@ -200,7 +204,7 @@ test_docker_registry() {
     manifest_output=$(_timed_crane manifest "${E2E_DOCKER_REGISTRY_HOST}/gcr.io/distroless/static:latest" --insecure 2>&1) || manifest_exit=$?
     _check_docker_pull_result \
         "Docker Registry: gcr.io/distroless/static via multi-upstream routing" \
-        "$manifest_output" "$manifest_exit" "skip" || true
+        "$manifest_output" "$manifest_exit" "clean" || true
 
     # Cached manifest of a CLEAN image (instant — already cached).
     if [ "$manifest_exit" -eq 0 ]; then
@@ -224,6 +228,8 @@ test_docker_registry() {
         blocked_events=$(api_jq "/api/v1/audit?per_page=200" \
             '[.data[] | select(.event_type == "BLOCKED")] | length' 2>/dev/null || echo "0")
         assert_gte "Docker Registry: at least 2 BLOCKED audit entries" 2 "$blocked_events"
+    elif grep -qi "quarantined" <<< "$manifest_output"; then
+        log_fail "Docker Registry: cached manifest tests not run (expected CLEAN distroless was quarantined)"
     else
         log_skip "Docker Registry: skipping cached manifest tests (distroless pull did not complete)"
     fi
@@ -244,12 +250,12 @@ test_docker_registry() {
         else
             _check_docker_pull_result \
                 "Docker Registry: pull-back of pushed image" \
-                "$manifest_output" "$?" "skip" || true
+                "$manifest_output" "$?" "clean" || true
         fi
     else
         _check_docker_pull_result \
             "Docker Registry: push to internal namespace" \
-            "$push_output" "$?" "skip" || true
+            "$push_output" "$?" "clean" || true
     fi
 
     # Push to upstream namespace must be rejected (instant — no scan)

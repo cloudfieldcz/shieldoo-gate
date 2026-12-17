@@ -145,18 +145,19 @@ What it asserts:
 - The PAT flow runs here, because the `/api/v1/api-keys` routes exist only when OIDC
   auth and `proxy_auth` are both on. The stack enables `proxy_auth` with a test-only
   global token. An operator session mints a PAT (CSRF header required).
-  - The PAT defaults to `proxy:fetch`, is stored as a hash, and fetches through the
+  - The PAT defaults to `proxy:fetch`, is stored as its SHA-256 hash, and fetches through the
     PyPI proxy (200).
   - As a Bearer token it gets 403 on an admin read and on key creation.
   - Revoke returns 204. The revoked PAT then gets 401 on the proxy and the admin API.
   - The global token writes exactly one `super_token_used` audit row on the Basic proxy
     path and one on the Bearer admin path. PAT and session use write none.
 - The PAT check fetches `pypi.org/simple/six/`, so the run needs outbound internet.
+  Each call has a 5s timeout, and the session is refreshed around the fetch.
 
 Run it with `make test-e2e-oidc` (or `SKIP_BUILD=1 tests/e2e-shell/oidc/run_oidc.sh`
 to reuse the `shieldoo-gate:e2e-oidc` image). It uses its own compose project
 `shieldoo-e2e-oidc`, publishes no host ports and can run next to the main
-`shieldoo-e2e` stack. Teardown (`down -v`) always runs. Runtime is about 2 minutes
+`shieldoo-e2e` stack. Teardown (`down -v`) always runs. Runtime is 2-3 minutes
 with a cached image (about 1 minute of timed checks), plus the gate build when the
 tree has changed. It is not part of `run_all.sh` or `make test-e2e-containerized`.
 
@@ -356,7 +357,7 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 | **`npm_multi_index`** | both | **Multi-upstream npm — see §5.** |
 | `nuget` | both | `dotnet restore` through the proxy (self-skips without `dotnet`). |
 | **`nuget_multi_index`** | both | **Multi-upstream NuGet — see §5.** |
-| `docker` / `docker_registry` | both | OCI pull/push via `crane`, multi-registry, allowlist 403s, tag listing (`GET /v2/{name}/tags/list` upstream + internal, `?n=` paging, gate-relative `Link`), tag API, sync, scan pipeline. `docker_registry` expects `jitesoft/alpine:latest` to be quarantined (CRITICAL OS CVEs). The cached-manifest and push checks use the clean `distroless/static`. |
+| `docker` / `docker_registry` | both | OCI pull/push via `crane`, multi-registry, allowlist 403s, tag listing (`GET /v2/{name}/tags/list` upstream + internal, `?n=` paging, gate-relative `Link`), tag API, sync, scan pipeline. `docker_registry` tolerates a quarantine of `jitesoft/alpine:latest` (usually CRITICAL OS CVEs). The cached-manifest and push checks need a CLEAN `distroless/static`; a quarantine there is a FAIL. |
 | `docker_push_durable` | container | Push durability + quarantine-gating (needs a durable backend pass). |
 | `maven` | both | `mvn`/coordinate fetch through the proxy. Per-file IDs (#411): fetches `slf4j-api-2.0.13.jar`, then `slf4j-api-2.0.13-sources.jar`, then both again; the sources bytes must differ from the cached main jar, each second fetch must match its first, and each file must have its own artifact row (`maven:org.slf4j:slf4j-api:2.0.13:<filename>`). |
 | **`maven_multi_index`** | both | **Multi-upstream Maven — see §5.** |
@@ -368,7 +369,7 @@ marked **(both)** run in `run_all.sh` and `run.sh`; **(container)** run only in
 | `version_diff` | both | AI-driven cross-version diff scanner wiring (LLM step gated on creds). |
 | `ai_scanner` | host | Dedicated AI-scanner surface (health gating + malicious `.pth`); host-only — see §3.3. |
 | `vuln_scan_negative` / `vuln_scan_lifecycle` | both | Push-from-CI SBOM endpoint guards + lifecycle (self-skip without proxy auth). |
-| `proxy_auth` / `admin_auth` / `policy_tiers` / `reputation` / `integrity` / `projects` / `sbom` / `license_*` | container | Their respective features (most self-skip without auth/Postgres/strict-projects). `proxy_auth` asserts that `POST /api/v1/api-keys` returns 404 without OIDC; the PAT flow runs in §1.5. |
+| `proxy_auth` / `admin_auth` / `policy_tiers` / `reputation` / `integrity` / `projects` / `sbom` / `license_*` | container | Their respective features (most self-skip without auth/Postgres/strict-projects). `proxy_auth` asserts that `POST /api/v1/api-keys` returns chi's plain 404, because no main pass enables OIDC. Any other status is a FAIL. The PAT flow runs in §1.5. |
 | `typosquat` | container | Pre-scan blocks for all 7 ecosystems; synthetic rows; per-project release for `ci-bot` passes `ci-bot` and leaves a second project (`e2e-typo-other`) blocked. |
 | `license_per_project` | container | Self-provisioned projects A/B with a BSD-3-Clause block: BLOCKED_LICENSE listing, release without project → 400, A's override serves A only, revoke blocks A again (hard assertion — no global allow can shadow it). Strict projects + auth. |
 | `per_project_overrides` | container | Two-project ALLOW/DENY for PyPI and Docker, incl. Docker HEAD after another project cached the image. A typosquat name that the pre-scan does not block fails the suite (the scanner is on in `config.e2e.yaml`). Auth passes. |

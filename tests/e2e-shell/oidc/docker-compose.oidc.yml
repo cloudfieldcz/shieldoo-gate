@@ -8,6 +8,9 @@
 
 name: shieldoo-e2e-oidc
 
+# TEST-ONLY proxy_auth global token, shared by the gate and the client.
+x-proxy-token: &proxy_token "e2e-oidc-global-token"
+
 services:
   idp:
     # Mock OIDC provider: non-interactive login (authorize redirects straight back
@@ -29,7 +32,7 @@ services:
     platform: ${SGW_PLATFORM:-}
     environment:
       SGW_OIDC_CLIENT_SECRET: "e2e-oidc-secret"
-      SGW_PROXY_TOKEN: "e2e-oidc-global-token"
+      SGW_PROXY_TOKEN: *proxy_token
     volumes:
       - ./config.oidc.yaml:/etc/shieldoo-gate/config.yaml:ro
       - gate-data:/var/lib/shieldoo-gate
@@ -46,7 +49,7 @@ services:
     # in the gate's (shared) data volume. Same pinned alpine as the gate runtime.
     image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     environment:
-      SGW_PROXY_TOKEN: "e2e-oidc-global-token"
+      SGW_PROXY_TOKEN: *proxy_token
     command: ["sh", "-c", "apk add --no-cache bash curl jq sqlite >/dev/null && touch /ready && exec sleep infinity"]
     healthcheck:
       test: ["CMD", "test", "-f", "/ready"]

@@ -99,7 +99,7 @@ test-ui-proxy:
 	bash tests/ui-e2e/run-proxy.sh --db postgres
 
 # Opt-in: OIDC admin session keep-alive (idle TTL) + absolute max lifetime (ADR-024).
-# Own compose project shieldoo-e2e-oidc, no host ports; ~2 min with a cached image.
+# Own compose project shieldoo-e2e-oidc, no host ports; 2-3 min with a cached image.
 test-e2e-oidc:
 	./tests/e2e-shell/oidc/run_oidc.sh
 

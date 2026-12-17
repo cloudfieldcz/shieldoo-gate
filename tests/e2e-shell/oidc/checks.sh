@@ -177,7 +177,8 @@ check_eq "old cookie after logout -> 401 (userinfo)" "401" "$(api "$SID3" "$GATE
 
 # ---------------------------------------------------------------------------
 section "4. PATs minted by an operator session (proxy_auth + OIDC)"
-code() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
+# --max-time: a slow pypi.org must not eat the 10s idle TTL of the session below.
+code() { curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$@"; }
 super_count() { sql "SELECT COUNT(*) FROM audit_log WHERE event_type = 'super_token_used';"; }
 SID4=$(login s4)
 SU_PRE=$(super_count)
@@ -193,15 +194,20 @@ PAT=$(echo "$PAT_RESP" | sed '$d' | jq -r '.token // empty' 2>/dev/null)
 PAT_ID=$(echo "$PAT_RESP" | sed '$d' | jq -r '.id // empty' 2>/dev/null)
 check_eq "new PAT defaults to proxy:fetch and records the owner" "proxy:fetch|oidc-admin@e2e.test" \
     "$(echo "$PAT_RESP" | sed '$d' | jq -r '(.scopes | join(",")) + "|" + .owner_email' 2>/dev/null)"
-check_eq "PAT row stores a hash, not the plaintext" "0" \
+if [ -n "$PAT" ]; then pass "create response carries the PAT"; else fail "create response carries the PAT"; fi
+PAT_SHA=$(printf %s "$PAT" | sha256sum | cut -d' ' -f1)
+check_eq "PAT row stores sha256(PAT)" "1" \
+    "$(sql "SELECT COUNT(*) FROM api_keys WHERE id = ${PAT_ID:-0} AND key_hash = '$PAT_SHA';")"
+check_eq "PAT row does not store the plaintext" "0" \
     "$(sql "SELECT COUNT(*) FROM api_keys WHERE key_hash = '$PAT';")"
+check_eq "refresh the operator session before the upstream fetch -> 200" "200" "$(refresh "$SID4")"
 check_eq "PAT on the PyPI proxy -> 200" "200" "$(code -u "e2e:$PAT" "$PROXY")"
 check_eq "proxy:fetch PAT as Bearer on an admin read -> 403" "403" \
     "$(code -H "Authorization: Bearer $PAT" "$ADMIN_READ")"
 check_eq "proxy:fetch PAT cannot mint keys -> 403" "403" \
     "$(code -X POST -H "Authorization: Bearer $PAT" -H 'Content-Type: application/json' \
         -d '{"name":"e2e-escalate"}' "$GATE/api/v1/api-keys")"
-# The proxy fetches above can eat into the 10s idle TTL: slide it before the revoke.
+# Slide the 10s idle TTL again after the upstream fetch.
 check_eq "refresh the operator session before the revoke -> 200" "200" "$(refresh "$SID4")"
 check_eq "PAT is listed for the operator" "1" \
     "$(curl -sS -H "Cookie: shieldoo_session=$SID4" "$GATE/api/v1/api-keys" \
