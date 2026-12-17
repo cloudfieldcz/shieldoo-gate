@@ -23,6 +23,13 @@ type dataMigration struct {
 	fn   func(context.Context, *sqlx.DB) error
 }
 
+// dataMigrations is the ordered list of Go-level data migrations.
+//
+// NEVER remove or rename an entry once it has shipped in any build.
+// checkNoNewerDataMigrations refuses a database that holds a data_migrations
+// name this binary does not know, so dropping or renaming a name would stop
+// every database that already ran it from starting. To retire a migration,
+// move its name to retiredDataMigrations instead.
 var dataMigrations = []dataMigration{
 	{name: "024_pypi_canonical_names", fn: migratePyPICanonicalNames},
 	{name: "025_override_canonical_names", fn: migrateOverrideCanonicalNames},
@@ -37,6 +44,16 @@ var dataMigrations = []dataMigration{
 	// 051 must stay after 050: it shares its rewrite helpers and leaves the
 	// internal ("_push_"/"_internal_") names to it.
 	{name: "051_docker_upstream_artifact_ids", fn: migrateDockerUpstreamArtifactIDs},
+}
+
+// retiredDataMigrations lists data_migrations names that an earlier build
+// wrote but this binary no longer runs (removed or renamed migrations).
+// checkNoNewerDataMigrations accepts them. Names are never removed from this
+// list either.
+var retiredDataMigrations = []string{
+	// Renamed to 046_cve_ignore_expiry_utc before release; only development
+	// databases built from that commit hold it.
+	"026_cve_ignore_expiry_utc",
 }
 
 // DockerManifestBackfillMigration is the data_migrations name of the Docker
@@ -56,6 +73,9 @@ func checkNoNewerDataMigrations(db *sqlx.DB) error {
 	known := map[string]bool{DockerManifestBackfillMigration: true}
 	for _, m := range dataMigrations {
 		known[m.name] = true
+	}
+	for _, name := range retiredDataMigrations {
+		known[name] = true
 	}
 	var applied []string
 	if err := db.Select(&applied, `SELECT name FROM data_migrations ORDER BY name`); err != nil {

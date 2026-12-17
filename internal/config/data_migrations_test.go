@@ -150,3 +150,18 @@ func TestRunDataMigrations_KnownAppliedMigrations_Starts(t *testing.T) {
 
 	require.NoError(t, runDataMigrations(db.DB))
 }
+
+// TestRunDataMigrations_RetiredAppliedMigration_Starts: a name in
+// retiredDataMigrations was written by an earlier build and is no longer in
+// dataMigrations; a database that ran it must still start.
+func TestRunDataMigrations_RetiredAppliedMigration_Starts(t *testing.T) {
+	db, err := InitDB(SQLiteMemoryConfig())
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.Exec(db.Rebind(`INSERT INTO data_migrations (name, applied_at) VALUES (?, ?)`),
+		"026_cve_ignore_expiry_utc", time.Now().UTC())
+	require.NoError(t, err)
+
+	require.NoError(t, runDataMigrations(db.DB))
+}
