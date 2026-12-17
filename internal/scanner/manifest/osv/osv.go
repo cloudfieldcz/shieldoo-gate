@@ -17,6 +17,8 @@ import (
 
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/manifest"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
@@ -26,6 +28,18 @@ import (
 // rate limiter still throttles overall, but chunk-level fan-out converts the
 // sequential O(N_chunks) latency to ~O(N_chunks / chunkConcurrency).
 const chunkConcurrency = 4
+
+// osPackagesSkippedTotal counts OS packages the scanner could not query
+// because no distribution release was derivable from the SBOM. OSV only
+// matches release-qualified OS ecosystems, so querying the bare ecosystem
+// would silently return nothing; the skip is made visible here instead.
+var osPackagesSkippedTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "shieldoo_gate_osv_os_packages_skipped_total",
+		Help: "OS packages not queried on OSV because the SBOM carries no usable distribution release, by base ecosystem.",
+	},
+	[]string{"ecosystem"},
+)
 
 // OSVManifestScanner queries the OSV /v1/querybatch endpoint for vulnerabilities.
 type OSVManifestScanner struct {
@@ -195,15 +209,24 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 
 	queries := make([]batchQuery, 0, len(components))
 	indexToComp := make([]manifest.CycloneDXComponent, 0, len(components))
+	skippedOS := map[string]int{}
 	for _, c := range components {
-		if c.Ecosystem == "" {
+		if c.OSVEcosystem == "" {
+			if manifest.IsOSEcosystem(c.Ecosystem) {
+				skippedOS[c.Ecosystem]++
+			}
 			continue
 		}
 		queries = append(queries, batchQuery{
-			Package: batchPackage{Name: c.Name, Ecosystem: c.Ecosystem},
+			Package: batchPackage{Name: c.OSVName, Ecosystem: c.OSVEcosystem},
 			Version: c.Version,
 		})
 		indexToComp = append(indexToComp, c)
+	}
+	for eco, n := range skippedOS {
+		osPackagesSkippedTotal.WithLabelValues(eco).Add(float64(n))
+		log.Debug().Str("ecosystem", eco).Int("packages", n).
+			Msg("osv: skipping OS packages without a distribution release in the SBOM (no distro purl qualifier or operating-system component)")
 	}
 	if len(queries) == 0 {
 		out.Status = "ok"
@@ -266,7 +289,7 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				}
 				c := ck.comps[i]
 				for _, v := range res.Vulns {
-					detail, fixedVer := s.hydrate(gctx, v.ID, c.Name, c.Ecosystem)
+					detail, fixedVer := s.hydrate(gctx, v.ID, c.OSVName, c.OSVEcosystem)
 					severity, score := severityFromOSV(detail)
 					local = append(local, manifest.Finding{
 						CVEID:          v.ID,

@@ -96,6 +96,11 @@ func TestEcosystemFromPurl_AllSupportedEcosystems(t *testing.T) {
 		"pkg:nuget/Newtonsoft.Json@13": "NuGet",
 		"pkg:apk/alpine/musl@1.2":    "Alpine",
 		"pkg:deb/debian/curl@7":      "Debian",
+		"pkg:deb/ubuntu/curl@7":      "Ubuntu",
+		"pkg:apk/wolfi/glibc@2":      "Wolfi",
+		"pkg:apk/chainguard/glibc@2": "Chainguard",
+		"pkg:rpm/almalinux/bash@5":   "AlmaLinux",
+		"pkg:rpm/rocky/bash@5":       "Rocky Linux",
 		"pkg:rpm/redhat/openssl@1":   "RPM",
 		// Adversarial: empty / malformed inputs.
 		"":               "",
