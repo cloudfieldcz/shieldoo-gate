@@ -38,6 +38,11 @@ type Finding struct {
 	SeverityUnknown bool
 }
 
+// UnknownSeverityPrefix starts the Summary of every finding a scanner reports with
+// SeverityUnknown. Consumers that only see the persisted finding (no flag) use it
+// to recognise the placeholder.
+const UnknownSeverityPrefix = "severity unknown:"
+
 // ScanOutcome aggregates one scanner's contribution to a manifest scan.
 type ScanOutcome struct {
 	ScannerID      string
@@ -45,7 +50,13 @@ type ScanOutcome struct {
 	Findings       []Finding
 	Status         string // "ok" / "timeout" / "error"
 	Error          error
-	Duration       time.Duration
+	// FindingsComplete, on a non-"ok" outcome, asserts that the scanner
+	// still covered every package and only finding details (e.g. severity)
+	// are missing. False (the default) means the finding set may be partial.
+	// Not persisted; ScanService uses it to decide whether a finding absent
+	// from a degraded run may have been resolved.
+	FindingsComplete bool
+	Duration         time.Duration
 }
 
 // ManifestScanner is the contract implemented by per-tool integrations.
@@ -96,6 +107,7 @@ func (e *Engine) ScanAll(ctx context.Context, m Manifest) []ScanOutcome {
 					out.Status = "error"
 				}
 				out.Error = err
+				out.FindingsComplete = false // a returned error never vouches for the finding set
 			} else if out.Status == "" {
 				out.Status = "ok"
 			}

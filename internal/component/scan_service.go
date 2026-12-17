@@ -49,13 +49,17 @@ type AnomalyEvaluator interface {
 
 // ScanResult is the post-aggregation, post-suppression output of the scanner pipeline.
 type ScanResult struct {
-	Findings        []*ScanFinding
-	ScannerStatus   map[string]string
-	ComponentCount  int64
-	CriticalCount   int64
-	HighCount       int64
-	MediumCount     int64
-	LowCount        int64
+	Findings      []*ScanFinding
+	ScannerStatus map[string]string
+	// CompleteFindings names the scanners whose status is not "ok" but whose
+	// finding set is complete (only details such as severity are missing). A
+	// non-ok scanner absent from it may have missed findings. Not persisted.
+	CompleteFindings map[string]bool
+	ComponentCount   int64
+	CriticalCount    int64
+	HighCount        int64
+	MediumCount      int64
+	LowCount         int64
 }
 
 // scanServiceImpl implements ScanService.
@@ -229,6 +233,22 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 		result = &ScanResult{ScannerStatus: map[string]string{"engine": "noop"}}
 	}
 
+	// The previous done run, looked up once: the carry-forward and the delta must
+	// compare against the same predecessor. A component's first scan has none.
+	prev, prevErr := s.store.FindPreviousSuccessfulRun(ctx, run.ComponentID, run.ID)
+	if errors.Is(prevErr, sql.ErrNoRows) {
+		prev, prevErr = nil, nil
+	}
+	if prevErr != nil {
+		log.Warn().Err(prevErr).Int64("run_id", run.ID).Msg("scan_service: previous run lookup")
+	}
+
+	// A scanner that errored or timed out must not make its findings look resolved:
+	// keep the previous run's findings it contributed to (see carry_forward.go).
+	if prevErr == nil && prev != nil {
+		s.carryForwardDegraded(ctx, run, prev, result, body)
+	}
+
 	// Apply existing active ignores to the just-collected findings.
 	if err := s.applyExistingIgnores(ctx, run, result); err != nil {
 		log.Warn().Err(err).Msg("scan_service: applying ignores")
@@ -266,18 +286,10 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 	// counts as new and trips `shdg --fail-on` (#424). Only a failed lookup skips it.
 	var newCritical, newHigh int64
 	var alerts []model.AuditEntry
-	if s.deltaFunc != nil {
-		prev, prevErr := s.store.FindPreviousSuccessfulRun(ctx, run.ComponentID, run.ID)
-		if errors.Is(prevErr, sql.ErrNoRows) {
-			prev, prevErr = nil, nil
-		}
-		if prevErr != nil {
-			log.Warn().Err(prevErr).Msg("scan_service: previous run lookup")
-		} else {
-			newCritical, newHigh, alerts, err = s.deltaFunc(ctx, run, prev, result.Findings)
-			if err != nil {
-				log.Warn().Err(err).Msg("scan_service: delta compute")
-			}
+	if s.deltaFunc != nil && prevErr == nil {
+		newCritical, newHigh, alerts, err = s.deltaFunc(ctx, run, prev, result.Findings)
+		if err != nil {
+			log.Warn().Err(err).Msg("scan_service: delta compute")
 		}
 	}
 
