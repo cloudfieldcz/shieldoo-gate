@@ -38,8 +38,18 @@ func runNullReasonStatusTest(t *testing.T, db *config.GateDB) {
 	assert.True(t, adapter.QuarantineBlocks(t.Context(), db, nil, id, st), "NULL reason is a hard quarantine")
 
 	w := httptest.NewRecorder()
-	assert.True(t, adapter.RefuseHardQuarantine(w, db, id))
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	assert.True(t, adapter.RefuseHardQuarantine(w, r, db, id))
 	assert.Equal(t, http.StatusForbidden, w.Code, "cache-miss path refuses with 403, not 503")
+
+	w = httptest.NewRecorder()
+	adapter.RefuseCachedHit(w, r, db, nil, id, st)
+	assert.Equal(t, http.StatusForbidden, w.Code, "cache-hit path refuses with 403, not 503")
+
+	var reasons []string
+	require.NoError(t, db.Select(&reasons, `SELECT reason FROM audit_log WHERE event_type = ? AND artifact_id = ? ORDER BY id`,
+		string(model.EventBlocked), id))
+	assert.Equal(t, []string{adapter.UncachedRefusalHardQuarantine, adapter.CachedRefusalQuarantined}, reasons)
 }
 
 func TestGetArtifactStatus_NullReason_ReturnsHardQuarantine(t *testing.T) {

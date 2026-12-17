@@ -571,7 +571,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	// named in the row's upstream URL. Soft legacy verdicts are ignored; each
 	// file has its own verdict now.
 	legacyGAV := model.MavenID{Ecosystem: eco, GroupID: parsed.groupID, ArtifactID: parsed.artifactID, Version: parsed.version}.GAVID()
-	if adapter.RefuseHardQuarantine(w, a.db, legacyGAV) {
+	if adapter.RefuseHardQuarantine(w, r, a.db, legacyGAV) {
 		return
 	}
 
@@ -664,7 +664,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	}
 
 	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
-	if adapter.RefuseHardQuarantine(w, a.db, artifactID) {
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 

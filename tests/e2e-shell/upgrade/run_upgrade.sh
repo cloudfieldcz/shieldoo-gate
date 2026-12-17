@@ -66,7 +66,6 @@ case "$BACKENDS" in
 esac
 
 PASS=0
-KNOWN=0
 FAIL=0
 FAILED=()
 BACKEND=""
@@ -164,7 +163,9 @@ project_override() {
 # outcome label url -> gate_block | passed_<code> | error_<code>
 # gate_block: 403/410 with a gate error body. passed_*: the gate let the
 # request through (2xx/3xx, or an upstream 404/401/410, or the gate's 502
-# "upstream fetch failed" after its checks).
+# "upstream fetch failed" after its checks). A gate 401 {"error":"unauthorized"}
+# rejected the proxy credential before any policy check: error_401, a failure
+# (same rule as e2e_gate_outcome in tests/e2e-shell/helpers.sh).
 outcome() {
     local body code
     body="${WORK}/body"
@@ -174,6 +175,8 @@ outcome() {
     if { [ "$code" = "403" ] || [ "$code" = "410" ]; } && \
         jq -e '.error == "blocked" or .error == "quarantined" or .error == "integrity_violation" or .error == "blocked by license policy"' <"$body" >/dev/null 2>&1; then
         echo gate_block
+    elif [ "$code" = "401" ] && jq -e '.error == "unauthorized"' <"$body" >/dev/null 2>&1; then
+        echo error_401
     elif [[ "$code" =~ ^(2..|3..|401|404|410|502)$ ]]; then
         echo "passed_${code}"
     else
@@ -189,16 +192,6 @@ expect_pass() { # desc label url [curl args...]
     local d="$1"; shift
     local o; o=$(outcome "$@")
     case "$o" in passed_*) pass "$d ($o)" ;; *) fail "$d: expected the gate to pass, got $o" ;; esac
-}
-# expect_block_known desc label url defect — a gate block is correct; a 503
-# is a recorded product defect (counted as KNOWN-DEFECT, not as a failure).
-expect_block_known() {
-    local o; o=$(outcome "$2" "$3")
-    case "$o" in
-        gate_block) pass "$1 (known defect '$4' no longer reproduces)" ;;
-        error_503*) KNOWN=$((KNOWN + 1)); printf 'KNOWN-DEFECT [%s] %s: %s -> %s\n' "$BACKEND" "$1" "$4" "$o" ;;
-        *) fail "$1: expected a gate block, got $o" ;;
-    esac
 }
 fetch_ok() { # desc label url [curl args...] — real download through the gate must return 200
     local d="$1" label="$2" url="$3" code
@@ -681,10 +674,15 @@ check_behaviour() {
     assert_eq "new gate: release of a legacy Docker row refused" "409" "$(api_code POST "$rel_path" "$rel_body")"
     assert_like "new gate: ... with error legacy_docker_artifact" "*legacy_docker_artifact*" "$(cat "${WORK}/last.json" 2>/dev/null)"
     expect_block "047: GAV hard quarantine also blocks another file (-sources.jar)" alpha "$U_MAVEN_HAMCREST_SRC"
+    # #418: a NULL reason is a hard quarantine -> 403 with a BLOCKED audit
+    # row; a 503 (status read error) is a failure.
+    local isarray_blocked
+    isarray_blocked=$(q "SELECT COUNT(*) FROM audit_log WHERE event_type = 'BLOCKED' AND artifact_id = '${ID_NPM_ISARRAY}'")
     for p in alpha gamma; do
-        expect_block_known "legacy hard quarantine with a NULL reason refused for ${p} (npm isarray)" "$p" "$U_NPM_ISARRAY" \
-            "NULL artifact_status.quarantine_reason -> 503 'internal error checking artifact status' instead of 403"
+        expect_block "legacy hard quarantine with a NULL reason refused for ${p} (npm isarray)" "$p" "$U_NPM_ISARRAY"
     done
+    assert_eq "legacy NULL-reason refusals wrote a BLOCKED audit row each" "$(( ${isarray_blocked:-0} + 2 ))" \
+        "$(q "SELECT COUNT(*) FROM audit_log WHERE event_type = 'BLOCKED' AND artifact_id = '${ID_NPM_ISARRAY}'")"
     assert_eq "new gate: gamma ALLOW on the hard-quarantined maven GAV accepted" "201" \
         "$(project_override "$P_GAMMA" maven org.hamcrest:hamcrest-core allow version 1.3 'gamma allow hard')"
     expect_block "hard stays hard: gamma's ALLOW does not lift the maven quarantine" gamma "$U_MAVEN_HAMCREST"
@@ -817,7 +815,7 @@ main() {
         run_backend "$b"
     done
 
-    printf '\n=== Summary: %d passed, %d failed, %d known product defects (%d s) ===\n' "$PASS" "$FAIL" "$KNOWN" "$(( $(date +%s) - t0 ))"
+    printf '\n=== Summary: %d passed, %d failed (%d s) ===\n' "$PASS" "$FAIL" "$(( $(date +%s) - t0 ))"
     if [ "$FAIL" -gt 0 ]; then
         printf 'Failed checks:\n'
         printf '  %s\n' "${FAILED[@]}"

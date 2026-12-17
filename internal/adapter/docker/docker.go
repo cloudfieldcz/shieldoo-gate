@@ -1073,7 +1073,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 	}
 
 	// A hard quarantine blocks every project, also on a cache miss (ADR-023).
-	if adapter.RefuseHardQuarantine(w, a.db, artifactID) {
+	if adapter.RefuseHardQuarantine(w, r, a.db, artifactID) {
 		return
 	}
 
