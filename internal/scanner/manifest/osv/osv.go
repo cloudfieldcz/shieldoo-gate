@@ -426,9 +426,9 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 					severity, score := severityFromOSV(detail)
 					unknown := failed[nv.osvID]
 					if unknown {
-						detail.Summary = "severity unknown: the OSV record could not be fetched"
+						detail.Summary = SummaryRecordUnfetched
 						if cutOff {
-							detail.Summary = "severity unknown: the OSV record fetch timed out (scan cancelled or timed out)"
+							detail.Summary = SummaryRecordTimedOut
 						}
 					}
 					local = append(local, manifest.Finding{
@@ -635,6 +635,13 @@ func (s *OSVManifestScanner) fetchVuln(ctx context.Context, vulnID string) (vuln
 	}
 	return d, 0, nil
 }
+
+// Placeholder summaries of findings whose OSV record could not be fetched
+// (manifest.Finding.SeverityUnknown). Both start with manifest.UnknownSeverityPrefix.
+const (
+	SummaryRecordUnfetched = manifest.UnknownSeverityPrefix + " the OSV record could not be fetched"
+	SummaryRecordTimedOut  = manifest.UnknownSeverityPrefix + " the OSV record fetch timed out (scan cancelled or timed out)"
+)
 
 // ctxStatus maps a done scan context to the ScanOutcome status vocabulary.
 func ctxStatus(ctx context.Context) string {

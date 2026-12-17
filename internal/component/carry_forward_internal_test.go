@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/scanner/manifest/osv"
 )
 
 func TestDegradedScanners_StatusMap_ReturnsNonOKScanners(t *testing.T) {
@@ -42,4 +44,10 @@ func TestIsUnknownSeverity_Placeholder_True(t *testing.T) {
 	assert.True(t, isUnknownSeverity(&ScanFinding{Severity: "INFO", Summary: "severity unknown: the OSV record could not be fetched"}))
 	assert.False(t, isUnknownSeverity(&ScanFinding{Severity: "INFO", Summary: "informational"}))
 	assert.False(t, isUnknownSeverity(&ScanFinding{Severity: SeverityHigh, Summary: "severity unknown: x"}))
+}
+
+func TestIsUnknownSeverity_OSVPlaceholders_Recognised(t *testing.T) {
+	for _, summary := range []string{osv.SummaryRecordUnfetched, osv.SummaryRecordTimedOut} {
+		assert.True(t, isUnknownSeverity(&ScanFinding{Severity: "INFO", Summary: summary}), summary)
+	}
 }

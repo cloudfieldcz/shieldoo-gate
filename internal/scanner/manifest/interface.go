@@ -38,6 +38,11 @@ type Finding struct {
 	SeverityUnknown bool
 }
 
+// UnknownSeverityPrefix starts the Summary of every finding a scanner reports with
+// SeverityUnknown. Consumers that only see the persisted finding (no flag) use it
+// to recognise the placeholder.
+const UnknownSeverityPrefix = "severity unknown:"
+
 // ScanOutcome aggregates one scanner's contribution to a manifest scan.
 type ScanOutcome struct {
 	ScannerID      string

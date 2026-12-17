@@ -204,13 +204,10 @@ func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run, prev *S
 		Msg("scan_service: scanner degraded, previous findings carried forward instead of resolved")
 }
 
-// unknownSeverityPrefix starts the summary a manifest scanner gives a finding whose
-// severity it could not determine (manifest.Finding.SeverityUnknown, reported at INFO).
-const unknownSeverityPrefix = "severity unknown:"
-
-// isUnknownSeverity reports whether f is such a placeholder.
+// isUnknownSeverity reports whether f is a scanner's unknown-severity placeholder
+// (manifest.Finding.SeverityUnknown, persisted as INFO with a fixed summary prefix).
 func isUnknownSeverity(f *ScanFinding) bool {
-	return severityRank(f.Severity) == 0 && strings.HasPrefix(f.Summary, unknownSeverityPrefix)
+	return severityRank(f.Severity) == 0 && strings.HasPrefix(f.Summary, manifest.UnknownSeverityPrefix)
 }
 
 func unionSorted(a, b []string) []string {
