@@ -197,3 +197,27 @@ func TestParseCycloneDXComponents_DistroDerivatives_UnsupportedNotQueried(t *tes
 	assert.False(t, IsUnsupportedOSEcosystem("Alpine"))
 	assert.False(t, IsUnsupportedOSEcosystem("PyPI"))
 }
+
+// Trivy writes the OS family as the rpm purl namespace: "alma" (not
+// "almalinux") and "rocky", with distro=<family>-<version> and an
+// operating-system component named after the family.
+func TestParseCycloneDXComponents_TrivyAlmaNamespace_AlmaLinux(t *testing.T) {
+	body := []byte(`{"bomFormat":"CycloneDX","components":[
+	  {"type":"operating-system","name":"alma","version":"9.4"},
+	  {"type":"library","name":"openssl-libs","version":"1:3.0.7-24.el9","purl":"pkg:rpm/alma/openssl-libs@3.0.7-24.el9?arch=x86_64&epoch=1&distro=alma-9.4"},
+	  {"type":"library","name":"bash","version":"5.1.8-9.el9","purl":"pkg:rpm/alma/bash@5.1.8-9.el9?arch=x86_64"}
+	]}`)
+	got, err := ParseCycloneDXComponents(body)
+	require.NoError(t, err)
+	var n int
+	for _, c := range got {
+		if c.Purl == "" {
+			continue
+		}
+		n++
+		assert.Equal(t, "AlmaLinux", c.Ecosystem, c.Purl)
+		assert.Equal(t, "AlmaLinux:9", c.OSVEcosystem, c.Purl)
+	}
+	assert.Equal(t, 2, n)
+	assert.Equal(t, "AlmaLinux", EcosystemFromPurl("pkg:rpm/alma/x@1"))
+}

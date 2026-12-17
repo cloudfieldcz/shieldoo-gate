@@ -86,25 +86,53 @@ func normalizeVulnIDs(ids []string, details map[string]vulnDetail) []normalizedV
 			continue
 		}
 		if _, ok := hasAnyPrefix(id, rollupPrefixes); ok {
-			cves := upstreamCVEs(d)
-			allCovered := len(cves) > 0
-			for _, c := range cves {
-				if !covered[c] {
-					allCovered = false
-					break
-				}
-			}
-			switch {
-			case allCovered:
-				continue // the per-CVE records already report every CVE
-			case len(cves) == 1:
-				emit(id, cves[0])
-			default:
-				emit(id, id)
-			}
+			emitRollup(id, d, covered, emit)
 			continue
 		}
 		emit(id, id)
 	}
 	return out
+}
+
+// emitRollup handles a DSA/DLA/DTSA/USN roll-up. Its upstream[] lists CVE IDs
+// and the matching distro per-CVE record IDs. Every entry is classified:
+//   - "CVE-X" or "<DISTRO>-CVE-X": the CVE X;
+//   - anything else: an advisory the per-CVE records cannot stand for.
+//
+// The roll-up is dropped only when it names at least one CVE, every entry is a
+// CVE and every CVE is covered by a per-CVE record of the same query. It is
+// stored as its CVE when it names exactly one CVE and nothing else, and under
+// its own ID otherwise (a possible duplicate, never a lost advisory).
+func emitRollup(id string, d vulnDetail, covered map[string]bool, emit func(osvID, findingID string)) {
+	cves := map[string]bool{}
+	other := false
+	for _, u := range d.Upstream {
+		switch {
+		case strings.HasPrefix(u, "CVE-"):
+			cves[u] = true
+		default:
+			if p, ok := hasAnyPrefix(u, distroCVEPrefixes); ok && strings.HasPrefix(u[len(p):], "CVE-") {
+				cves[u[len(p):]] = true
+			} else {
+				other = true
+			}
+		}
+	}
+	allCovered := len(cves) > 0 && !other
+	for c := range cves {
+		if !covered[c] {
+			allCovered = false
+			break
+		}
+	}
+	switch {
+	case allCovered:
+		// the per-CVE records already report every CVE
+	case len(cves) == 1 && !other:
+		for c := range cves {
+			emit(id, c)
+		}
+	default:
+		emit(id, id)
+	}
 }

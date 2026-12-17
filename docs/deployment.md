@@ -804,6 +804,7 @@ shieldoo_gate_blocked_total{ecosystem, reason}         # counter
 shieldoo_gate_quarantined_total{ecosystem}             # counter
 shieldoo_gate_scanner_errors_total{scanner, kind}      # counter (kind: retryable|terminal|overload|throttled)
 shieldoo_gate_osv_os_packages_skipped_total{ecosystem, reason} # counter: OS packages not queried on OSV (reason: no_release|unsupported_distro)
+shieldoo_gate_osv_hydration_failures_total             # counter: OSV records not fetched after retries (finding severity unknown, run marked osv: error)
 ```
 
 ### Threat feed health

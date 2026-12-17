@@ -169,7 +169,7 @@ func EcosystemFromPurl(purl string) string {
 		return "DEB"
 	case "rpm":
 		switch ns {
-		case "almalinux":
+		case "almalinux", "alma": // syft writes almalinux, Trivy its OS family "alma"
 			return "AlmaLinux"
 		case "rocky":
 			return "Rocky Linux"

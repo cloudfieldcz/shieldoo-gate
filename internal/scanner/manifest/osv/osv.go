@@ -29,10 +29,28 @@ import (
 // sequential O(N_chunks) latency to ~O(N_chunks / chunkConcurrency).
 const chunkConcurrency = 4
 
-// hydrateConcurrency caps parallel /v1/vulns/{id} fetches within one chunk.
-// OS packages routinely match tens of advisories each, so an image SBOM can
-// need hundreds of hydrations on a cold cache.
+// hydrateConcurrency caps parallel /v1/vulns/{id} fetches per scanner,
+// across chunks and concurrent scans. OS packages routinely match tens of
+// advisories each, so an image SBOM can need hundreds of hydrations on a
+// cold cache.
 const hydrateConcurrency = 8
+
+// hydrateMaxAttempts bounds the fetches of one /v1/vulns/{id} record. 429,
+// 5xx and transport errors are retried with exponential backoff (honouring
+// Retry-After up to hydrateMaxBackoff).
+const (
+	hydrateMaxAttempts = 4
+	hydrateRetryBase   = 250 * time.Millisecond
+	hydrateMaxBackoff  = 5 * time.Second
+)
+
+// hydrationFailuresTotal counts OSV records that could not be fetched after
+// retries. Their findings carry severity INFO (unknown) and the scanner run
+// is marked error, so the gap is visible in scanner_status.
+var hydrationFailuresTotal = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "shieldoo_gate_osv_hydration_failures_total",
+	Help: "OSV vulnerability records that could not be fetched after retries (finding severity unknown).",
+})
 
 // maxCacheEntries bounds the hydration cache. When a write finds the cache
 // full, expired entries are pruned; if it is still full, it is reset.
@@ -70,6 +88,10 @@ type OSVManifestScanner struct {
 	cacheTTL  time.Duration
 	// maxEntries bounds cache; maxCacheEntries outside tests.
 	maxEntries int
+	// hydrateSem bounds concurrent /v1/vulns/{id} fetches per scanner.
+	hydrateSem chan struct{}
+	// retryBase is the first hydration backoff; hydrateRetryBase outside tests.
+	retryBase time.Duration
 }
 
 // cacheEntry holds a hydrated /v1/vulns/{id} response for cacheTTL.
@@ -124,6 +146,8 @@ func New(cfg Config) *OSVManifestScanner {
 		cacheTTL:  cfg.CacheTTL,
 
 		maxEntries: maxCacheEntries,
+		hydrateSem: make(chan struct{}, hydrateConcurrency),
+		retryBase:  hydrateRetryBase,
 	}
 }
 
@@ -295,6 +319,9 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		// to maximise findings (fail-open semantics).
 		firstErrMu sync.Mutex
 		firstErr   error
+		// hydrateFailed counts records that stayed unfetched after retries.
+		hydrateFailedMu sync.Mutex
+		hydrateFailed   int
 	)
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -328,20 +355,32 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				}
 			}
 			details := make(map[string]vulnDetail, len(ids))
-			var detailsMu sync.Mutex
-			hg, hctx := errgroup.WithContext(gctx)
-			hg.SetLimit(hydrateConcurrency)
+			failed := map[string]bool{}
+			var (
+				detailsMu sync.Mutex
+				hwg       sync.WaitGroup
+			)
 			for _, id := range ids {
 				id := id
-				hg.Go(func() error {
-					d := s.hydrateDetail(hctx, id)
+				hwg.Add(1)
+				go func() {
+					defer hwg.Done()
+					d, ok := s.hydrateDetail(gctx, id)
 					detailsMu.Lock()
 					details[id] = d
+					if !ok {
+						failed[id] = true
+					}
 					detailsMu.Unlock()
-					return nil
-				})
+				}()
 			}
-			_ = hg.Wait()
+			hwg.Wait()
+			if n := len(failed); n > 0 {
+				hydrationFailuresTotal.Add(float64(n))
+				hydrateFailedMu.Lock()
+				hydrateFailed += n
+				hydrateFailedMu.Unlock()
+			}
 
 			local := make([]manifest.Finding, 0, len(results))
 			for i, res := range results {
@@ -356,6 +395,9 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 				for _, nv := range normalizeVulnIDs(vulnIDs, details) {
 					detail := details[nv.osvID]
 					severity, score := severityFromOSV(detail)
+					if failed[nv.osvID] {
+						detail.Summary = "severity unknown: the OSV record could not be fetched (see scanner status)"
+					}
 					local = append(local, manifest.Finding{
 						CVEID:          nv.findingID,
 						PackageName:    c.Name,
@@ -383,6 +425,13 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		out.Error = err
 		out.Duration = time.Since(start)
 		return out, err
+	}
+	if firstErr == nil && hydrateFailed > 0 {
+		// Never under-report silently: findings without their record carry
+		// severity INFO (unknown), so the run is flagged instead of "ok".
+		firstErr = fmt.Errorf("osv: %d vulnerability records could not be fetched after %d attempts; their findings have unknown severity (INFO)", hydrateFailed, hydrateMaxAttempts)
+		log.Warn().Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
+			Int("records", hydrateFailed).Msg("osv: vulnerability records could not be fetched; findings have unknown severity")
 	}
 	if firstErr != nil {
 		out.Status = "error"
@@ -429,44 +478,101 @@ func (s *OSVManifestScanner) queryBatch(ctx context.Context, qs []batchQuery) ([
 // match the same CVE across dozens of OS-layer components (e.g. one
 // openssl CVE matched against ten language bindings).
 func (s *OSVManifestScanner) hydrate(ctx context.Context, vulnID, pkgName, ecosystem string) (vulnDetail, string) {
-	d := s.hydrateDetail(ctx, vulnID)
+	d, _ := s.hydrateDetail(ctx, vulnID)
 	return d, firstFixedVersion(d, pkgName, ecosystem)
 }
 
 // hydrateDetail returns the /v1/vulns/{id} record, from the cache when fresh.
-// A failed fetch returns a record carrying only the ID (best-effort).
-func (s *OSVManifestScanner) hydrateDetail(ctx context.Context, vulnID string) vulnDetail {
+// Fetches share the scanner's rate limiter and concurrency bound, and 429,
+// 5xx and transport errors are retried. ok is false when the record could not
+// be fetched; the returned record then carries only the ID.
+func (s *OSVManifestScanner) hydrateDetail(ctx context.Context, vulnID string) (vulnDetail, bool) {
 	s.cacheMu.Lock()
 	if e, ok := s.cache[vulnID]; ok && time.Now().Before(e.expires) {
 		cached := e.detail
 		s.cacheMu.Unlock()
-		return cached
+		return cached, true
 	}
 	s.cacheMu.Unlock()
 
+	select {
+	case s.hydrateSem <- struct{}{}:
+	case <-ctx.Done():
+		return vulnDetail{ID: vulnID}, false
+	}
+	defer func() { <-s.hydrateSem }()
+
+	backoff := s.retryBase
+	for attempt := 1; ; attempt++ {
+		d, retryAfter, err := s.fetchVuln(ctx, vulnID)
+		if err == nil {
+			s.cachePut(vulnID, d)
+			return d, true
+		}
+		if attempt >= hydrateMaxAttempts || ctx.Err() != nil || retryAfter < 0 {
+			log.Debug().Err(err).Str("vuln_id", vulnID).Int("attempts", attempt).Msg("osv: hydration failed")
+			return vulnDetail{ID: vulnID}, false
+		}
+		wait := backoff
+		if retryAfter > wait {
+			wait = retryAfter
+		}
+		if wait > hydrateMaxBackoff {
+			wait = hydrateMaxBackoff
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return vulnDetail{ID: vulnID}, false
+		}
+		backoff *= 2
+	}
+}
+
+// fetchVuln performs one GET /v1/vulns/{id}. On error, retryAfter is the
+// server's Retry-After (0 when absent) for retryable failures (429, 5xx,
+// transport, decode) and -1 for permanent ones (other 4xx).
+func (s *OSVManifestScanner) fetchVuln(ctx context.Context, vulnID string) (vulnDetail, time.Duration, error) {
+	if s.limiter != nil {
+		if err := s.limiter.Wait(ctx); err != nil {
+			return vulnDetail{}, -1, err
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.apiURL+"/v1/vulns/"+vulnID, nil)
 	if err != nil {
-		return vulnDetail{ID: vulnID}
+		return vulnDetail{}, -1, err
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return vulnDetail{ID: vulnID}
+		return vulnDetail{}, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return vulnDetail{ID: vulnID}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		err := fmt.Errorf("osv: vulns/%s: status %d", vulnID, resp.StatusCode)
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			var ra time.Duration
+			if secs, perr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); perr == nil && secs > 0 {
+				ra = time.Duration(secs) * time.Second
+			}
+			return vulnDetail{}, ra, err
+		}
+		return vulnDetail{}, -1, err
 	}
 	var d vulnDetail
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
-		return vulnDetail{ID: vulnID}
+		return vulnDetail{}, 0, err
 	}
-	s.cachePut(vulnID, d)
-	return d
+	return d, 0, nil
 }
 
 // cachePut stores a hydrated record. The cache is bounded by maxCacheEntries:
-// a write into a full cache first prunes expired entries and, if that frees
-// nothing, resets the map (a cold cache only costs refetches).
+// a write into a full cache first prunes expired entries and, if that leaves
+// the cache above 90% of the cap, resets the map (a cold cache only costs
+// refetches). Either way at least 10% of the cap is free afterwards, so the
+// O(n) prune runs at most once per maxEntries/10 inserts.
 func (s *OSVManifestScanner) cachePut(vulnID string, d vulnDetail) {
 	now := time.Now()
 	s.cacheMu.Lock()
@@ -477,7 +583,9 @@ func (s *OSVManifestScanner) cachePut(vulnID string, d vulnDetail) {
 				delete(s.cache, k)
 			}
 		}
-		if len(s.cache) >= s.maxEntries {
+		// Amortised: a prune must free at least 10% of the cap, otherwise the
+		// next puts would rescan the whole map under the lock each time.
+		if len(s.cache) > s.maxEntries*9/10 {
 			s.cache = make(map[string]cacheEntry)
 		}
 	}

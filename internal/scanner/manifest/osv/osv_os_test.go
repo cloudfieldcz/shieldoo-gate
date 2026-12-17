@@ -243,9 +243,14 @@ func TestNormalizeVulnIDs_DistroAndRollupRecords_MappedToCVE(t *testing.T) {
 		"USN-3-1":           {Upstream: []string{"CVE-2024-3"}},
 		"GHSA-xxxx":         {},
 		"ALSA-2024:1":       {Upstream: []string{"CVE-2024-4"}},
+		// Covered CVE plus an advisory no per-CVE record stands for: kept.
+		"DSA-6-1": {Upstream: []string{"CVE-2024-1", "DEBIAN-CVE-2024-1", "GHSA-other"}},
+		// Distro-CVE entry only, covered: dropped.
+		"DLA-7-1": {Upstream: []string{"DEBIAN-CVE-2024-1"}},
 	}
 	ids := []string{"DEBIAN-CVE-2024-1", "DSA-1-1", "DSA-2-1", "USN-3-1", "GHSA-xxxx", "ALSA-2024:1",
-		"UBUNTU-CVE-2024-5"} // not hydrated: the ID itself names the CVE
+		"UBUNTU-CVE-2024-5",             // not hydrated: the ID itself names the CVE
+		"DSA-6-1", "DLA-7-1", "USN-8-1"} // USN-8-1 not hydrated: kept
 	got := normalizeVulnIDs(ids, details)
 	assert.Equal(t, []normalizedVuln{
 		{"DEBIAN-CVE-2024-1", "CVE-2024-1"},
@@ -254,6 +259,8 @@ func TestNormalizeVulnIDs_DistroAndRollupRecords_MappedToCVE(t *testing.T) {
 		{"GHSA-xxxx", "GHSA-xxxx"},
 		{"ALSA-2024:1", "ALSA-2024:1"},
 		{"UBUNTU-CVE-2024-5", "CVE-2024-5"},
+		{"DSA-6-1", "DSA-6-1"},
+		{"USN-8-1", "USN-8-1"},
 	}, got)
 }
 
@@ -270,4 +277,18 @@ func TestCachePut_FullCache_PrunesExpiredThenResets(t *testing.T) {
 	s.cachePut("newer", vulnDetail{ID: "newer"})
 	assert.Len(t, s.cache, 1, "nothing expired: the cache is reset instead of growing")
 	assert.Contains(t, s.cache, "newer")
+}
+
+// Amortised pruning: a prune that frees less than 10% of the cap resets the
+// cache, so a full cache is not rescanned on every insert.
+func TestCachePut_PruneFreesLittle_ResetsCache(t *testing.T) {
+	s := New(Config{APIURL: "http://unused", CacheTTL: time.Hour})
+	s.maxEntries = 20
+	s.cache["expired"] = cacheEntry{expires: time.Now().Add(-time.Minute)}
+	for i := 0; i < 19; i++ {
+		s.cache[string(rune('a'+i))] = cacheEntry{expires: time.Now().Add(time.Hour)}
+	}
+	s.cachePut("new", vulnDetail{ID: "new"})
+	assert.Len(t, s.cache, 1)
+	assert.Contains(t, s.cache, "new")
 }

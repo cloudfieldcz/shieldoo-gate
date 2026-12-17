@@ -19,7 +19,7 @@ func TestHydrate_CacheHit_NoSecondNetworkFetch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt64(&hits, 1)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":      "CVE-2024-12345",
+			"id":       "CVE-2024-12345",
 			"severity": []map[string]string{{"type": "CVSS_V3", "score": "9.8"}},
 			"affected": []map[string]any{
 				{
