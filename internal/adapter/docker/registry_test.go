@@ -114,10 +114,8 @@ func TestRegistryResolver_IsPushAllowed_InternalNamespace(t *testing.T) {
 	// Bare name (no slash) → would go to docker hub library/ → push forbidden
 	assert.False(t, r.IsPushAllowed("nginx"))
 
-	// Note: "library/nginx" has a slash and "library" has no dot, so it
-	// is treated as an internal namespace (same as "myteam/myapp").
-	// Docker Hub's library/ convention is a pull-side concept only.
-	assert.True(t, r.IsPushAllowed("library/nginx"))
+	// library/nginx is Docker Hub's official nginx → push forbidden (#421)
+	assert.False(t, r.IsPushAllowed("library/nginx"))
 }
 
 func TestRegistryResolver_IsPushAllowed_MultiLevelInternal(t *testing.T) {

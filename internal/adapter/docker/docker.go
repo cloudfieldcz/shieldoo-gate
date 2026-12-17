@@ -260,10 +260,8 @@ func (a *DockerAdapter) handleV2Wildcard(w http.ResponseWriter, r *http.Request)
 // Parses paths for blob uploads and manifest puts.
 func (a *DockerAdapter) handleV2WildcardWrite(w http.ResponseWriter, r *http.Request) {
 	if a.pushHandler == nil || !a.cfg.Push.Enabled {
-		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-			Error:  "push disabled",
-			Reason: "push support is not enabled on this proxy",
-		})
+		writeRegistryError(w, http.StatusForbidden, "DENIED", "requested access to the resource is denied",
+			"push is not enabled on this proxy")
 		return
 	}
 
@@ -283,10 +281,7 @@ func (a *DockerAdapter) handleV2WildcardWrite(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if !a.resolver.IsPushAllowed(name) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:  "push not allowed",
-				Reason: fmt.Sprintf("push to upstream namespace %q is forbidden", name),
-			})
+			writePushDenied(w, name)
 			return
 		}
 
@@ -320,10 +315,7 @@ func (a *DockerAdapter) handleV2WildcardWrite(w http.ResponseWriter, r *http.Req
 			return
 		}
 		if !a.resolver.IsPushAllowed(name) {
-			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
-				Error:  "push not allowed",
-				Reason: fmt.Sprintf("push to upstream namespace %q is forbidden", name),
-			})
+			writePushDenied(w, name)
 			return
 		}
 		a.handleManifestPut(w, r, name, ref)
@@ -656,6 +648,14 @@ func (a *DockerAdapter) commitPushedManifest(repoID int64, ref, artifactID, mani
 		}
 	}
 	return nil
+}
+
+// writePushDenied refuses a push to a name that is not an internal push target
+// (an upstream registry namespace, or a name that resolves to a Docker Hub
+// official image) with the distribution-spec DENIED error.
+func writePushDenied(w http.ResponseWriter, name string) {
+	writeRegistryError(w, http.StatusForbidden, "DENIED", "requested access to the resource is denied",
+		fmt.Sprintf("push to %q is forbidden: the name resolves to an upstream registry image (bare names and library/ resolve to Docker Hub official images); push to an internal namespace such as myteam/app", name))
 }
 
 // writeRegistryError writes a distribution-spec error body

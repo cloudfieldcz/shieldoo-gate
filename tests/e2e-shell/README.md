@@ -79,6 +79,7 @@ Tests internal image push via `crane copy`:
 
 - Push to internal namespace (`myteam/testapp`, `myteam/toolbox`) succeeds
 - Push to upstream namespaces (`gcr.io/*`, `cgr.dev/*`) is rejected
+- Push to `library/<x>` (or any name resolving to a Docker Hub official image) is refused `403 DENIED` (`test_followup_docker_push_scope`, #421)
 - Pushed images can be pulled back
 
 ### Tag Management API

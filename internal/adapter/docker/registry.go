@@ -102,10 +102,19 @@ func (rr *RegistryResolver) AuthForRegistry(registryHost string) string {
 	}
 }
 
+// dockerHubLibraryNamespace is Docker Hub's namespace for official images.
+// Clients resolve a bare name ("nginx") to it, so an internal repository under
+// it would shadow the official image (#421).
+const dockerHubLibraryNamespace = "library"
+
 // IsPushAllowed returns true if the image name is a valid internal push target.
 // Internal images must have at least one slash and the first segment must NOT
-// look like a registry hostname (no dots or colons). Bare names (no slash)
-// resolve to Docker Hub's library/ namespace and are not pushable.
+// look like a registry hostname (no dots or colons). Names a client resolves to
+// a Docker Hub official image are not pushable: bare names (no slash), the
+// explicit library/ namespace (case-insensitive) and registry-prefixed forms
+// (docker.io/..., index.docker.io/...). The same check gates the internal serve
+// path, so an internal library/ repository left by an older gate is never served
+// and the name resolves to Docker Hub.
 func (rr *RegistryResolver) IsPushAllowed(name string) bool {
 	firstSlash := strings.Index(name, "/")
 	if firstSlash <= 0 {
@@ -115,6 +124,10 @@ func (rr *RegistryResolver) IsPushAllowed(name string) bool {
 	firstSegment := name[:firstSlash]
 	if looksLikeRegistry(firstSegment) {
 		// Looks like a registry hostname → upstream namespace → not pushable
+		return false
+	}
+	if strings.EqualFold(firstSegment, dockerHubLibraryNamespace) {
+		// library/X is Docker Hub's official image X → not pushable (#421)
 		return false
 	}
 	// Has slash, first segment is NOT a registry → internal namespace → pushable
