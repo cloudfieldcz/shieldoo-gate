@@ -194,6 +194,32 @@ func readMigrations(fs embed.FS, dir string) ([]string, error) {
 	return sqls, nil
 }
 
+// schemaHooks run right after the SQL body of the migration with the given
+// version (file index) in the given directory. They hold schema changes that
+// SQL alone cannot make idempotent.
+var schemaHooks = map[string]map[int]func(*sqlx.DB) error{
+	"migrations/sqlite": {47: addSQLiteColumnFunc("artifact_status", "rescan_attempts", "INTEGER NOT NULL DEFAULT 0")},
+}
+
+// addSQLiteColumnFunc returns a hook that adds a column unless it exists.
+// Unlike a table rebuild, ADD COLUMN does not re-check foreign keys of
+// existing rows.
+func addSQLiteColumnFunc(table, column, decl string) func(*sqlx.DB) error {
+	return func(db *sqlx.DB) error {
+		var n int
+		if err := db.Get(&n, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column); err != nil {
+			return fmt.Errorf("checking column %s.%s: %w", table, column, err)
+		}
+		if n > 0 {
+			return nil
+		}
+		if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, decl)); err != nil {
+			return fmt.Errorf("adding column %s.%s: %w", table, column, err)
+		}
+		return nil
+	}
+}
+
 // runMigrations applies unapplied migrations to the database.
 func runMigrations(db *sqlx.DB, fs embed.FS, dir string) error {
 	// Ensure schema_migrations table exists (bootstrap).
@@ -218,6 +244,11 @@ func runMigrations(db *sqlx.DB, fs embed.FS, dir string) error {
 		}
 		if _, err := db.Exec(sql); err != nil {
 			return fmt.Errorf("config: running migration %d: %w", version, err)
+		}
+		if hook := schemaHooks[dir][version]; hook != nil {
+			if err := hook(db); err != nil {
+				return fmt.Errorf("config: running migration %d: %w", version, err)
+			}
 		}
 		db.Exec(db.Rebind("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)"), version, time.Now().UTC()) //nolint:errcheck
 	}

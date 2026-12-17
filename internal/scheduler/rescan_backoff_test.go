@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -27,6 +28,17 @@ func TestRescanScheduler_BackoffDelay_DoublesUpToInterval(t *testing.T) {
 		100: time.Hour,
 	} {
 		assert.Equal(t, want, hourly.backoffDelay(attempts), "attempt %d", attempts)
+	}
+	// After a long outage a row must unblock within about an hour of the
+	// scanner recovering, whatever rescan.interval is.
+	daily := NewRescanScheduler(nil, nil, nil, nil, config.RescanConfig{Enabled: true, Interval: "24h"})
+	for attempts, want := range map[int]time.Duration{
+		1:   5 * time.Minute,
+		4:   40 * time.Minute,
+		5:   maxBackoffDelay,
+		100: maxBackoffDelay,
+	} {
+		assert.Equal(t, want, daily.backoffDelay(attempts), "24h attempt %d", attempts)
 	}
 	short := NewRescanScheduler(nil, nil, nil, nil, config.RescanConfig{Enabled: true, Interval: "30s"})
 	assert.Equal(t, 30*time.Second, short.backoffDelay(1))
@@ -141,4 +153,68 @@ func TestRescanScheduler_RunCycle_CapsRowsPerTick(t *testing.T) {
 
 	sched.runCycle(context.Background())
 	assert.Len(t, s.scanned(), total)
+}
+
+// failingCache fails every Get with a storage error (not a miss).
+type failingCache struct{ stubCacheStore }
+
+func (c *failingCache) Get(context.Context, string) (string, error) {
+	return "", errors.New("storage backend unreachable")
+}
+
+// A scan-engine error and a cache error are outages too: the first failed
+// attempt writes SCAN_UNAVAILABLE, the retries do not.
+func TestRescanScheduler_ScanErrorAndCacheError_AuditOncePerOutage(t *testing.T) {
+	db := setupTestDB(t)
+	tmpPath := createTempFile(t)
+	const scanErrID = "bogus:pkg:1.0" // unknown ecosystem: ScanAll returns an error
+	const cacheErrID = "npm:pkg:1.0"
+	insertTestArtifact(t, db, scanErrID, "bogus", "pkg", "1.0", model.StatusPendingScan, nil)
+	insertTestArtifact(t, db, cacheErrID, "npm", "pkg", "1.0", model.StatusPendingScan, nil)
+	s := &namedScanner{name: "stub", ecos: []scanner.Ecosystem{scanner.EcosystemNPM}}
+	engine := scanner.NewEngine([]scanner.Scanner{s}, 30*time.Second, 0)
+	cfg := config.RescanConfig{Enabled: true, Interval: "1h", BatchSize: 10, MaxConcurrent: 1}
+	scanSched := NewRescanScheduler(db, &stubCacheStore{paths: map[string]string{scanErrID: tmpPath}}, engine, newCleanPolicy(), cfg)
+	cacheSched := NewRescanScheduler(db, &failingCache{}, engine, newCleanPolicy(), cfg)
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		scanSched.rescanArtifact(context.Background(), selectOne(t, scanSched, scanErrID))
+		cacheSched.rescanArtifact(context.Background(), selectOne(t, cacheSched, cacheErrID))
+		for _, id := range []string{scanErrID, cacheErrID} {
+			assert.Equal(t, attempt, rescanAttempts(t, db, id), "%s attempt %d", id, attempt)
+			assert.Equal(t, 1, countAudit(t, db, id, model.EventScanUnavailable), "%s attempt %d", id, attempt)
+		}
+	}
+}
+
+// selectOne returns the artifact row the scheduler would select for id.
+func selectOne(t *testing.T, s *RescanScheduler, id string) artifactRow {
+	t.Helper()
+	var row artifactRow
+	require.NoError(t, s.db.Get(&row,
+		`SELECT a.id, a.ecosystem, a.name, a.version, a.sha256, a.storage_path, a.size_bytes, a.upstream_url, st.rescan_attempts
+		 FROM artifacts a JOIN artifact_status st ON a.id = st.artifact_id WHERE a.id = ?`, id))
+	return row
+}
+
+// A failure that finishes after a manual rescan reset the count must not
+// overwrite the reset: the failure UPDATE compares the attempt count.
+func TestRescanScheduler_RecordFailure_AfterManualReset_KeepsReset(t *testing.T) {
+	db := setupTestDB(t)
+	const id = "npm:pkg:1.0"
+	insertTestArtifact(t, db, id, "npm", "pkg", "1.0", model.StatusPendingScan, nil)
+	_, err := db.Exec(`UPDATE artifact_status SET rescan_attempts = 3 WHERE artifact_id = ?`, id)
+	require.NoError(t, err)
+	sched := NewRescanScheduler(db, &stubCacheStore{}, nil, nil, rescanCfg(10))
+	stale := selectOne(t, sched, id)
+
+	now := time.Now().UTC()
+	_, err = db.Exec(`UPDATE artifact_status SET rescan_attempts = 0, rescan_due_at = ? WHERE artifact_id = ?`, now, id)
+	require.NoError(t, err)
+	sched.recordFailure(stale)
+
+	assert.Equal(t, 0, rescanAttempts(t, db, id))
+	st := getArtifactStatus(t, db, id)
+	require.NotNil(t, st.RescanDueAt)
+	assert.WithinDuration(t, now, *st.RescanDueAt, time.Second, "the manual rescan stays due now")
 }

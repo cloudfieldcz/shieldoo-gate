@@ -251,6 +251,7 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 			return
 		}
 		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: cache get error, skipping")
+		s.auditFirstFailure(ctx, art, "cache", err)
 		s.recordFailure(art)
 		return
 	}
@@ -293,6 +294,7 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	scanReport, scanErr := s.scanEngine.ScanAll(ctx, scanArtifact, exclude...)
 	if scanErr != nil {
 		log.Error().Err(scanErr).Str("artifact", art.ID).Msg("rescan scheduler: scan error, preserving current status")
+		s.auditFirstFailure(ctx, art, scanner.EngineScannerName, scanErr)
 		s.recordFailure(art)
 		return
 	}
@@ -450,26 +452,54 @@ func (s *RescanScheduler) retryDelay() time.Duration {
 	return maxRetryDelay
 }
 
+// maxBackoffDelay caps the backoff, so a row unblocks within about an hour
+// after a long outage ends, whatever rescan.interval is.
+const maxBackoffDelay = time.Hour
+
 // backoffDelay is the wait after the attempts-th consecutive failure:
-// retryDelay doubled per earlier failure, capped at rescan.interval.
+// retryDelay doubled per earlier failure, capped at
+// min(rescan.interval, maxBackoffDelay).
 func (s *RescanScheduler) backoffDelay(attempts int) time.Duration {
+	limit := min(s.interval, maxBackoffDelay)
 	d := s.retryDelay()
-	for i := 1; i < attempts && d < s.interval; i++ {
+	for i := 1; i < attempts && d < limit; i++ {
 		d *= 2
 	}
-	if d > s.interval {
-		return s.interval
+	return min(d, limit)
+}
+
+// auditFirstFailure writes SCAN_UNAVAILABLE for a rescan that failed before
+// a policy decision (scan-engine or cache error), on the first failed
+// attempt of the row only: audit_log is append-only.
+func (s *RescanScheduler) auditFirstFailure(ctx context.Context, art artifactRow, component string, cause error) {
+	if art.Attempts != 0 {
+		return
 	}
-	return d
+	meta, err := json.Marshal(struct {
+		Scanner string `json:"scanner"`
+		Kind    string `json:"kind"`
+		Path    string `json:"path"`
+	}{component, "retryable", "rescan"})
+	if err != nil {
+		return
+	}
+	_ = adapter.WriteAuditLogCtx(ctx, s.db, model.AuditEntry{
+		EventType:    model.EventScanUnavailable,
+		ArtifactID:   art.ID,
+		Reason:       fmt.Sprintf("rescan failed, retrying with backoff: %v", cause),
+		MetadataJSON: string(meta),
+	})
 }
 
 // recordFailure counts a failed attempt and reschedules the row after
-// backoffDelay.
+// backoffDelay. The UPDATE matches the attempt count read at selection, so
+// a reset written meanwhile (manual rescan, fresh fetch) is kept.
 func (s *RescanScheduler) recordFailure(art artifactRow) {
 	attempts := art.Attempts + 1
 	_, err := s.db.Exec(
-		`UPDATE artifact_status SET rescan_attempts = ?, rescan_due_at = ? WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
-		attempts, time.Now().UTC().Add(s.backoffDelay(attempts)), art.ID,
+		`UPDATE artifact_status SET rescan_attempts = ?, rescan_due_at = ?
+		 WHERE artifact_id = ? AND status = 'PENDING_SCAN' AND rescan_attempts = ?`,
+		attempts, time.Now().UTC().Add(s.backoffDelay(attempts)), art.ID, art.Attempts,
 	)
 	if err != nil {
 		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to record failed attempt")
