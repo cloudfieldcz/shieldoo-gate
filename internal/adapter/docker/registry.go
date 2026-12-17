@@ -121,15 +121,14 @@ func (rr *RegistryResolver) IsPushAllowed(name string) bool {
 	return true
 }
 
-// MakeSafeName creates a filesystem/cache-safe name from registry + image path.
-// Upstream images replace dots, colons and slashes with underscores. Internal
-// (pushed) images (registry="") use model.DockerInternalSafeName, an injective
-// escaping, so two internal repositories never share an artifact id (#414).
+// MakeSafeName creates the filesystem/cache-safe artifact-id name segment of
+// a Docker repository. Both schemes are injective, so two repositories never
+// share an artifact id, artifact_status row, override or cache key: internal
+// (pushed) images (registry="") use model.DockerInternalSafeName (#414),
+// upstream (pull-through) images model.DockerUpstreamSafeName (#415).
 func MakeSafeName(registry, imagePath string) string {
 	if registry == "" {
 		return model.DockerInternalSafeName(imagePath)
 	}
-	prefix := strings.NewReplacer(".", "_", ":", "_").Replace(registry)
-	safePath := strings.NewReplacer("/", "_").Replace(imagePath)
-	return prefix + "_" + safePath
+	return model.DockerUpstreamSafeName(registry, imagePath)
 }

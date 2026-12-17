@@ -483,9 +483,11 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 			})
 			return
 		}
-		// SHA256 integrity verification — FAIL-CLOSED.
-		if err := adapter.VerifyCacheIntegrity(a.db, artifactID, cachedPath); err != nil {
-			log.Error().Err(err).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
+		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
+		// a mismatch is re-checked under the artifact lock (#416).
+		var integrityErr error
+		if cachedPath, integrityErr = adapter.VerifyCacheHitIntegrity(ctx, a.db, a.cache, artifactID, cachedPath); integrityErr != nil {
+			log.Error().Err(integrityErr).Str("artifact", artifactID).Msg("SECURITY: cache integrity violation")
 			adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 				Error:    "integrity_violation",
 				Artifact: artifactID,

@@ -275,6 +275,52 @@ per-file ID of the file named in its `upstream_url`. Expect after the upgrade:
   and delete the legacy artifact and its per-file copy (`DELETE /api/v1/artifacts/{id}`)
   for false ones; the next fetch re-scans the files.
 
+### Docker: pull-through artifact IDs (#415)
+
+Pull-through Docker artifact IDs now use an injective name
+(`docker:_pull_docker.io_slibrary_snginx:1.27` instead of
+`docker:docker_io_library_nginx:1.27`, see
+[Docker artifact ids](adapters.md#docker-artifact-ids)); before,
+`team_a/app` and `team/a_app` shared one ID, status and cache key. On startup
+data migration `051_docker_upstream_artifact_ids` moves the rows, statuses,
+overrides and tag history (see [Data model](data-model.md#overview)).
+Expect after the upgrade:
+
+- **Every upstream image is re-fetched and re-scanned once.** The cache key
+  derives from the artifact ID, so manifests cached under the old ID are not
+  read any more. The first pull of each image is slower and is scanned in full.
+  The old cache entries are orphaned and cost only storage (local cache:
+  directories `docker/docker_io_*`, `docker/ghcr_io_*` and so on, i.e. every
+  `docker/<name>` directory that does not start with `_`; object stores: the
+  matching `docker/<name>/…` keys). Delete them with the gate stopped if the
+  space matters.
+- Quarantines are kept, a hard quarantine still blocks the pull. For a real
+  collision (two repositories that shared one legacy ID) the quarantine is
+  copied to both, and an ALLOW override on the shared name is revoked
+  (`OVERRIDE_REVOKED`, `user_email = migration:051`): re-create it for the
+  intended repository.
+- **A hard quarantine copied onto an innocent candidate** (integrity, manual,
+  threat feed, …) cannot be released. If the other repository of the
+  collision owned the quarantined content, delete the copy on the innocent
+  one (`DELETE /api/v1/artifacts/{id}`, the `docker:_pull_…` id); the next
+  pull fetches and scans it fresh. Find the copies with
+  `SELECT artifact_id, reason FROM audit_log WHERE user_email = 'migration:051' AND event_type = 'ARTIFACT_ID_MIGRATED' AND metadata_json LIKE '%"ambiguous":true%'`.
+- **Fake collisions.** Older gates created an upstream repository row on every
+  manifest request, also for a pull that failed (typo, 404). Such a row can
+  make a legacy name look shared by two repositories; the migration then
+  treats it as a collision and fails closed (quarantine copied, ALLOW
+  revoked). Resolve it as above.
+- **Unmapped DENY overrides.** A DENY on a legacy Docker name that matches no
+  known registry (or has more than 8 underscores to resolve) stays as it is
+  and **no longer blocks anything**. Each one is listed in an
+  `ARTIFACT_ID_MIGRATED` audit row
+  (`SELECT reason, project_id FROM audit_log WHERE user_email = 'migration:051' AND metadata_json LIKE '%deny_unmapped%'`).
+  Re-create the DENY with the image's `_pull_` name (the override API now
+  rejects legacy Docker names) and revoke the old one.
+- Docker overrides, allowlist entries and scripts that name a Docker artifact
+  must use the new name (`docker:_pull_…`). Synthetic typosquat rows of the
+  old form stay as history; the typosquat check re-evaluates the new name.
+
 ### Object-store cache: orphaned keys after the key-derivation fix
 
 Cache keys in the S3, Azure Blob and GCS backends are now derived from the

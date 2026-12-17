@@ -191,6 +191,16 @@ func (s *S3CacheStore) Put(ctx context.Context, artifact scanner.Artifact, local
 	if err != nil {
 		return fmt.Errorf("s3 cache: uploading %s to s3://%s/%s: %w", localPath, s.bucket, key, err)
 	}
+	// The key embeds the content sha256: drop the ID's other objects, so a
+	// changed content (a Docker tag moved by sync) never leaves the old
+	// object for Get to pick (#416).
+	prefix, err := s.objectKeyPrefixFromID(artifact.ID)
+	if err != nil {
+		return err
+	}
+	if err := s.deleteDirectChildren(ctx, prefix, key); err != nil {
+		return fmt.Errorf("s3 cache: removing stale objects of %s: %w", artifact.ID, err)
+	}
 
 	log.Debug().
 		Str("key", key).
@@ -309,7 +319,15 @@ func (s *S3CacheStore) Delete(ctx context.Context, artifactID string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.deleteDirectChildren(ctx, prefix, ""); err != nil {
+		return fmt.Errorf("s3 cache: deleting %s: %w", artifactID, err)
+	}
+	return nil
+}
 
+// deleteDirectChildren deletes the objects directly under prefix (one
+// artifact ID's own objects; deeper keys belong to longer IDs), except keep.
+func (s *S3CacheStore) deleteDirectChildren(ctx context.Context, prefix, keep string) error {
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket:    aws.String(s.bucket),
 		Prefix:    aws.String(prefix),
@@ -319,11 +337,11 @@ func (s *S3CacheStore) Delete(ctx context.Context, artifactID string) error {
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("s3 cache: listing objects for delete %s: %w", artifactID, err)
+			return fmt.Errorf("listing objects under %s: %w", prefix, err)
 		}
 		for _, obj := range page.Contents {
-			// Only this artifact's own object; deeper keys belong to longer IDs.
-			if !cache.IsDirectChild(prefix, aws.ToString(obj.Key)) {
+			k := aws.ToString(obj.Key)
+			if k == keep || !cache.IsDirectChild(prefix, k) {
 				continue
 			}
 			_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
@@ -331,7 +349,7 @@ func (s *S3CacheStore) Delete(ctx context.Context, artifactID string) error {
 				Key:    obj.Key,
 			})
 			if err != nil {
-				return fmt.Errorf("s3 cache: deleting s3://%s/%s: %w", s.bucket, aws.ToString(obj.Key), err)
+				return fmt.Errorf("deleting s3://%s/%s: %w", s.bucket, k, err)
 			}
 		}
 	}

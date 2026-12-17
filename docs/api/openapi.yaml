@@ -496,6 +496,9 @@ paths:
             - `project_deny_override`: the chosen project has an active DENY override for the
               artifact (version- or package-scoped). DENY wins over ALLOW, so revoke the DENY
               override first.
+            - `legacy_docker_artifact`: a Docker row under a legacy (pre-#414/#415) name, kept
+              as history by data migrations 050/051. Pulls use the new `_pull_`/`_push_` id, so
+              an override on it would never apply; use the image's current artifact.
           content:
             application/json:
               schema:
@@ -616,7 +619,10 @@ paths:
         never creates a global override. The shared artifact status does not
         change. See [ADR-023](../adr/ADR-023-per-project-override-precedence.md).
         The name is stored in canonical form; a NuGet or PyPI name must be
-        ASCII (400 otherwise).
+        ASCII (400 otherwise). A Docker name must be the artifact's injective
+        safe name (`_pull_docker.io_slibrary_snginx`, `_push_myteam_sapp`); a
+        legacy (`docker_io_library_nginx`) or `registry/path` spelling would
+        never match and is rejected with 400.
       operationId: createOverride
       tags: [overrides]
       requestBody:
@@ -678,6 +684,8 @@ paths:
         not from splitting the ID: for a Maven file
         (`maven:{groupId}:{artifactId}:{version}:{filename}`) the override is
         on `{groupId}:{artifactId}` and covers every file of the version.
+        A Docker row under a legacy (pre-#414/#415) name returns 409
+        `legacy_docker_artifact`: an override on it would never apply.
       operationId: createArtifactOverride
       tags: [overrides]
       requestBody:
@@ -697,6 +705,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "409":
+          description: "`legacy_docker_artifact`: the artifact is a legacy Docker row kept as history; no override is created"
 
   /api/v1/stats/summary:
     get:
@@ -1628,7 +1638,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ProjectOverride" }
-        "400": { description: "Invalid request body, or a non-ASCII NuGet / PyPI name" }
+        "400": { description: "Invalid request body, a non-ASCII NuGet / PyPI name, or a Docker name that is not a `_pull_`/`_push_` artifact name" }
         "404": { description: Project not found }
         "409": { description: "Duplicate active override (NuGet names compared case-insensitively)" }
 

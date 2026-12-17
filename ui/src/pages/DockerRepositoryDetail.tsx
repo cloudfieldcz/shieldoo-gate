@@ -70,7 +70,7 @@ export default function DockerRepositoryDetail() {
   })
   // The list endpoint matches `name` as a substring; tighten to an exact match
   // so we don't accidentally leak rows from sibling repos with overlapping
-  // safe-name prefixes (e.g. `docker_io_library_post` vs `..._postgres`).
+  // safe-name prefixes (e.g. `_pull_docker.io_slibrary_spost` vs `..._spostgres`).
   const cached = (cachedQuery.data?.data ?? []).filter((a) => a.name === safeName)
 
   function handleCreateTag(e: React.FormEvent) {

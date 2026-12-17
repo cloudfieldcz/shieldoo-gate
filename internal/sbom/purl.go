@@ -3,6 +3,8 @@ package sbom
 import (
 	"net/url"
 	"strings"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
 // BuildPURL constructs a Package URL (purl) for an artifact based on its
@@ -170,9 +172,17 @@ func ociPURL(safeName, ref, sha256, upstreamURL string) string {
 	//     https://<host>/v2/<image-path>/manifests/<ref>
 	repoURL, imageName := parseDockerUpstream(upstreamURL)
 	if imageName == "" {
-		// Fallback: derive name from the safeName ("host_path_seg") by taking
-		// the last underscore-delimited segment.
-		imageName = lastUnderscoreSeg(safeName)
+		// Fallback: decode the safe name (injective upstream / internal
+		// scheme, #414 #415); a legacy safe name ("host_path_seg") is not
+		// reversible, so take its last underscore-delimited segment.
+		if registry, path, ok := model.ParseDockerSafeName(safeName); ok {
+			imageName = path[strings.LastIndexByte(path, '/')+1:]
+			if registry != "" {
+				repoURL = registry + "/" + path
+			}
+		} else {
+			imageName = lastUnderscoreSeg(safeName)
+		}
 	}
 	if imageName == "" {
 		return ""

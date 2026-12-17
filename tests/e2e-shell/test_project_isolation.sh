@@ -45,7 +45,7 @@ nuget-mixed|${E2E_NUGET_URL}/v3/registration/Newtonsoft.Jsin/index.json|nuget:Ne
 maven|${E2E_MAVEN_URL}/com/google/guava/guave/32.0.1-jre/guave-32.0.1-jre.jar|maven:com.google.guava:guave:*
 rubygems|${E2E_RUBYGEMS_URL}/gems/railz-7.1.3.gem|rubygems:railz:*
 gomod|${E2E_GOMOD_URL}/github.com/spf13/vipper/@v/v1.0.0.info|go:github.com/spf13/vipper:*
-docker|${E2E_DOCKER_URL}/v2/library/busyboxx/manifests/latest|docker:docker_io_library_busyboxx:*
+docker|${E2E_DOCKER_URL}/v2/library/busyboxx/manifests/latest|docker:_pull_docker.io_slibrary_sbusyboxx:*
 EOF
 }
 

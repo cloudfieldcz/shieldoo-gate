@@ -148,6 +148,16 @@ func (s *GCSCacheStore) Put(ctx context.Context, artifact scanner.Artifact, loca
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("gcs cache: finalizing upload to gs://%s/%s: %w", s.bucket, key, err)
 	}
+	// The key embeds the content sha256: drop the ID's other objects, so a
+	// changed content (a Docker tag moved by sync) never leaves the old
+	// object for Get to pick (#416).
+	prefix, err := s.objectKeyPrefixFromID(artifact.ID)
+	if err != nil {
+		return err
+	}
+	if err := s.deleteDirectChildren(ctx, prefix, key); err != nil {
+		return fmt.Errorf("gcs cache: removing stale objects of %s: %w", artifact.ID, err)
+	}
 
 	log.Debug().
 		Str("key", key).
@@ -258,7 +268,15 @@ func (s *GCSCacheStore) Delete(ctx context.Context, artifactID string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.deleteDirectChildren(ctx, prefix, ""); err != nil {
+		return fmt.Errorf("gcs cache: deleting %s: %w", artifactID, err)
+	}
+	return nil
+}
 
+// deleteDirectChildren deletes the objects directly under prefix (one
+// artifact ID's own objects; deeper keys belong to longer IDs), except keep.
+func (s *GCSCacheStore) deleteDirectChildren(ctx context.Context, prefix, keep string) error {
 	// Delimiter "/" lists one level only (deeper keys come back as synthetic
 	// prefix entries with an empty Name); IsDirectChild re-checks every key.
 	it := s.client.Bucket(s.bucket).Objects(ctx, &gcsstorage.Query{
@@ -272,18 +290,15 @@ func (s *GCSCacheStore) Delete(ctx context.Context, artifactID string) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("gcs cache: listing objects for delete %s: %w", artifactID, err)
+			return fmt.Errorf("listing objects under %s: %w", prefix, err)
 		}
-		// Only this artifact's own object; deeper keys belong to longer IDs.
-		if !cache.IsDirectChild(prefix, attrs.Name) {
+		if attrs.Name == keep || !cache.IsDirectChild(prefix, attrs.Name) {
 			continue
 		}
-
 		if err := s.client.Bucket(s.bucket).Object(attrs.Name).Delete(ctx); err != nil {
-			return fmt.Errorf("gcs cache: deleting gs://%s/%s: %w", s.bucket, attrs.Name, err)
+			return fmt.Errorf("deleting gs://%s/%s: %w", s.bucket, attrs.Name, err)
 		}
 	}
-
 	return nil
 }
 

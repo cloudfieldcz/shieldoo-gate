@@ -45,7 +45,8 @@ Client (pip / docker / npm / dotnet)
 Shieldoo Gate Protocol Adapter
     │
     ├── Cached? → quarantine check → SHA256 integrity check → serve
-    │                                → mismatch? → INTEGRITY_VIOLATION → quarantine (403)
+    │                                → mismatch? → re-check under the artifact lock
+    │                                  → still a mismatch? → INTEGRITY_VIOLATION → quarantine (403)
     │
     └── Not cached → download → upstream integrity check → scan → policy
                                 → SHA256 changed? → INTEGRITY_VIOLATION → quarantine (403)

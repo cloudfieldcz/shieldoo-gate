@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/cloudfieldcz/shieldoo-gate/internal/model"
 )
 
 // pypiNameSeparatorRe matches runs of PEP 503 separators (`-`, `_`, `.`).
@@ -85,9 +87,18 @@ func asciiLower(s string) string {
 // ValidatePackageName rejects names that cannot be canonicalised safely:
 // for NuGet and PyPI (also `__<index>` ecosystems) the name must be ASCII —
 // both registries only allow ASCII ids, and outside ASCII the Go canonical
-// form and SQL LOWER fold case differently. Other ecosystems are not checked.
+// form and SQL LOWER fold case differently. A Docker name must be a current
+// safe name (model.ParseDockerSafeName). Other ecosystems are not checked.
 func ValidatePackageName(eco Ecosystem, name string) error {
 	switch BaseEcosystem(eco) {
+	case EcosystemDocker:
+		// Docker artifacts are named by their injective safe name (#414,
+		// #415); a legacy or registry/path spelling matches no artifact, so
+		// a DENY on it would be stored and never apply.
+		if _, _, ok := model.ParseDockerSafeName(name); !ok {
+			return fmt.Errorf("docker name %q is not a Docker artifact name: use the artifact's name, e.g. %q for docker.io/library/nginx or %q for a pushed myteam/app",
+				name, model.DockerUpstreamSafeName("docker.io", "library/nginx"), model.DockerInternalSafeName("myteam/app"))
+		}
 	case EcosystemNuGet, EcosystemPyPI:
 		for i := 0; i < len(name); i++ {
 			if name[i] >= 0x80 {

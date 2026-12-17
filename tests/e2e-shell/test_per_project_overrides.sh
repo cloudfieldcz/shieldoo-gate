@@ -98,7 +98,7 @@ test_per_project_overrides() {
     # 3. Docker ALLOW in A (typosquat name 'library/nginxx').
     # ------------------------------------------------------------------
     local nginxx_url="${E2E_DOCKER_URL}/v2/library/nginxx/manifests/latest"
-    id=$(e2e_create_override "$pid_a" docker docker_io_library_nginxx allow)
+    id=$(e2e_create_override "$pid_a" docker _pull_docker.io_slibrary_snginxx allow)
     if [ -n "$id" ]; then
         created_ids+=("$id")
         local db_code
@@ -125,7 +125,7 @@ test_per_project_overrides() {
     # floating ghcr.io/jitesoft/alpine:latest was quarantined in balanced and
     # permissive passes and the step never ran).
     local img_url="${E2E_DOCKER_URL}/v2/gcr.io/distroless/static/manifests/nonroot"
-    id=$(e2e_create_override "$pid_a" docker gcr_io_distroless_static deny)
+    id=$(e2e_create_override "$pid_a" docker _pull_gcr.io_sdistroless_sstatic deny)
     if [ -n "$id" ]; then
         created_ids+=("$id")
         assert_eq "Docker deny: A is blocked" "403" "$(_ppo_status "$label_a" GET "$img_url" -H "Accept: ${accept}")"
@@ -149,7 +149,7 @@ test_per_project_overrides() {
     # Every row the test created belongs to project A — no global rows.
     local global_rows
     global_rows=$(api_jq "/api/v1/overrides?active=true&per_page=200" \
-        '[.data[] | select(.project_id == null and (.name == "requestes" or .name == "six" or .name == "docker_io_library_nginxx" or .name == "gcr_io_distroless_static"))] | length' 2>/dev/null || echo "?")
+        '[.data[] | select(.project_id == null and (.name == "requestes" or .name == "six" or .name == "_pull_docker.io_slibrary_snginxx" or .name == "_pull_gcr.io_sdistroless_sstatic"))] | length' 2>/dev/null || echo "?")
     assert_eq "Per-project overrides: no global override rows were created" "0" "$global_rows"
 
     # Project Overrides tab data (#387, #392): A lists its own rows with a

@@ -438,7 +438,7 @@ test_typosquat() {
         "${E2E_DOCKER_URL}/v2/library/nginxx/manifests/latest")
     if [ "$docker_typo_status" = "403" ]; then
         log_pass "Typosquat: Docker 'library/nginxx' blocked with HTTP 403"
-        local docker_id_enc="docker:docker_io_library_nginxx:%2A"
+        local docker_id_enc="docker:_pull_docker.io_slibrary_snginxx:%2A"
         local docker_status_persist
         docker_status_persist=$(api_jq "/api/v1/artifacts/${docker_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
         assert_eq "Typosquat: Docker synthetic row persisted as QUARANTINED" \

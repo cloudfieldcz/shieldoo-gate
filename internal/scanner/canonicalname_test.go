@@ -125,3 +125,19 @@ func TestCanonicalArtifactID_NuGet_FoldsNameAndVersion(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+// Refs #415: a Docker override name must be a current safe name; a legacy
+// one ("docker_io_library_nginx") matches no artifact any more, so a DENY on
+// it would be stored and silently never apply.
+func TestValidatePackageName_Docker_RequiresCurrentSafeName(t *testing.T) {
+	for _, ok := range []string{"_pull_docker.io_slibrary_snginx", "_push_team_sapp"} {
+		if err := ValidatePackageName(EcosystemDocker, ok); err != nil {
+			t.Errorf("%s rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"docker_io_library_nginx", "_internal_team_app", "library/nginx", "nginx", "_pull_docker.io", "_pull_a_sb_h000061"} {
+		if err := ValidatePackageName(EcosystemDocker, bad); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+}

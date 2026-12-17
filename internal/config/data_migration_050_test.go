@@ -222,5 +222,10 @@ func TestMigrateDockerInternalArtifactIDs_Postgres_RewritesAndKeepsQuarantines(t
 }
 
 func TestDataMigrations_IncludesDockerInternalArtifactIDs(t *testing.T) {
-	assert.Equal(t, "050_docker_internal_artifact_ids", dataMigrations[len(dataMigrations)-1].name)
+	pos := map[string]int{}
+	for i, m := range dataMigrations {
+		pos[m.name] = i
+	}
+	require.Contains(t, pos, "050_docker_internal_artifact_ids")
+	assert.Greater(t, pos["050_docker_internal_artifact_ids"], pos["049_nuget_canonical_artifact_ids"])
 }

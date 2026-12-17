@@ -206,8 +206,10 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	}
 
 	// 2. SHA256 integrity verification — FAIL-CLOSED.
-	// If the cached file has been tampered with, quarantine immediately.
-	if err := adapter.VerifyCacheIntegrity(s.db, art.ID, localPath); err != nil {
+	// If the cached file has been tampered with, quarantine immediately. The
+	// scheduler does not hold the artifact lock: a mismatch is re-checked
+	// under it, so a concurrent Docker tag sync is not mistaken for tampering (#416).
+	if localPath, err = adapter.VerifyCacheHitIntegrity(ctx, s.db, s.cache, art.ID, localPath); err != nil {
 		log.Error().Err(err).Str("artifact", art.ID).Msg("SECURITY: rescan integrity violation — cached file tampered")
 		// VerifyCacheIntegrity already quarantined the artifact and wrote audit log.
 		return

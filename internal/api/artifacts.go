@@ -828,6 +828,9 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "artifact not found")
 		return
 	}
+	if refuseLegacyDockerOverride(w, artEcosystem, artName) {
+		return
+	}
 	if !s.requireProject(w, r, body.ProjectID) {
 		return
 	}
@@ -1008,4 +1011,22 @@ func userEmailFromRequest(r *http.Request) string {
 		return user.Email
 	}
 	return ""
+}
+
+// refuseLegacyDockerOverride answers 409 for a Docker artifact row under a
+// legacy (pre-#414/#415) name. Such rows stay only as history after data
+// migrations 050/051; no request uses their id any more, so an override
+// created from one would be stored and never apply (#415).
+func refuseLegacyDockerOverride(w http.ResponseWriter, ecosystem, name string) bool {
+	if scanner.BaseEcosystem(scanner.Ecosystem(ecosystem)) != scanner.EcosystemDocker {
+		return false
+	}
+	if err := scanner.ValidatePackageName(scanner.Ecosystem(ecosystem), name); err == nil {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{
+		"error":   "legacy_docker_artifact",
+		"message": fmt.Sprintf("%q is a legacy Docker artifact name kept as history; pulls use the new id, so an override on it would never apply. Open the image's current artifact (name starting with _pull_ or _push_) or pull it again, and create the override there", name),
+	})
+	return true
 }

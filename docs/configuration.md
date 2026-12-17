@@ -702,7 +702,11 @@ of an ID only touches objects **directly** under its prefix
 (`{prefix}/{segments}/{sha256}`); deeper keys belong to the longer IDs and are
 never returned or deleted for the shorter one. The S3, Azure Blob and GCS
 backends list with delimiter `/` (one hierarchy level per call) and re-check
-every returned key. A Maven ID
+every returned key. An ID holds at most one object: after a successful upload,
+`Put` deletes the ID's other direct objects (an older content under another
+`{sha256}`), the same as the local backend. Otherwise a changed content (a
+Docker tag moved by sync) would leave two objects, and `Get`, which returns the
+first one, could serve the old content against the new recorded SHA-256 (#416). A Maven ID
 `maven:group:artifact:version` lands at
 `maven/{group}/{artifact}/{version}/{sha256}` (for example
 `maven/org.slf4j/slf4j-api/2.0.13/…`); a non-default Maven index uses

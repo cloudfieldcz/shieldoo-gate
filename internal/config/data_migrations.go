@@ -34,6 +34,9 @@ var dataMigrations = []dataMigration{
 	// 049 must stay after 045: it rebuilds the same index (with the NuGet version expression).
 	{name: "049_nuget_canonical_artifact_ids", fn: migrateNuGetCanonicalArtifactIDs},
 	{name: "050_docker_internal_artifact_ids", fn: migrateDockerInternalArtifactIDs},
+	// 051 must stay after 050: it shares its rewrite helpers and leaves the
+	// internal ("_push_"/"_internal_") names to it.
+	{name: "051_docker_upstream_artifact_ids", fn: migrateDockerUpstreamArtifactIDs},
 }
 
 // runDataMigrations applies any pending Go-level data migrations in slice
