@@ -342,7 +342,15 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		g.Go(func() error {
 			if s.limiter != nil {
 				if err := s.limiter.Wait(gctx); err != nil {
-					return err // ctx cancelled — abort the whole group
+					// Cancelled, or the token would only come after the
+					// deadline. Record it and let siblings finish: returning
+					// the error would cancel gctx and drop their findings.
+					firstErrMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("osv: rate limiter: %w", err)
+					}
+					firstErrMu.Unlock()
+					return nil
 				}
 			}
 			results, err := s.queryBatch(gctx, ck.queries)
@@ -446,9 +454,14 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		})
 	}
 	if err := g.Wait(); err != nil {
-		// Only ctx-cancellation reaches here (queryBatch errors swallow into firstErr).
+		// No chunk returns an error today (limiter and queryBatch errors go to
+		// firstErr). Kept as a guard: report the outage but keep what finished.
+		log.Warn().Err(err).Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
+			Int("findings_kept", len(allFindings)).Int("chunks", len(chunks)).
+			Msg("osv: scan aborted before every chunk finished; findings are partial")
 		out.Status = ctxStatus(ctx)
 		out.Error = err
+		out.Findings = allFindings
 		out.Duration = time.Since(start)
 		return out, err
 	}
@@ -465,6 +478,12 @@ func (s *OSVManifestScanner) Scan(ctx context.Context, m manifest.Manifest) (man
 		out.Findings = allFindings
 		out.Duration = time.Since(start)
 		return out, nil
+	}
+	if firstErr != nil {
+		// A chunk failed (querybatch or rate limiter): the outcome is partial.
+		log.Warn().Err(firstErr).Int64("scan_run_id", m.ScanRunID).Int64("component_id", m.ComponentID).
+			Int("findings_kept", len(allFindings)).Int("chunks", len(chunks)).
+			Msg("osv: not every chunk was queried; findings are partial")
 	}
 	if firstErr == nil && hydrateFailed > 0 {
 		// Never under-report silently: findings without their record carry
