@@ -108,3 +108,25 @@ func ValidatePackageName(eco Ecosystem, name string) error {
 	}
 	return nil
 }
+
+// indexNameRe mirrors the config rule for upstream index names (^[a-z0-9-]+$).
+var indexNameRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// CanonicalEcosystem validates an ecosystem typed by an admin and returns its
+// canonical (lowercase ASCII) form: a known base ecosystem, optionally
+// followed by `__<index>` (adapter.NamespacedEcosystem). Artifacts always
+// carry the lowercase form, so an override stored as `PyPI` would never
+// match anything.
+func CanonicalEcosystem(raw string) (Ecosystem, error) {
+	eco := asciiLower(strings.TrimSpace(raw))
+	base, index, namespaced := strings.Cut(eco, "__")
+	switch Ecosystem(base) {
+	case EcosystemPyPI, EcosystemNPM, EcosystemDocker, EcosystemNuGet, EcosystemMaven, EcosystemRubyGems, EcosystemGo:
+	default:
+		return "", fmt.Errorf("unknown ecosystem %q: expected one of pypi, npm, docker, nuget, maven, rubygems, go (optionally <ecosystem>__<index>)", raw)
+	}
+	if namespaced && !indexNameRe.MatchString(index) {
+		return "", fmt.Errorf("invalid ecosystem %q: the index name after __ must match ^[a-z0-9-]+$", raw)
+	}
+	return Ecosystem(eco), nil
+}

@@ -1425,8 +1425,13 @@ test_followup_expired_override() {
         echo "${c} $(jq -r '.id // empty' <"$out" 2>/dev/null || true)"
         rm -f "$out"
     }
-    read -r code first <<<"$(_fu_exp_post "2020-01-01T00:00:00Z")" || true
-    assert_eq "Expired override: an already expired override is created" "201" "$code"
+    read -r code _ <<<"$(_fu_exp_post "2020-01-01T00:00:00Z")" || true
+    assert_eq "Expired override: an expires_at in the past is refused" "400" "$code"
+    # A past expires_at is refused (400), so create one that expires in a few
+    # seconds and wait for it to lapse.
+    read -r code first <<<"$(_fu_exp_post "$(jq -nr 'now + 3 | floor | todate')")" || true
+    assert_eq "Expired override: a short-lived override is created" "201" "$code"
+    sleep 5
     read -r code second <<<"$(_fu_exp_post "")" || true
     assert_eq "Expired override: re-creating it on the same key returns 201, not 409" "201" "$code"
     if [ -n "${first:-}" ] && [ -n "${second:-}" ]; then

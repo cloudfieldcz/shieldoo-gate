@@ -218,6 +218,12 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "ecosystem and name are required")
 		return
 	}
+	eco, err := scanner.CanonicalEcosystem(req.Ecosystem)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Ecosystem = string(eco)
 	// Canonical name (NuGet lowercase, PyPI PEP 503) — the form policy
 	// lookups compare against.
 	if err := scanner.ValidatePackageName(scanner.Ecosystem(req.Ecosystem), req.Name); err != nil {
@@ -259,6 +265,11 @@ func (s *Server) handleCreateProjectOverride(w http.ResponseWriter, r *http.Requ
 	}
 
 	now := time.Now().UTC()
+	if expiresAt != nil && !expiresAt.After(now) {
+		// An override that is already expired never applies.
+		writeError(w, http.StatusBadRequest, "expires_at must be in the future")
+		return
+	}
 	userEmail := userEmailFromRequest(r)
 
 	// RETURNING id, not LastInsertId: lib/pq does not support LastInsertId

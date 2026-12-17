@@ -901,7 +901,7 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userEmail := userEmailFromRequest(r)
-	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
+	ov, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
 		ProjectID: body.ProjectID, Ecosystem: artEcosystem, Name: artName, Version: overrideVersion,
 		Scope: overrideScope, Kind: "allow", Reason: body.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
@@ -909,6 +909,7 @@ func (s *Server) handleReleaseArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to resolve override")
 		return
 	}
+	overrideID := ov.ID
 
 	reason := fmt.Sprintf("released for project %d, override #%d", body.ProjectID, overrideID)
 	_, err = tx.ExecContext(r.Context(),

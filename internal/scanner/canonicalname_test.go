@@ -141,3 +141,22 @@ func TestValidatePackageName_Docker_RequiresCurrentSafeName(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalEcosystem_KnownAndNamespaced_ReturnsLowercase(t *testing.T) {
+	for in, want := range map[string]Ecosystem{
+		"pypi": "pypi", "PyPI": "pypi", " npm ": "npm", "NuGet__corp": "nuget__corp", "go": "go", "maven__my-repo1": "maven__my-repo1",
+	} {
+		got, err := CanonicalEcosystem(in)
+		if err != nil || got != want {
+			t.Errorf("CanonicalEcosystem(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestCanonicalEcosystem_Unknown_ReturnsError(t *testing.T) {
+	for _, in := range []string{"", "pip", "cargo", "pypi__", "pypi__a_b", "pypi__a__b", "__corp"} {
+		if _, err := CanonicalEcosystem(in); err == nil {
+			t.Errorf("CanonicalEcosystem(%q) accepted", in)
+		}
+	}
+}
