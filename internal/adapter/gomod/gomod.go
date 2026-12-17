@@ -390,10 +390,10 @@ func parseGoModRequest(rawPath string) (*parsedRequest, error) {
 var errInvalidVersion = errors.New("invalid version")
 
 // checkQueryVersion validates the version of an .info request. .info also
-// answers version queries (`go get mod@master` asks for master.info), so any
-// well-formed escaped version is allowed: module.UnescapeVersion rejects
-// '/', ':', unescaped uppercase, invalid '!' escapes and other characters
-// that are not valid in a file name.
+// answers version queries (`go get mod@master` asks for master.info), so the
+// version may be any file-name-safe string, semver or not:
+// module.UnescapeVersion rejects '/', ':', unescaped uppercase, invalid '!'
+// escapes and every other character that is not valid in a file name.
 func checkQueryVersion(escaped string) error {
 	if _, err := module.UnescapeVersion(escaped); err != nil {
 		return fmt.Errorf("%w: %v", errInvalidVersion, err)

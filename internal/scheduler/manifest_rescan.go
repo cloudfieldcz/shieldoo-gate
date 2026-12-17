@@ -45,6 +45,13 @@ type ManifestRescanScheduler struct {
 	doneC       chan struct{}
 	running     atomic.Bool
 	afterCycle  func(context.Context)
+
+	// superseded counts, per component, the consecutive sweeps whose replay
+	// was superseded by a newer scan. One is a benign overlap with an upload;
+	// a component superseded sweep after sweep is never rescanned, so from the
+	// second one on the skip logs at WARN (#423).
+	supersededMu sync.Mutex
+	superseded   map[int64]int
 }
 
 // NewManifestRescanScheduler constructs the scheduler.
@@ -56,6 +63,7 @@ func NewManifestRescanScheduler(cfg ManifestRescanConfig, db *config.GateDB, sto
 		scanService: scanService,
 		stop:        make(chan struct{}),
 		doneC:       make(chan struct{}),
+		superseded:  map[int64]int{},
 	}
 }
 
@@ -262,7 +270,13 @@ func (s *ManifestRescanScheduler) rescanOne(ctx context.Context, componentID, la
 
 	run, err := s.scanService.Replay(rctx, componentID, lastRunID, component.TriggerRescan, "scheduler")
 	if errors.Is(err, component.ErrReplaySuperseded) {
-		log.Info().Int64("component_id", componentID).Int64("run_id", lastRunID).
+		n := s.noteSuperseded(componentID, true)
+		ev := log.Info()
+		if n > 1 {
+			ev = log.Warn()
+		}
+		ev.Int64("component_id", componentID).Int64("run_id", lastRunID).
+			Int("consecutive_sweeps", n).Bool("stuck", n > 1).
 			Msg("manifest_rescan: component skipped, a newer scan superseded the sweep's snapshot")
 		return
 	}
@@ -270,7 +284,22 @@ func (s *ManifestRescanScheduler) rescanOne(ctx context.Context, componentID, la
 		log.Warn().Err(err).Int64("component_id", componentID).Int64("run_id", lastRunID).Msg("manifest_rescan: replay")
 		return
 	}
+	s.noteSuperseded(componentID, false)
 	if err := s.scanService.Run(rctx, run.ID); err != nil {
 		log.Warn().Err(err).Int64("run_id", run.ID).Msg("manifest_rescan: run")
 	}
+}
+
+// noteSuperseded records whether componentID's replay was superseded in this
+// sweep and returns the number of consecutive superseded sweeps (0 after a
+// replay that went through).
+func (s *ManifestRescanScheduler) noteSuperseded(componentID int64, superseded bool) int {
+	s.supersededMu.Lock()
+	defer s.supersededMu.Unlock()
+	if !superseded {
+		delete(s.superseded, componentID)
+		return 0
+	}
+	s.superseded[componentID]++
+	return s.superseded[componentID]
 }

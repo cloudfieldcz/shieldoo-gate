@@ -223,3 +223,108 @@ func TestScanServiceReplay_RunOfOtherComponent_ReturnsError(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, 0, countRuns(t, db, b))
 }
+
+// markDoneWithoutPointer simulates the pre-#423 failure: a run reached done
+// but the separate last_scan_id update failed (or the process died first).
+func markDoneWithoutPointer(t *testing.T, db *config.GateDB, runID int64) {
+	t.Helper()
+	_, err := db.Exec(`UPDATE scan_runs SET status = 'done', finished_at = CURRENT_TIMESTAMP WHERE id = ?`, runID)
+	require.NoError(t, err)
+}
+
+func componentPointer(t *testing.T, db *config.GateDB, componentID int64) int64 {
+	t.Helper()
+	var id int64
+	require.NoError(t, db.Get(&id, `SELECT last_scan_id FROM components WHERE id = ?`, componentID))
+	return id
+}
+
+// A done run stuck above last_scan_id used to supersede every replay forever.
+// Replay heals the pointer and replays the newest done run instead.
+func TestScanServiceReplay_DoneRunAbovePointer_HealsAndReplaysNewest(t *testing.T) {
+	for name, db := range replayDBs(t) {
+		t.Run(name, func(t *testing.T) {
+			blobs := newMemBlobStore()
+			svc := newReplayService(db, blobs)
+			ctx := context.Background()
+			componentID := replayComponent(t, db)
+			first := uploadAndRun(t, svc, componentID, "1.0")
+			body := replaySBOM("2.0")
+			stuck, err := svc.Submit(ctx, componentID, bytes.NewReader(body), int64(len(body)),
+				"application/vnd.cyclonedx+json", component.TriggerUpload, "ci")
+			require.NoError(t, err)
+			markDoneWithoutPointer(t, db, stuck.ID)
+			require.Equal(t, first, componentPointer(t, db, componentID))
+
+			run, err := svc.Replay(ctx, componentID, first, component.TriggerRescan, "scheduler")
+			require.NoError(t, err, "a stuck done run must not block the replay")
+			assert.Equal(t, stuck.ID, componentPointer(t, db, componentID), "pointer healed to the newest done run")
+			assert.Equal(t, stuck.SBOMSHA256, run.SBOMSHA256, "the newest done run's SBOM is replayed")
+
+			require.NoError(t, svc.Run(ctx, run.ID))
+			assert.Equal(t, run.ID, componentPointer(t, db, componentID))
+		})
+	}
+}
+
+func TestStoreHealLastScanID_PointerCurrent_NoChange(t *testing.T) {
+	for name, db := range replayDBs(t) {
+		t.Run(name, func(t *testing.T) {
+			store := component.NewStore(db)
+			componentID := replayComponent(t, db)
+			first := uploadAndRun(t, newReplayService(db, newMemBlobStore()), componentID, "1.0")
+			// A failed run above the pointer is not a published scan.
+			failed, err := store.CreateScanRun(context.Background(), componentID, component.TriggerUpload, "", "x", "cyclonedx-json", 1)
+			require.NoError(t, err)
+			_, err = db.Exec(`UPDATE scan_runs SET status = 'failed' WHERE id = ?`, failed.ID)
+			require.NoError(t, err)
+
+			pointer, healed, err := store.HealLastScanID(context.Background(), componentID)
+			require.NoError(t, err)
+			assert.False(t, healed)
+			require.NotNil(t, pointer)
+			assert.Equal(t, first, *pointer)
+		})
+	}
+}
+
+// PublishScanRun writes the done status and the pointer together.
+func TestStorePublishScanRun_PendingRun_DoneAndPointerTogether(t *testing.T) {
+	for name, db := range replayDBs(t) {
+		t.Run(name, func(t *testing.T) {
+			store := component.NewStore(db)
+			ctx := context.Background()
+			componentID := replayComponent(t, db)
+			run, err := store.CreateScanRun(ctx, componentID, component.TriggerUpload, "", "x", "cyclonedx-json", 1)
+			require.NoError(t, err)
+
+			require.NoError(t, store.PublishScanRun(ctx, componentID, run.ID, map[string]string{"engine": "stub"}, 1, 2, 3, 4, 0, 0, 5))
+			got, err := store.GetScanRun(ctx, run.ID)
+			require.NoError(t, err)
+			assert.Equal(t, component.StatusDone, got.Status)
+			assert.Equal(t, int64(2), got.HighCount)
+			assert.Equal(t, run.ID, componentPointer(t, db, componentID))
+		})
+	}
+}
+
+// A run closed elsewhere (reaped) is not published: neither status nor
+// pointer change.
+func TestStorePublishScanRun_TerminalRun_ReturnsErrScanRunTerminalWritesNothing(t *testing.T) {
+	for name, db := range replayDBs(t) {
+		t.Run(name, func(t *testing.T) {
+			store := component.NewStore(db)
+			ctx := context.Background()
+			componentID := replayComponent(t, db)
+			first := uploadAndRun(t, newReplayService(db, newMemBlobStore()), componentID, "1.0")
+			run, err := store.CreateScanRun(ctx, componentID, component.TriggerUpload, "", "x", "cyclonedx-json", 1)
+			require.NoError(t, err)
+			_, err = db.Exec(`UPDATE scan_runs SET status = 'failed' WHERE id = ?`, run.ID)
+			require.NoError(t, err)
+
+			err = store.PublishScanRun(ctx, componentID, run.ID, nil, 0, 0, 0, 0, 0, 0, 0)
+			assert.ErrorIs(t, err, component.ErrScanRunTerminal)
+			assert.Equal(t, first, componentPointer(t, db, componentID))
+		})
+	}
+}
