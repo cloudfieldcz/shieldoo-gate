@@ -86,6 +86,7 @@ func seedMigration051(t *testing.T, db *GateDB) migration051Fixture {
 	art(clean, ns+"_a/app", "2.0", "", "ccc")
 	status(clean, "CLEAN", "")
 	history(ns+"_a/app", "latest", "sha256:h2")
+	exec(`INSERT INTO artifact_project_usage (artifact_id, project_id, first_used_at, last_used_at, use_count) VALUES (?, ?, ?, ?, 3)`, shared, project, now, now)
 	f.denyColl = override(ns+"_a/app", "", "package", "deny", project)
 	f.allowColl = override(ns+"_a/app", "", "package", "allow", project)
 
@@ -152,6 +153,8 @@ func runMigration051Test(t *testing.T, db *GateDB) {
 		assert.Equal(t, "QUARANTINED", st, path)
 		assert.Equal(t, model.SoftReason("flagged"), reason, path)
 		assert.Equal(t, "", shaOf(m051New(path, "latest")), path)
+		assert.Equal(t, 1, count(`SELECT COUNT(*) FROM artifact_project_usage WHERE artifact_id = ? AND use_count = 3`, m051New(path, "latest")),
+			"projects see their usage under every candidate id (%s)", path)
 		st, _ = statusOf(t, db, m051New(path, "2.0"))
 		assert.Equal(t, "CLEAN", st, path)
 		assert.Equal(t, 1, count(`SELECT COUNT(*) FROM tag_digest_history WHERE ecosystem = 'docker' AND name = ?`, model.DockerUpstreamSafeName("docker.io", path)), path)

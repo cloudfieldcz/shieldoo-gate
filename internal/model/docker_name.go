@@ -124,8 +124,25 @@ func DockerUpstreamSafeName(registry, path string) string {
 // ParseDockerSafeName returns the repository a safe name stands for:
 // (registry, path) for an upstream name, ("", name) for an internal one.
 // ok is false for any other string, including legacy safe names, which are
-// not reversible.
+// not reversible, and non-canonical spellings (e.g. "_h000061" for 'a'): the
+// result re-encodes to exactly safe, so one repository has one valid name.
 func ParseDockerSafeName(safe string) (registry, path string, ok bool) {
+	registry, path, ok = parseDockerSafeName(safe)
+	if !ok {
+		return "", "", false
+	}
+	if registry == "" {
+		ok = DockerInternalSafeName(path) == safe
+	} else {
+		ok = DockerUpstreamSafeName(registry, path) == safe
+	}
+	if !ok {
+		return "", "", false
+	}
+	return registry, path, true
+}
+
+func parseDockerSafeName(safe string) (registry, path string, ok bool) {
 	switch {
 	case strings.HasPrefix(safe, DockerUpstreamSafeNamePrefix):
 		ref, ok := dockerUnescape(strings.TrimPrefix(safe, DockerUpstreamSafeNamePrefix))

@@ -379,6 +379,9 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, "failed to check artifact")
 		return
 	}
+	if refuseLegacyDockerOverride(w, artEco, artName) {
+		return
+	}
 	if !s.requireProject(w, r, body.ProjectID) {
 		return
 	}

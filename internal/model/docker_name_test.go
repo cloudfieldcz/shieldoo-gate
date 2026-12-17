@@ -74,7 +74,7 @@ func TestParseDockerSafeName_RoundTrip_ReturnsRepository(t *testing.T) {
 }
 
 func TestParseDockerSafeName_LegacyOrMalformed_NotOK(t *testing.T) {
-	for _, s := range []string{"docker_io_library_nginx", "_internal_a_b", "_pull_", "_pull_docker.io", "_pull_a_q", "_pull_a_sb_", "_pull_a_sb_xA", "_pull_a_sb_h00zz00", ""} {
+	for _, s := range []string{"docker_io_library_nginx", "_internal_a_b", "_pull_", "_pull_docker.io", "_pull_a_q", "_pull_a_sb_", "_pull_a_sb_xA", "_pull_a_sb_h00zz00", "_pull_a_sb_h000061", "_pull_a_sb_h0000E9", "_pull_a_sb_h00002f", ""} {
 		_, _, ok := ParseDockerSafeName(s)
 		assert.False(t, ok, s)
 	}

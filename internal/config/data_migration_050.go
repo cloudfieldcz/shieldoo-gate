@@ -28,7 +28,8 @@ import (
 //
 // One owner: the artifact row is copied under the new id and name, every
 // dependent row is repointed, and the legacy row is deleted. Several owners:
-// each gets a copy of the artifact row and of its artifact_status row, so a
+// each gets a copy of the artifact row, of its artifact_status row and of its
+// artifact_project_usage rows (projects keep seeing it), so a
 // quarantine (hard or soft) stays on every repository that may have been
 // affected; tags and blob refs move per repository; the legacy row stays as
 // history. A status is copied verbatim, never downgraded.
@@ -235,6 +236,14 @@ func dockerRewriteArtifact(ctx context.Context, db *sqlx.DB, spec dockerIDMigrat
 				SELECT ?, status, quarantine_reason, quarantined_at, released_at, rescan_due_at, last_scan_id
 				FROM artifact_status WHERE artifact_id = ?`, t.id, oldID); err != nil {
 				return fmt.Errorf("copy artifact status: %w", err)
+			}
+			// Projects keep seeing the image under every candidate id
+			// (over-reporting a use is the fail-closed side: a project's
+			// view and notifications never lose the quarantined image).
+			if err := exec(`INSERT INTO artifact_project_usage (artifact_id, project_id, first_used_at, last_used_at, use_count)
+				SELECT ?, project_id, first_used_at, last_used_at, use_count
+				FROM artifact_project_usage WHERE artifact_id = ?`, t.id, oldID); err != nil {
+				return fmt.Errorf("copy project usage: %w", err)
 			}
 			if err := exec(`UPDATE docker_tags SET artifact_id = ? WHERE artifact_id = ? AND repo_id = ?`, t.id, oldID, t.repoID); err != nil {
 				return fmt.Errorf("repoint tags: %w", err)
