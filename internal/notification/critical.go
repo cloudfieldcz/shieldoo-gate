@@ -31,6 +31,10 @@ type AuditWriter interface {
 // matters after a long outage; the idempotency marker does the real de-duplication.
 const DefaultLookback = 7 * 24 * time.Hour
 
+// cleanupTimeout bounds the bookkeeping that must still happen after the cycle context
+// is cancelled (claim release, audit row after a delivered mail).
+const cleanupTimeout = 5 * time.Second
+
 // CriticalNotifierConfig configures the notifier.
 type CriticalNotifierConfig struct {
 	// UIBaseURL is the admin UI origin used for links, e.g. https://gate.example.com.
@@ -205,7 +209,10 @@ func (n *CriticalNotifier) notifyProject(ctx context.Context, runs []pendingRun)
 		"component_ids":   componentIDs,
 	})
 	if n.audit != nil {
-		if err := n.audit.WriteVulnEvent(ctx, model.AuditEntry{
+		// The mail is delivered; record it even if shutdown cancelled the cycle meanwhile.
+		auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		if err := n.audit.WriteVulnEvent(auditCtx, model.AuditEntry{
 			EventType:    model.EventVulnNotificationSent,
 			ProjectID:    &projectID,
 			Reason:       fmt.Sprintf("mailed %d new CRITICAL finding(s) to %d recipient(s)", len(items), len(to)),
@@ -238,7 +245,12 @@ func (n *CriticalNotifier) claim(ctx context.Context, runID int64) (bool, error)
 	return affected == 1, nil
 }
 
+// release deletes the claims so the next cycle retries the runs. It runs on a context
+// detached from the caller's cancellation: a send aborted by shutdown (context.Canceled)
+// must still free its claims, or the runs would never be mailed.
 func (n *CriticalNotifier) release(ctx context.Context, runs []pendingRun) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
 	for _, r := range runs {
 		if _, err := n.db.ExecContext(ctx, `DELETE FROM scan_run_notifications WHERE scan_run_id = ?`, r.RunID); err != nil {
 			log.Warn().Err(err).Int64("run_id", r.RunID).Msg("notification: releasing claim")
