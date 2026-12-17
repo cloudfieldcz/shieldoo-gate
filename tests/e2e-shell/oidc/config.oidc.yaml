@@ -1,7 +1,8 @@
 # config.oidc.yaml — gate config for the opt-in OIDC session-lifetime E2E (ADR-024).
 #
 # Minimal on purpose: SQLite, local cache, every scanner that needs the Python
-# bridge or the network disabled, threat feed off. Only the admin plane matters.
+# bridge or the network disabled, threat feed off. The admin plane matters, plus
+# proxy_auth: the api-keys (PAT) routes exist only with OIDC + proxy_auth both on.
 # session_ttl / session_max_lifetime are tiny so the idle timeout and the absolute
 # cap can be observed in well under a minute. TEST-ONLY values, never production.
 
@@ -67,3 +68,7 @@ auth:
   session_ttl: "10s"             # idle timeout (slid only by POST /auth/refresh)
   session_max_lifetime: "30s"    # absolute cap from login
   cookie_insecure: true          # plain HTTP inside the compose network
+
+proxy_auth:
+  enabled: true
+  global_token_env: "SGW_PROXY_TOKEN"   # TEST-ONLY token, set in docker-compose.oidc.yml

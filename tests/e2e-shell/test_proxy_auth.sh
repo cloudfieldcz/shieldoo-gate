@@ -41,16 +41,26 @@ test_proxy_auth() {
     fi
 
     # ------------------------------------------------------------------
-    # 4. Create PAT via admin API (if admin API has API key endpoints)
+    # 4. Create PAT via admin API. The api-keys routes exist only when OIDC
+    #    auth AND proxy_auth are on (server.go SetProxyAuth). The main passes
+    #    run without OIDC, so 404 is the contract; the PAT flow runs in
+    #    tests/e2e-shell/oidc (make test-e2e-oidc).
     # ------------------------------------------------------------------
-    local create_resp
-    create_resp=$(admin_curl -sf -X POST "${E2E_ADMIN_URL}/api/v1/api-keys" \
+    local create_resp create_code create_body
+    create_body=$(mktemp)
+    create_code=$(admin_curl -s -o "$create_body" -w "%{http_code}" -X POST "${E2E_ADMIN_URL}/api/v1/api-keys" \
         -H "Content-Type: application/json" \
-        -d '{"name":"e2e-test-key"}' 2>/dev/null) || true
+        -d '{"name":"e2e-test-key"}' 2>/dev/null) || create_code="000"
+    create_resp=$(cat "$create_body")
+    rm -f "$create_body"
 
-    if [ -n "$create_resp" ]; then
+    if [ "$create_code" = "404" ]; then
+        log_pass "Proxy auth: api-keys routes not mounted without OIDC auth (404); PAT flow runs in make test-e2e-oidc"
+    elif [ "$create_code" != "201" ]; then
+        log_fail "Proxy auth: POST /api/v1/api-keys returned ${create_code}, want 404 (no OIDC) or 201"
+    else
         local pat_token
-        pat_token=$(echo "$create_resp" | jq -r '.token // empty')
+        pat_token=$(echo "$create_resp" | jq -r '.token // empty' 2>/dev/null) || pat_token=""
 
         if [ -n "$pat_token" ]; then
             log_pass "Proxy auth: created PAT via admin API"
@@ -94,10 +104,8 @@ test_proxy_auth() {
                 assert_eq "Proxy auth: revoked PAT returns 401" "401" "$status"
             fi
         else
-            log_skip "Proxy auth: PAT token empty in response, skipping PAT tests"
+            log_fail "Proxy auth: 201 from POST /api-keys without a token in the body"
         fi
-    else
-        log_skip "Proxy auth: admin API key endpoints not available (auth not enabled?)"
     fi
 
     # ------------------------------------------------------------------

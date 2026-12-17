@@ -189,33 +189,10 @@ test_docker_registry() {
         "Docker Registry: ghcr.io/jitesoft/alpine pull + scan via multi-upstream" \
         "$manifest_output" "$manifest_exit" "skip" || true
 
-    # If alpine succeeded, Trivy DB is now cached — subsequent pulls will be faster.
-    if [ "$manifest_exit" -eq 0 ]; then
-        # X-Shieldoo-Scanned header on cached manifest (instant — already cached)
-        local scanned_header
-        # `|| true` swallows the grep-no-match exit code; without it, the
-        # `set -euo pipefail` inherited from run_all.sh kills the suite when
-        # the X-Shieldoo-Scanned header is missing instead of letting the
-        # next assertion log_skip.
-        scanned_header=$(curl -s -D - -o /dev/null \
-            "${E2E_CURL_AUTH[@]}" \
-            -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
-            "${E2E_DOCKER_URL}/v2/ghcr.io/jitesoft/alpine/manifests/latest" 2>/dev/null \
-            | grep -i "X-Shieldoo-Scanned" || true)
-        if grep -qi "true" <<< "$scanned_header"; then
-            log_pass "Docker Registry: X-Shieldoo-Scanned: true on cached manifest"
-        else
-            log_skip "Docker Registry: X-Shieldoo-Scanned header not found"
-        fi
-
-        # Audit log has entries
-        local blocked_events
-        blocked_events=$(api_jq "/api/v1/audit?per_page=200" \
-            '[.data[] | select(.event_type == "BLOCKED")] | length' 2>/dev/null || echo "0")
-        assert_gte "Docker Registry: at least 2 BLOCKED audit entries" 2 "$blocked_events"
-    else
-        log_skip "Docker Registry: skipping cached manifest tests (alpine pull didn't complete)"
-    fi
+    # ghcr.io/jitesoft/alpine:latest carries CRITICAL OS CVEs (Trivy), so
+    # every policy mode quarantines it: a quarantine is the expected outcome
+    # above. The cached-manifest checks and the push tests below use the
+    # distroless image, which scans CLEAN.
 
     # Pull gcr.io/distroless/static (~2MB) — proves multi-upstream routing
     log_info "Docker Registry: pulling gcr.io/distroless/static (multi-upstream routing test)..."
@@ -225,13 +202,39 @@ test_docker_registry() {
         "Docker Registry: gcr.io/distroless/static via multi-upstream routing" \
         "$manifest_output" "$manifest_exit" "skip" || true
 
+    # Cached manifest of a CLEAN image (instant — already cached).
+    if [ "$manifest_exit" -eq 0 ]; then
+        local scanned_header
+        # `|| true` swallows the grep-no-match exit code under the
+        # `set -euo pipefail` inherited from run_all.sh.
+        scanned_header=$(curl -s -D - -o /dev/null \
+            "${E2E_CURL_AUTH[@]}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "${E2E_DOCKER_URL}/v2/gcr.io/distroless/static/manifests/latest" 2>/dev/null \
+            | grep -i "X-Shieldoo-Scanned" || true)
+        if grep -qi "true" <<< "$scanned_header"; then
+            log_pass "Docker Registry: X-Shieldoo-Scanned: true on cached manifest"
+        else
+            log_fail "Docker Registry: X-Shieldoo-Scanned header missing on the cached distroless manifest"
+        fi
+
+        # Audit log has BLOCKED entries (the disallowed registries above and
+        # the quarantined alpine pull).
+        local blocked_events
+        blocked_events=$(api_jq "/api/v1/audit?per_page=200" \
+            '[.data[] | select(.event_type == "BLOCKED")] | length' 2>/dev/null || echo "0")
+        assert_gte "Docker Registry: at least 2 BLOCKED audit entries" 2 "$blocked_events"
+    else
+        log_skip "Docker Registry: skipping cached manifest tests (distroless pull did not complete)"
+    fi
+
     # ==================================================================
     # Part 3: PUSH TESTS — push internal images via crane copy
     # ==================================================================
 
     log_info "Docker Registry: testing push to internal namespace..."
     local push_output
-    if push_output=$(_timed_crane copy "${E2E_DOCKER_REGISTRY_HOST}/ghcr.io/jitesoft/alpine:latest" "${E2E_DOCKER_REGISTRY_HOST}/myteam/testapp:v1.0" --insecure 2>&1); then
+    if push_output=$(_timed_crane copy "${E2E_DOCKER_REGISTRY_HOST}/gcr.io/distroless/static:latest" "${E2E_DOCKER_REGISTRY_HOST}/myteam/testapp:v1.0" --insecure 2>&1); then
         log_pass "Docker Registry: push to internal namespace succeeded"
 
         # Pull back the pushed image
@@ -252,8 +255,10 @@ test_docker_registry() {
     # Push to upstream namespace must be rejected (instant — no scan)
     log_info "Docker Registry: testing push rejection for upstream namespaces..."
     local push_upstream_output
-    if push_upstream_output=$(_timed_crane copy "${E2E_DOCKER_REGISTRY_HOST}/ghcr.io/jitesoft/alpine:latest" "${E2E_DOCKER_REGISTRY_HOST}/gcr.io/evil/image:v1.0" --insecure 2>&1); then
+    if push_upstream_output=$(_timed_crane copy "${E2E_DOCKER_REGISTRY_HOST}/gcr.io/distroless/static:latest" "${E2E_DOCKER_REGISTRY_HOST}/gcr.io/evil/image:v1.0" --insecure 2>&1); then
         log_fail "Docker Registry: push to gcr.io namespace should have been rejected"
+    elif grep -qi "quarantined" <<< "$push_upstream_output"; then
+        log_fail "Docker Registry: push to gcr.io refused for the source quarantine, not the namespace: ${push_upstream_output}"
     else
         log_pass "Docker Registry: push to upstream namespace (gcr.io) correctly rejected"
     fi
