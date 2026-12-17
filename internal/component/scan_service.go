@@ -261,15 +261,19 @@ func (s *scanServiceImpl) Run(ctx context.Context, runID int64) error {
 		}
 	}
 
-	// Delta vs previous run.
+	// Delta vs previous run. A component's first scan has no previous run: the
+	// delta runs against an empty set, so every unsuppressed CRITICAL/HIGH finding
+	// counts as new and trips `shdg --fail-on` (#424). Only a failed lookup skips it.
 	var newCritical, newHigh int64
 	var alerts []model.AuditEntry
 	if s.deltaFunc != nil {
 		prev, prevErr := s.store.FindPreviousSuccessfulRun(ctx, run.ComponentID, run.ID)
-		if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
-			log.Warn().Err(prevErr).Msg("scan_service: previous run lookup")
+		if errors.Is(prevErr, sql.ErrNoRows) {
+			prev, prevErr = nil, nil
 		}
-		if prevErr == nil {
+		if prevErr != nil {
+			log.Warn().Err(prevErr).Msg("scan_service: previous run lookup")
+		} else {
 			newCritical, newHigh, alerts, err = s.deltaFunc(ctx, run, prev, result.Findings)
 			if err != nil {
 				log.Warn().Err(err).Msg("scan_service: delta compute")

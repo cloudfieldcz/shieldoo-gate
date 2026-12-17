@@ -846,7 +846,7 @@ Screen 1 list queries run as a single SELECT per component.
 | `finished_at` | TIMESTAMPTZ | Run completion |
 | `scanner_status` | TEXT NOT NULL DEFAULT '' | JSON object `{scannerName: status}` |
 | `critical_count` / `high_count` / `medium_count` / `low_count` | INTEGER | Severity tallies post-suppression |
-| `new_critical_count` / `new_high_count` | INTEGER | Δ vs the previous successful run |
+| `new_critical_count` / `new_high_count` | INTEGER | Δ vs the previous successful run (unsuppressed only); on a component's first run it equals `critical_count` / `high_count` |
 | `component_count` | INTEGER NOT NULL DEFAULT 0 | Number of CycloneDX components in the SBOM |
 | `error_message` | TEXT NOT NULL DEFAULT '' | Populated when `status='failed'` |
 | `integrity_violated` | BOOLEAN NOT NULL DEFAULT FALSE | True when SBOM SHA-256 mismatches blob on read |
