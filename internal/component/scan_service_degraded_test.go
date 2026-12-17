@@ -384,3 +384,32 @@ func TestScanServiceRun_HealthyScannerLowerSeverity_KeepsHigherWhileDegraded(t *
 	assert.Equal(t, int64(1), second.CriticalCount)
 	assert.Zero(t, second.HighCount)
 }
+
+// #426: a scanner whose finding set is complete (OSV error from one unfetchable record)
+// still scored this finding. Its real, lower severity wins; only an unknown-severity
+// placeholder is replaced. Otherwise one permanent 404 would pin an old CRITICAL forever.
+func TestScanServiceRun_CompleteScannerRealLowerSeverity_NotRaised(t *testing.T) {
+	db := newTestDB(t)
+	blobs := newMemBlobStore()
+	audit := &recordingAudit{}
+	compID := newComponent(t, db, "app")
+	body := sbomWith("lodash@4.17.20")
+
+	prev := detected("CVE-A", "lodash", "4.17.20", component.SeverityCritical, `["osv"]`)
+	prev.CVSSScore = 9.8
+	runWith(t, db, blobs, audit, compID, body, &statusScanner{status: bothOK, findings: []*component.ScanFinding{prev}})
+	cur := detected("CVE-A", "lodash", "4.17.20", component.SeverityHigh, `["osv"]`)
+	cur.Summary = "rescored"
+	cur.CVSSScore = 7.5
+	second := runWith(t, db, blobs, audit, compID, body, &statusScanner{
+		status:   map[string]string{"osv": "error", "trivy": "ok"},
+		complete: map[string]bool{"osv": true},
+		findings: []*component.ScanFinding{cur},
+	})
+	got := cvesOf(t, db, second.ID)
+	require.Contains(t, got, "CVE-A")
+	assert.Equal(t, component.SeverityHigh, got["CVE-A"].Severity, "the complete scanner's real score wins")
+	assert.InDelta(t, 7.5, got["CVE-A"].CVSSScore, 0.001)
+	assert.Equal(t, "rescored", got["CVE-A"].Summary)
+	assert.Zero(t, second.CriticalCount)
+}

@@ -85,10 +85,12 @@ func sbomPackageSet(body []byte) (map[[2]string]struct{}, error) {
 //     the active ignores are re-applied to it like any other finding. A scanner that
 //     covered every package and only lacks details (OSV records it could not fetch)
 //     vouches for its finding set: a finding it no longer reports is resolved;
-//   - present with a lower severity: the previous severity, CVSS and summary are kept,
-//     as the max rule would have done with the scanner up. This also applies when the
-//     lower severity comes from a healthy scanner: detection wins over a possibly
-//     stale score until the degraded scanner answers again;
+//   - present with a lower severity, and the degraded scanner is partial: the previous
+//     severity, CVSS and summary are kept, as the max rule would have done with the
+//     scanner up. This also applies when the lower severity comes from a healthy
+//     scanner: detection wins over a possibly stale score until the degraded scanner
+//     answers again. A complete scanner did score the finding, so only its
+//     unknown-severity placeholder is replaced, never a real lower score;
 //   - present either way: detected_by keeps the degraded scanner, so a second outage in
 //     a row still carries it.
 //
@@ -136,15 +138,21 @@ func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run, prev *S
 			continue
 		}
 		if cur, ok := current[keyOf(pf)]; ok {
-			if severityRank(pf.Severity) > severityRank(cur.Severity) {
-				cur.Severity = pf.Severity
-				// Always the previous summary, even empty: a placeholder
-				// ("severity unknown: …") must never sit next to a known severity.
-				cur.Summary = pf.Summary
-				raised++
-			}
-			if pf.CVSSScore > cur.CVSSScore {
-				cur.CVSSScore = pf.CVSSScore
+			// A partial scanner may not have scored this finding at all, so the
+			// previous severity stays. A complete one did score it: only its
+			// unknown-severity placeholder is replaced, never a real lower score
+			// (else one unfetchable record would pin an old CRITICAL forever).
+			if partial || isUnknownSeverity(cur) {
+				if severityRank(pf.Severity) > severityRank(cur.Severity) {
+					cur.Severity = pf.Severity
+					// Always the previous summary, even empty: a placeholder
+					// ("severity unknown: …") must never sit next to a known severity.
+					cur.Summary = pf.Summary
+					raised++
+				}
+				if pf.CVSSScore > cur.CVSSScore {
+					cur.CVSSScore = pf.CVSSScore
+				}
 			}
 			if cur.FixedVersion == "" {
 				cur.FixedVersion = pf.FixedVersion
@@ -194,6 +202,15 @@ func (s *scanServiceImpl) carryForwardDegraded(ctx context.Context, run, prev *S
 		Int("severity_kept", raised).
 		Int("not_in_sbom", notInSBOM).
 		Msg("scan_service: scanner degraded, previous findings carried forward instead of resolved")
+}
+
+// unknownSeverityPrefix starts the summary a manifest scanner gives a finding whose
+// severity it could not determine (manifest.Finding.SeverityUnknown, reported at INFO).
+const unknownSeverityPrefix = "severity unknown:"
+
+// isUnknownSeverity reports whether f is such a placeholder.
+func isUnknownSeverity(f *ScanFinding) bool {
+	return severityRank(f.Severity) == 0 && strings.HasPrefix(f.Summary, unknownSeverityPrefix)
 }
 
 func unionSorted(a, b []string) []string {

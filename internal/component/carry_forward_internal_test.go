@@ -37,3 +37,9 @@ func TestSBOMPackageSet_NamesAndPurls_LowercasedPairs(t *testing.T) {
 func TestUnionSorted_Overlap_Deduplicated(t *testing.T) {
 	assert.Equal(t, []string{"osv", "trivy"}, unionSorted([]string{"trivy"}, []string{"osv", "trivy"}))
 }
+
+func TestIsUnknownSeverity_Placeholder_True(t *testing.T) {
+	assert.True(t, isUnknownSeverity(&ScanFinding{Severity: "INFO", Summary: "severity unknown: the OSV record could not be fetched"}))
+	assert.False(t, isUnknownSeverity(&ScanFinding{Severity: "INFO", Summary: "informational"}))
+	assert.False(t, isUnknownSeverity(&ScanFinding{Severity: SeverityHigh, Summary: "severity unknown: x"}))
+}
