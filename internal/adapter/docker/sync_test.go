@@ -631,6 +631,7 @@ func TestSyncService_TagMoveConcurrentCacheHit_NoIntegrityQuarantine(t *testing.
 		_, _ = w.Write(newManifest)
 	})
 
+	db.SetMaxOpenConns(1) // ":memory:" is per connection; the GET and the sync run concurrently
 	repo, artifactID := seedCachedNginxLatest(t, db, store, oldManifest)
 
 	blocking := &blockingPutCache{CacheStore: store, inPut: make(chan struct{}), release: make(chan struct{})}
@@ -721,4 +722,39 @@ func TestSyncService_TagMoveQuarantined_DropsStaleCachedManifest(t *testing.T) {
 	assert.Equal(t, "QUARANTINED", status)
 	_, err := store.Get(context.Background(), artifactID)
 	assert.ErrorIs(t, err, cache.ErrNotFound, "the previous digest's manifest must not stay cached under the quarantined row")
+}
+
+// failingPutCache fails every Put, like an unreachable object store.
+type failingPutCache struct{ cache.CacheStore }
+
+func (failingPutCache) Put(context.Context, scanner.Artifact, string) error {
+	return errors.New("object store unavailable")
+}
+
+// A tag move whose cache write fails must leave a cache miss, never the old
+// manifest next to the new DB sha256 (which a cache hit would turn into an
+// irreversible integrity quarantine) (#416).
+func TestSyncService_TagMoveCachePutFails_LeavesCacheMissNotStaleManifest(t *testing.T) {
+	newManifest := []byte(`{"schemaVersion":2,"config":{"digest":"sha256:moved"}}`)
+	a, upstream, db, store := setupTestDocker(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.docker.distribution.manifest.v2+json")
+		_, _ = w.Write(newManifest)
+	})
+	repo, artifactID := seedCachedNginxLatest(t, db, store, []byte(`{"schemaVersion":2,"config":{"digest":"sha256:old"}}`))
+
+	svc := docker.NewSyncService(db, failingPutCache{store}, scanner.NewEngine(nil, 30*time.Second, 0),
+		policy.NewEngine(policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious}, db),
+		docker.NewRegistryResolver(config.DockerUpstreamConfig{DefaultRegistry: upstream.URL}),
+		config.DockerSyncConfig{Enabled: true, RescanInterval: "24h", MaxConcurrent: 1})
+	svc.SyncRepositoryByID(context.Background(), repo.ID)
+
+	_, err := store.Get(context.Background(), artifactID)
+	assert.ErrorIs(t, err, cache.ErrNotFound, "the previous manifest must not stay cached under the moved tag")
+
+	// A pull after the failed write is no integrity violation.
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v2/library/nginx/manifests/latest", nil))
+	var status string
+	require.NoError(t, db.QueryRow(`SELECT status FROM artifact_status WHERE artifact_id = ?`, artifactID).Scan(&status))
+	assert.Equal(t, "CLEAN", status)
 }

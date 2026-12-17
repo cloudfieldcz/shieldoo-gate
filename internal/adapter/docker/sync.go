@@ -324,6 +324,15 @@ func (s *SyncService) syncTag(ctx context.Context, repo DockerRepository, tag Do
 		}
 
 		if s.cache != nil {
+			// Drop the previous manifest first: the row already holds the new
+			// sha256, so if the write below fails the entry must be a miss
+			// (re-fetch), never the old manifest (an integrity quarantine on
+			// the next cache hit). Object stores keep one object per content
+			// sha256, so without this the old object could also stay next
+			// to the new one (#416).
+			if err := s.cache.Delete(ctx, artifactID); err != nil && !errors.Is(err, cache.ErrNotFound) {
+				log.Warn().Err(err).Str("artifact", artifactID).Msg("docker sync: dropping the previous cached manifest failed")
+			}
 			cacheTmp, err := writeManifestToTemp(manifestBytes)
 			if err == nil {
 				defer os.Remove(cacheTmp)

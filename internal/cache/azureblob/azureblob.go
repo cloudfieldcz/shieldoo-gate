@@ -180,6 +180,16 @@ func (s *AzureBlobStore) Put(ctx context.Context, artifact scanner.Artifact, loc
 	if err != nil {
 		return fmt.Errorf("azure blob cache: uploading %s to %s/%s: %w", localPath, s.containerName, key, err)
 	}
+	// The name embeds the content sha256: drop the ID's other blobs, so a
+	// changed content (a Docker tag moved by sync) never leaves the old blob
+	// for Get to pick (#416).
+	prefix, err := s.objectKeyPrefixFromID(artifact.ID)
+	if err != nil {
+		return err
+	}
+	if err := s.deleteDirectChildren(ctx, prefix, key); err != nil {
+		return fmt.Errorf("azure blob cache: removing stale blobs of %s: %w", artifact.ID, err)
+	}
 
 	log.Debug().
 		Str("key", key).
@@ -292,7 +302,15 @@ func (s *AzureBlobStore) Delete(ctx context.Context, artifactID string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.deleteDirectChildren(ctx, prefix, ""); err != nil {
+		return fmt.Errorf("azure blob cache: deleting %s: %w", artifactID, err)
+	}
+	return nil
+}
 
+// deleteDirectChildren deletes the blobs directly under prefix (one artifact
+// ID's own blobs; deeper names belong to longer IDs), except keep.
+func (s *AzureBlobStore) deleteDirectChildren(ctx context.Context, prefix, keep string) error {
 	pager := s.containerClient().NewListBlobsHierarchyPager("/", &container.ListBlobsHierarchyOptions{
 		Prefix: &prefix,
 	})
@@ -300,20 +318,18 @@ func (s *AzureBlobStore) Delete(ctx context.Context, artifactID string) error {
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("azure blob cache: listing blobs for delete %s: %w", artifactID, err)
+			return fmt.Errorf("listing blobs under %s: %w", prefix, err)
 		}
 		for _, blob := range page.Segment.BlobItems {
-			// Only this artifact's own blob; deeper names belong to longer IDs.
-			if blob.Name == nil || !cache.IsDirectChild(prefix, *blob.Name) {
+			if blob.Name == nil || *blob.Name == keep || !cache.IsDirectChild(prefix, *blob.Name) {
 				continue
 			}
 			_, err := s.client.DeleteBlob(ctx, s.containerName, *blob.Name, nil)
 			if err != nil {
-				return fmt.Errorf("azure blob cache: deleting %s/%s: %w", s.containerName, *blob.Name, err)
+				return fmt.Errorf("deleting %s/%s: %w", s.containerName, *blob.Name, err)
 			}
 		}
 	}
-
 	return nil
 }
 
