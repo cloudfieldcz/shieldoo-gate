@@ -25,6 +25,9 @@ REASONING_EFFORT_ENV = "AI_SCANNER_REASONING_EFFORT"
 # the deployment supports.
 VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 
+# Invalid values already warned about: warn once per value, not on every call.
+_warned_invalid_efforts: set[str] = set()
+
 
 def reasoning_effort() -> str | None:
     """Return the configured reasoning effort, or None when it should be omitted."""
@@ -32,10 +35,25 @@ def reasoning_effort() -> str | None:
     if not raw:
         return None
     if raw not in VALID_REASONING_EFFORTS:
+        if raw in _warned_invalid_efforts:
+            return None
+        _warned_invalid_efforts.add(raw)
         logger.warning("llm_params: ignoring invalid %s=%r (valid: %s)",
                        REASONING_EFFORT_ENV, raw, ", ".join(sorted(VALID_REASONING_EFFORTS)))
         return None
     return raw
+
+
+def describe_empty_response(resp) -> str:
+    """Summarise why a completion came back without content (for logs/UNKNOWN)."""
+    choice = resp.choices[0] if getattr(resp, "choices", None) else None
+    finish = getattr(choice, "finish_reason", None)
+    usage = getattr(resp, "usage", None)
+    details = getattr(usage, "completion_tokens_details", None)
+    return (f"finish_reason={finish} "
+            f"prompt_tokens={getattr(usage, 'prompt_tokens', None)} "
+            f"completion_tokens={getattr(usage, 'completion_tokens', None)} "
+            f"reasoning_tokens={getattr(details, 'reasoning_tokens', None)}")
 
 
 def completion_params(max_completion_tokens: int, *, json_mode: bool = False) -> dict:

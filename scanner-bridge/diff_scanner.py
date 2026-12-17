@@ -21,7 +21,7 @@ import re
 from extractors_diff import EXTRACTORS, DiffPayload, empty_payload
 
 import ai_scanner  # shared OpenAI client + model
-from llm_params import completion_params
+from llm_params import completion_params, describe_empty_response
 
 logger = logging.getLogger(__name__)
 
@@ -284,8 +284,10 @@ async def _call_llm(prompt: str, prompt_version: str) -> dict:
             timeout=LLM_TIMEOUT_SECONDS,
         )
         raw = resp.choices[0].message.content
-        if raw is None:
-            return _unknown("LLM returned empty content (finish_reason=length or content_filter)")
+        if not raw:
+            why = describe_empty_response(resp)
+            logger.warning("diff_scanner: LLM returned empty content model=%s %s", ai_scanner._model, why)
+            return _unknown(f"LLM returned empty content ({why})")
         parsed = json.loads(raw)
     except json.JSONDecodeError as e:
         logger.error("diff_scanner: LLM returned invalid JSON: %s", e)

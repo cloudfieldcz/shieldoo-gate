@@ -12,7 +12,7 @@ import pathlib
 from openai import AsyncAzureOpenAI, AsyncOpenAI
 
 from extractors import EXTRACTORS
-from llm_params import completion_params
+from llm_params import completion_params, describe_empty_response
 
 logger = logging.getLogger(__name__)
 
@@ -100,8 +100,9 @@ async def _call_llm(content: str) -> dict:
 
         raw = resp.choices[0].message.content
         if not raw:
-            finish = getattr(resp.choices[0], "finish_reason", None)
-            return _unknown(f"LLM returned empty content (finish_reason={finish})")
+            why = describe_empty_response(resp)
+            logger.warning("ai_scanner: LLM returned empty content model=%s %s", _model, why)
+            return _unknown(f"LLM returned empty content ({why})")
         parsed = json.loads(raw)
         # Ensure required fields.
         parsed.setdefault("verdict", "UNKNOWN")

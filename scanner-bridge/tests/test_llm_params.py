@@ -54,11 +54,21 @@ class TestCompletionParams:
         assert "reasoning_effort" not in llm_params.completion_params(100)
 
     def test_completion_params_invalid_effort_omitted_and_warned(self, monkeypatch, caplog):
+        monkeypatch.setattr(llm_params, "_warned_invalid_efforts", set())
         monkeypatch.setenv("AI_SCANNER_REASONING_EFFORT", "turbo")
         with caplog.at_level(logging.WARNING):
             params = llm_params.completion_params(100)
         assert "reasoning_effort" not in params
         assert "turbo" in caplog.text
+
+
+    def test_completion_params_invalid_effort_warns_only_once(self, monkeypatch, caplog):
+        monkeypatch.setattr(llm_params, "_warned_invalid_efforts", set())
+        monkeypatch.setenv("AI_SCANNER_REASONING_EFFORT", "turbo")
+        with caplog.at_level(logging.WARNING):
+            for _ in range(5):
+                llm_params.completion_params(100)
+        assert sum("turbo" in r.getMessage() for r in caplog.records) == 1
 
 
 # --- default model ------------------------------------------------------------
@@ -75,11 +85,14 @@ def test_build_client_default_deployment_is_gpt_6_luna(monkeypatch):
 
 # --- call sites -----------------------------------------------------------------
 
-def _fake_client(content):
+def _fake_client(content, finish_reason="stop"):
     captured = {}
     resp = types.SimpleNamespace(
-        choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content), finish_reason="stop")],
-        usage=types.SimpleNamespace(total_tokens=42),
+        choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=content), finish_reason=finish_reason)],
+        usage=types.SimpleNamespace(
+            total_tokens=4142, prompt_tokens=46, completion_tokens=4096,
+            completion_tokens_details=types.SimpleNamespace(reasoning_tokens=4096),
+        ),
     )
 
     async def fake_create(**kwargs):
@@ -119,6 +132,30 @@ async def test_ai_scanner_call_llm_empty_content_returns_unknown(monkeypatch):
     out = await ai_scanner._call_llm("Package: x 1.0 (ecosystem: pypi)")
     assert out["verdict"] == "UNKNOWN"
     assert "empty content" in out["explanation"]
+
+
+@pytest.mark.asyncio
+async def test_ai_scanner_empty_content_logs_warning_with_finish_reason_and_usage(monkeypatch, caplog):
+    client, _ = _fake_client(None, finish_reason="length")
+    monkeypatch.setattr(ai_scanner, "_client", client)
+    with caplog.at_level(logging.WARNING):
+        out = await ai_scanner._call_llm("Package: x 1.0 (ecosystem: pypi)")
+    assert out["verdict"] == "UNKNOWN"
+    msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("finish_reason=length" in m and "completion_tokens=4096" in m and "reasoning_tokens=4096" in m
+               for m in msgs), msgs
+
+
+@pytest.mark.asyncio
+async def test_diff_scanner_empty_content_logs_warning_with_finish_reason_and_usage(monkeypatch, caplog):
+    client, _ = _fake_client(None, finish_reason="length")
+    monkeypatch.setattr(ai_scanner, "_client", client)
+    with caplog.at_level(logging.WARNING):
+        out = await diff_scanner._call_llm("<diff></diff>", "abc123")
+    assert out["verdict"] == "UNKNOWN"
+    assert "finish_reason=length" in out["explanation"]
+    msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("finish_reason=length" in m and "reasoning_tokens=4096" in m for m in msgs), msgs
 
 
 @pytest.mark.asyncio
