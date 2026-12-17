@@ -433,7 +433,15 @@ func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, 
 	shared := e.sharedVerdict(ctx, st)
 
 	var result PolicyResult
-	if id, kind, ok := e.lookupOverride(ctx, artifact.Ecosystem, artifact.Name, artifact.Version); ok {
+	id, kind, ok := e.lookupOverride(ctx, artifact.Ecosystem, artifact.Name, artifact.Version)
+	switch {
+	case ok && kind == OverrideKindAllow && isHardBlock(shared):
+		// Security invariant 1: a project ALLOW override never serves a
+		// hard verdict (threat feed, hash verifier). The first fetch has no
+		// artifact_status row yet, so the serve gate cannot catch it; the
+		// result must already block. A DENY override still applies.
+		result = shared
+	case ok:
 		// DB override: deny and allow both intentionally bypass scanner availability.
 		result = PolicyResult{OverrideID: id, OverrideKind: kind, ScanUnavailable: shared.ScanUnavailable}
 		if kind == OverrideKindDeny {
@@ -443,12 +451,22 @@ func (e *Engine) EvaluateReport(ctx context.Context, artifact scanner.Artifact, 
 			result.Action = ActionAllow
 			result.Reason = fmt.Sprintf("project policy override (allow): %s:%s:%s [override_id=%d]", artifact.Ecosystem, artifact.Name, artifact.Version, id)
 		}
-	} else {
+	default:
 		result = e.evaluateBase(ctx, st)
 	}
 	result.BaseAction = shared.Action
 	result.BaseReason = shared.Reason
 	return result
+}
+
+// isHardBlock reports whether a shared verdict refuses the artifact with a
+// hard quarantine reason, which no project ALLOW override may accept.
+func isHardBlock(shared PolicyResult) bool {
+	switch shared.Action {
+	case ActionBlock, ActionQuarantine:
+		return model.IsHardQuarantine(shared.Reason)
+	}
+	return false
 }
 
 // evalState memoizes the project-independent scan step, so one request
