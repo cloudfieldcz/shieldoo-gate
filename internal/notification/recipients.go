@@ -98,6 +98,14 @@ func (s *RecipientStore) Replace(ctx context.Context, projectID int64, emails []
 		return 0, 0, fmt.Errorf("notification: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Take the write lock with the first statement: on SQLite (WAL) a
+	// transaction that reads before it writes fails with
+	// SQLITE_BUSY_SNAPSHOT when another writer commits in between; a leading
+	// write waits for the lock (busy_timeout) instead. It matches no row.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM project_notification_recipients WHERE project_id = ? AND email = ''`, projectID); err != nil {
+		return 0, 0, fmt.Errorf("notification: taking write lock: %w", err)
+	}
 
 	var current []string
 	if err := tx.SelectContext(ctx, &current,

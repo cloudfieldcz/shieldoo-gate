@@ -384,16 +384,16 @@ test_typosquat() {
 
     # ------------------------------------------------------------------
     # 6h. gomod typosquat: "github.com/spf13/vipper" is ed=1 from
-    # "github.com/spf13/viper". The block returns HTTP 410 Gone (GOPROXY
-    # convention), and the slash-bearing artifact ID requires both %2F
+    # "github.com/spf13/viper". The block returns HTTP 403 (not 404/410, on
+    # which GOPROXY=gate,direct would fall through), and the slash-bearing artifact ID requires both %2F
     # (slashes) and %2A (star) URL-encoding for the Release endpoint.
     # ------------------------------------------------------------------
     local gomod_typo_status
     gomod_typo_status=$(curl -s -o /dev/null -w "%{http_code}" \
         "${E2E_CURL_AUTH[@]}" \
         "${E2E_GOMOD_URL}/github.com/spf13/vipper/@v/v1.0.0.info")
-    if [ "$gomod_typo_status" = "410" ]; then
-        log_pass "Typosquat: gomod typosquat 'github.com/spf13/vipper' blocked with HTTP 410"
+    if [ "$gomod_typo_status" = "403" ]; then
+        log_pass "Typosquat: gomod typosquat 'github.com/spf13/vipper' blocked with HTTP 403"
         local gomod_id_enc="go:github.com%2Fspf13%2Fvipper:%2A"
         local gomod_status_persist
         gomod_status_persist=$(api_jq "/api/v1/artifacts/${gomod_id_enc}" '.status.status' 2>/dev/null || echo "MISSING")
@@ -423,8 +423,8 @@ test_typosquat() {
     gomod_list_status=$(curl -s -o /dev/null -w "%{http_code}" \
         "${E2E_CURL_AUTH[@]}" \
         "${E2E_GOMOD_URL}/github.com/spf13/vipper/@v/list")
-    if [ "$gomod_list_status" = "410" ]; then
-        log_fail "Typosquat: gomod /@v/list must not be gated (decision B), got 410"
+    if [ "$gomod_list_status" = "403" ]; then
+        log_fail "Typosquat: gomod /@v/list must not be gated (decision B), got 403"
     else
         log_pass "Typosquat: gomod /@v/list passes through without typosquat block (HTTP $gomod_list_status)"
     fi

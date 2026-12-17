@@ -124,3 +124,36 @@ test('revoked legacy global row is labelled when "Active only" is off', async ({
   await expect(legacy).toContainText('Revoked')
   await expect(legacy.getByRole('button', { name: 'Revoke' })).toHaveCount(0)
 })
+
+// Revoke on the Overrides page asks for confirmation; a failed DELETE is
+// shown in the dialog instead of being swallowed.
+test('revoke asks for confirmation and shows a failure', async ({ page }) => {
+  await mockOverrides(page)
+  const deletes: string[] = []
+  let reply = 500
+  await page.route('**/api/v1/overrides/13', (route) => {
+    if (route.request().method() !== 'DELETE') return route.fallback()
+    deletes.push(route.request().url())
+    return reply === 200
+      ? route.fulfill({ json: { status: 'revoked', id: '13' } })
+      : route.fulfill({ status: 500, json: { error: 'failed to revoke override' } })
+  })
+  await page.goto('/overrides')
+
+  await page.getByTestId('override-row-13').getByRole('button', { name: 'Revoke' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('npm/left-pad')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(deletes).toHaveLength(0)
+
+  await page.getByTestId('override-row-13').getByRole('button', { name: 'Revoke' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoke' }).click()
+  await expect(page.getByRole('dialog').getByRole('alert')).toContainText('Revoke failed')
+  expect(deletes).toHaveLength(1)
+
+  reply = 200
+  await page.getByRole('dialog').getByRole('button', { name: 'Revoke' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  expect(deletes).toHaveLength(2)
+})

@@ -114,6 +114,14 @@ func TestEvaluateLicensesOnly_NoSBOM_OnSBOMErrorAllow_ReturnsAllow(t *testing.T)
 
 	result := engine.EvaluateLicensesOnly(context.Background(), "npm:unknown:1.0")
 	assert.Equal(t, policy.ActionAllow, result.Action)
+	assert.True(t, result.LicenseMetadataMissing, "the quarantine gate must know no license was evaluated")
+}
+
+func TestEvaluateLicensesOnly_StoredLicenses_MetadataMissingFalse(t *testing.T) {
+	engine, db, store := newLicenseEngine(t, []string{"GPL-3.0-only"}, nil, "")
+	seedArtifactWithLicenses(t, db, store, "npm:chalk:5.4.1", []string{"MIT"})
+
+	assert.False(t, engine.EvaluateLicensesOnly(context.Background(), "npm:chalk:5.4.1").LicenseMetadataMissing)
 }
 
 func TestEvaluateLicensesOnly_DisabledPolicy_ReturnsAllow(t *testing.T) {
@@ -230,4 +238,18 @@ func TestEvaluateLicensesOnly_NoProjectContext_DoesNotApplyProjectOverride(t *te
 	result := engine.EvaluateLicensesOnly(context.Background(), "npm:chalk:5.4.1")
 	assert.Equal(t, policy.ActionAllow, result.Action,
 		"per-project deny must not apply when no project is on context (re-evaluator path)")
+}
+
+func TestEvaluateLicensesOnly_EmptyLicenseList_MetadataMissingFalse(t *testing.T) {
+	engine, db, _ := newLicenseEngine(t, []string{"GPL-3.0-only"}, nil, "")
+	_, err := db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES ('npm:none:1.0', 'npm', 'none', '1.0', 'u', 's', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '/tmp')`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO sbom_metadata (artifact_id, format, blob_path, size_bytes, component_count, licenses_json, generated_at, generator)
+		VALUES ('npm:none:1.0', 'cyclonedx-json', '', 0, 0, '[]', CURRENT_TIMESTAMP, 'trivy')`)
+	require.NoError(t, err)
+
+	r := engine.EvaluateLicensesOnly(context.Background(), "npm:none:1.0")
+	assert.Equal(t, policy.ActionAllow, r.Action)
+	assert.False(t, r.LicenseMetadataMissing, "an empty list is an evaluation, not missing metadata")
 }

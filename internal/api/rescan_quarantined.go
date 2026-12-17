@@ -16,8 +16,7 @@ func (s *Server) handleRescanQuarantined(w http.ResponseWriter, r *http.Request)
 	// Count quarantined artifacts first.
 	var count int
 	if err := s.db.QueryRowContext(r.Context(),
-		`SELECT COUNT(*) FROM artifact_status WHERE status = 'QUARANTINED' AND quarantine_reason LIKE ?`,
-		model.SQLSoftQuarantineLike,
+		`SELECT COUNT(*) FROM artifact_status WHERE status = 'QUARANTINED' AND `+model.SQLIsSoftQuarantine("quarantine_reason"),
 	).Scan(&count); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to count quarantined artifacts")
 		return
@@ -34,8 +33,8 @@ func (s *Server) handleRescanQuarantined(w http.ResponseWriter, r *http.Request)
 	// Queue soft quarantines only: a later scan must not overwrite a hard
 	// quarantine (ADR-023).
 	_, err := s.db.ExecContext(r.Context(),
-		`UPDATE artifact_status SET status = 'PENDING_SCAN', rescan_due_at = ? WHERE status = 'QUARANTINED' AND quarantine_reason LIKE ?`,
-		now, model.SQLSoftQuarantineLike)
+		`UPDATE artifact_status SET status = 'PENDING_SCAN', rescan_due_at = ? WHERE status = 'QUARANTINED' AND `+model.SQLIsSoftQuarantine("quarantine_reason"),
+		now)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to queue rescans")
 		return

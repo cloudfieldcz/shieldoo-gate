@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import axios from 'axios'
 import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { artifactsApi, artifactLicensesApi, projectsApi } from '../api/client'
@@ -25,11 +26,22 @@ interface ArtifactDetailBySearchProps {
 
 type ArtifactDetailPanelProps = ArtifactDetailByIdProps | ArtifactDetailBySearchProps
 
+/** Turns a failed artifact action into a message for the panel. */
+function actionErrorMessage(action: string, e: unknown): string {
+  if (axios.isAxiosError(e)) {
+    const data = e.response?.data as { error?: string } | undefined
+    if (data?.error) return `${action} failed: ${data.error}`
+    if (e.response?.status) return `${action} failed (HTTP ${e.response.status}).`
+  }
+  return `${action} failed. Try again.`
+}
+
 export default function ArtifactDetailPanel({ artifactId, search, onClose }: ArtifactDetailPanelProps) {
   const qc = useQueryClient()
   const [showScanHistory, setShowScanHistory] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [releaseOpen, setReleaseOpen] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
 
   // When search props are provided, resolve the real artifact ID via list API.
   const searchQuery = useQuery({
@@ -59,19 +71,23 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
 
   const rescanMutation = useMutation({
     mutationFn: (id: string) => artifactsApi.rescan(id),
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['artifacts'] })
       void qc.invalidateQueries({ queryKey: ['artifact-detail', resolvedId] })
     },
+    onError: (e) => setActionError(actionErrorMessage('Rescan', e)),
   })
 
   const quarantineMutation = useMutation({
     mutationFn: ({ id, scope }: { id: string; scope?: 'file' | 'version' }) =>
       artifactsApi.quarantine(id, scope),
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['artifacts'] })
       void qc.invalidateQueries({ queryKey: ['artifact-detail', resolvedId] })
     },
+    onError: (e) => setActionError(actionErrorMessage('Quarantine', e)),
   })
 
   const deleteMutation = useMutation({
@@ -317,6 +333,12 @@ export default function ArtifactDetailPanel({ artifactId, search, onClose }: Art
             </div>
           )}
         </div>
+
+        {actionError && (
+          <p role="alert" data-testid="artifact-action-error" className="text-xs text-red-700 bg-red-50 border border-red-200 rounded px-3 py-2">
+            {actionError}
+          </p>
+        )}
 
         {releaseOpen && (
           <ReleaseDialog

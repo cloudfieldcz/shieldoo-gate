@@ -400,3 +400,16 @@ func TestCriticalNotifier_Claim_AlreadyClaimed_ReturnsFalseNoError(t *testing.T)
 	require.NoError(t, err, "a concurrent claim is not an error")
 	assert.False(t, ok)
 }
+
+func TestCriticalNotifier_RunCycle_DisabledProject_NotNotified(t *testing.T) {
+	h := newHarness(t)
+	p := seedProject(t, h.db, "off")
+	h.setRecipients(t, p, "ops@example.com")
+	c := seedComponent(t, h.db, p, "api")
+	seedRun(t, h.db, c, "rescan", 1, finding{"CVE-2026-1111", "urllib3", "1.26.0", "CRITICAL"})
+	_, err := h.db.Exec(`UPDATE projects SET enabled = FALSE WHERE id = ?`, p)
+	require.NoError(t, err)
+
+	require.NoError(t, h.n.RunCycle(context.Background()))
+	assert.Empty(t, h.mailer.sent)
+}

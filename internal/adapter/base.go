@@ -647,7 +647,7 @@ func InsertArtifact(db *config.GateDB, artifactID string, artifact model.Artifac
 		     quarantined_at = EXCLUDED.quarantined_at, released_at = EXCLUDED.released_at,
 		     rescan_due_at = EXCLUDED.rescan_due_at, last_scan_id = EXCLUDED.last_scan_id
 		 WHERE NOT (artifact_status.status = 'QUARANTINED'
-		            AND (artifact_status.quarantine_reason IS NULL OR artifact_status.quarantine_reason NOT LIKE ?))`,
+		            AND (artifact_status.quarantine_reason IS NULL OR NOT (`+model.SQLIsSoftQuarantine("artifact_status.quarantine_reason")+`)))`,
 		artifactID,
 		status.Status,
 		status.QuarantineReason,
@@ -655,7 +655,6 @@ func InsertArtifact(db *config.GateDB, artifactID string, artifact model.Artifac
 		status.ReleasedAt,
 		rescanDueAt,
 		status.LastScanID,
-		model.SQLSoftQuarantineLike,
 	)
 	if err != nil {
 		return fmt.Errorf("adapter: inserting artifact status for %s: %w", artifactID, err)

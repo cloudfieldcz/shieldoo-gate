@@ -153,10 +153,10 @@ The scanner seeds the `popular_packages` table from embedded data on first run. 
 | NuGet | package id, any case (`Newtonsoft.Json`) | `nuget:<lowercase id>:*` (`nuget:newtonsoft.json:*`, see [NuGet Adapter](adapters.md#nuget-adapter)) | 403 |
 | Maven | `groupId:artifactId` (`com.google.guava:guava`) | `maven:groupId:artifactId:*` (4-segment) | 403 |
 | RubyGems | bare gem name (`rails`) | `rubygems:name:*` | 403 |
-| Go (`gomod`) | full module path (`github.com/spf13/viper`) | `go:modulePath:*` | **410 Gone** (GOPROXY convention) |
+| Go (`gomod`) | full module path (`github.com/spf13/viper`) | `go:modulePath:*` | **403** (not 404/410: on those `GOPROXY=gate,direct` would fall through to the origin) |
 | Docker | bare image name (`nginx`); `library/` prefix is stripped before scanning Docker Hub paths | `docker:safeName:*` | 403 |
 
-Typosquat blocks are uniformly identified by `audit_log.event_type='BLOCKED' AND reason LIKE 'typosquat%'`, **not** by HTTP status (gomod uses 410 instead of 403). For Maven 4-segment IDs and gomod slash-bearing IDs, the Release endpoint accepts URL-encoded forms (`%2A` for the trailing `*`, `%2F` for slashes in module paths).
+Typosquat blocks are uniformly identified by `audit_log.event_type='BLOCKED' AND reason LIKE 'typosquat%'`, **not** by HTTP status. For Maven 4-segment IDs and gomod slash-bearing IDs, the Release endpoint accepts URL-encoded forms (`%2A` for the trailing `*`, `%2F` for slashes in module paths).
 
 **Public 403 wording.** The 403 JSON body returned to the package client says only `"typosquatting detected"` — it does NOT name the popular package the seed flagged the request against. The richer description (`"X is within edit distance N of popular package Y"`) is preserved in `scan_results.findings_json` and `audit_log.reason` for admin investigation. This keeps an attacker from enumerating the seed by probing names and reading the response.
 

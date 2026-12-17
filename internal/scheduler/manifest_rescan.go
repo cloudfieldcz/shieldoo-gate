@@ -105,7 +105,7 @@ func (s *ManifestRescanScheduler) Stop() {
 }
 
 // RescanEligibleComponentsQuery selects the components a rescan sweep will act on:
-// enabled, and with no scan already in flight (a manual rescan, an upload, or a
+// enabled, in an enabled project (#417), and with no scan already in flight (a manual rescan, an upload, or a
 // previous cycle). It is exported because StaleRunReaper's regression test asserts that
 // reaping a wedged run puts its component back into this exact selection; a copy of the
 // predicate in that test could silently drift from this one and stop being load-bearing.
@@ -114,6 +114,7 @@ func (s *ManifestRescanScheduler) Stop() {
 // struct with hand-copied `db` tags in the test would drift from the projection here.
 const RescanEligibleComponentsQuery = `SELECT id, last_scan_id FROM components
 	 WHERE enabled = TRUE
+	   AND EXISTS (SELECT 1 FROM projects p WHERE p.id = components.project_id AND p.enabled = TRUE)
 	   AND NOT EXISTS (
 	     SELECT 1 FROM scan_runs sr
 	     WHERE sr.component_id = components.id

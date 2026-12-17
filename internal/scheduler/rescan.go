@@ -192,8 +192,16 @@ func (s *RescanScheduler) selectArtifacts(ctx context.Context) ([]artifactRow, e
 // rescanArtifact performs the rescan pipeline for a single artifact:
 // cache check -> scan -> policy evaluate -> update status + audit log.
 func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
-	// 1. Verify artifact still exists in cache.
+	// 1. Verify artifact still exists in cache. A row with an empty sha256
+	// (typosquat synthetic row, migration-048 legacy stub) vouches for no
+	// bytes, so a blob under its id is treated as a miss, like the npm serve
+	// path does; the integrity check would otherwise write an unreleasable
+	// hard INTEGRITY quarantine.
 	localPath, err := s.cache.Get(ctx, art.ID)
+	if err == nil && art.SHA256 == "" {
+		log.Warn().Str("artifact", art.ID).Msg("rescan scheduler: artifact row has no SHA-256, treating as cache miss")
+		err = cache.ErrNotFound
+	}
 	if err != nil {
 		if err == cache.ErrNotFound {
 			// Artifact evicted from cache. Clear rescan_due_at, skip.

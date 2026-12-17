@@ -625,6 +625,13 @@ paths:
         safe name (`_pull_docker.io_slibrary_snginx`, `_push_myteam_sapp`); a
         legacy (`docker_io_library_nginx`) or `registry/path` spelling would
         never match and is rejected with 400.
+        The ecosystem is stored lowercase and must be one of `pypi`, `npm`,
+        `docker`, `nuget`, `maven`, `rubygems`, `go`, optionally with
+        `__<index>` (400 otherwise).
+        If an active, unexpired override with the same key already exists for
+        the project, it is returned unchanged (201, `created: false`, its
+        stored `reason`), and no `OVERRIDE_CREATED` audit row or alert is
+        written.
       operationId: createOverride
       tags: [overrides]
       requestBody:
@@ -635,7 +642,7 @@ paths:
               $ref: "#/components/schemas/CreatePolicyOverrideRequest"
       responses:
         "201":
-          description: Override created successfully
+          description: Override created, or the existing active override on the same key (`created` false)
           content:
             application/json:
               schema:
@@ -690,6 +697,9 @@ paths:
         on `{groupId}:{artifactId}` and covers every file of the version.
         A Docker row under a legacy (pre-#414/#415) name returns 409
         `legacy_docker_artifact`: an override on it would never apply.
+        If the project already holds an active, unexpired ALLOW override on the
+        same key, it is returned unchanged (201, `created: false`, its stored
+        `reason`), and no `OVERRIDE_CREATED` audit row or alert is written.
       operationId: createArtifactOverride
       tags: [overrides]
       requestBody:
@@ -700,7 +710,7 @@ paths:
               $ref: "#/components/schemas/CreateArtifactOverrideRequest"
       responses:
         "201":
-          description: Override created successfully
+          description: Override created, or the existing active override on the same key (`created` false)
           content:
             application/json:
               schema:
@@ -1659,7 +1669,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ProjectOverride" }
-        "400": { description: "Invalid request body, a non-ASCII NuGet / PyPI name, or a Docker name that is not a `_pull_`/`_push_` artifact name" }
+        "400": { description: "Invalid request body, an unknown ecosystem (stored lowercase; `pypi`, `npm`, `docker`, `nuget`, `maven`, `rubygems`, `go`, optionally `__<index>`), an `expires_at` that is not in the future, a non-ASCII NuGet / PyPI name, or a Docker name that is not a `_pull_`/`_push_` artifact name" }
         "404": { description: Project not found }
         "409": { description: "Duplicate active, unexpired override (NuGet names compared case-insensitively), or the project is disabled" }
 
@@ -2012,7 +2022,9 @@ paths:
             The component's last scan is no longer its newest: a scan is pending or
             running, or an SBOM upload was scanned after the last scan was read.
             Replaying the older SBOM would publish it over the newer scan, so no run
-            is created (#423). Retry once the in-flight scan has finished.
+            is created (#423). Retry once the in-flight scan has finished. Also
+            returned when the component's project is disabled (#417): a disabled
+            project gets no scans; re-enable it first.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -2951,7 +2963,7 @@ components:
         scope:     { type: string, enum: [package, version] }
         kind:      { type: string, enum: [allow, deny], description: "allow = whitelist, deny = blacklist" }
         reason:    { type: string, description: "Mandatory — written to the audit log for traceability" }
-        expires_at: { type: string, format: date-time, description: "Optional. After this point the override stops applying (the row stays for audit)" }
+        expires_at: { type: string, format: date-time, description: "Optional. After this point the override stops applying (the row stays for audit). Must be in the future (400 otherwise)." }
 
     ProjectOverride:
       type: object
@@ -3195,12 +3207,15 @@ components:
 
     CreateOverrideResponse:
       type: object
-      required: [id, project_id, ecosystem, name, scope, kind, reason]
+      required: [id, created, project_id, ecosystem, name, scope, kind, reason]
       description: Response from POST /api/v1/overrides (subset of PolicyOverride fields)
       properties:
         id:
           type: integer
           format: int64
+        created:
+          type: boolean
+          description: false when an existing active override on the same key was returned unchanged
         project_id:
           type: integer
           format: int64
@@ -3224,12 +3239,15 @@ components:
 
     CreateArtifactOverrideResponse:
       type: object
-      required: [id, artifact_id, project_id, scope, reason]
+      required: [id, created, artifact_id, project_id, scope, reason]
       description: Response from POST /api/v1/artifacts/{id}/override
       properties:
         id:
           type: integer
           format: int64
+        created:
+          type: boolean
+          description: false when an existing active override on the same key was returned unchanged
         project_id:
           type: integer
           format: int64

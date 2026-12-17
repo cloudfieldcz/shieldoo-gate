@@ -1274,6 +1274,7 @@ func (a *DockerAdapter) handleManifest(w http.ResponseWriter, r *http.Request, r
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.Copy(w, bytes.NewReader(manifestBytes))
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, scanArtifact.LocalPath, a.db, a.policyEng)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 	}
 

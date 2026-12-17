@@ -2,7 +2,10 @@ package notification
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -97,4 +100,33 @@ func TestRecipientStore_List_UnknownProject_ReturnsEmpty(t *testing.T) {
 	got, err := NewRecipientStore(db).List(context.Background(), 999)
 	require.NoError(t, err)
 	assert.Empty(t, got)
+}
+
+// Concurrent replaces (read the list, then write it) must all succeed on a
+// WAL SQLite file: a deferred transaction that reads first fails with
+// SQLITE_BUSY_SNAPSHOT when another writer commits in between.
+func TestRecipientStoreReplace_ConcurrentSQLiteWAL_AllSucceed(t *testing.T) {
+	db, err := config.InitDB(config.DatabaseConfig{Backend: "sqlite", SQLite: config.SQLiteConfig{Path: filepath.Join(t.TempDir(), "gate.db")}})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	store := NewRecipientStore(db)
+
+	const n = 16
+	pids := make([]int64, n)
+	for i := range pids {
+		pids[i] = seedProject(t, db, fmt.Sprintf("p%d", i))
+	}
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _, errs[i] = store.Replace(context.Background(), pids[i], []string{fmt.Sprintf("ops%d@example.com", i)}, "admin")
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		assert.NoError(t, err, "replace %d", i)
+	}
 }

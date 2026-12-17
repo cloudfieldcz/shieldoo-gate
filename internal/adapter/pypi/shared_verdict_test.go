@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/adapter/pypi"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/cache/local"
 	"github.com/cloudfieldcz/shieldoo-gate/internal/config"
@@ -34,6 +36,8 @@ type sharedPyPI struct {
 
 type sharedPyPIOpts struct {
 	scanFn        func(context.Context, scanner.Artifact) (scanner.ScanResult, error)
+	scannerName   string // default guarddog
+	mode          policy.PolicyMode
 	required      bool
 	globalBlocked []string
 	bBlocked      *string // project B override license policy block list
@@ -50,9 +54,13 @@ func setupSharedPyPI(t *testing.T, o sharedPyPIOpts) *sharedPyPI {
 	require.NoError(t, err)
 	store := sbom.NewStorage(db, blobs, "")
 
-	sc := &pypiTestScanner{name: "guarddog", ecosystems: []scanner.Ecosystem{scanner.EcosystemPyPI}, scanFn: o.scanFn}
+	name := o.scannerName
+	if name == "" {
+		name = "guarddog"
+	}
+	sc := &pypiTestScanner{name: name, ecosystems: []scanner.Ecosystem{scanner.EcosystemPyPI}, scanFn: o.scanFn}
 	var opts []scanner.EngineOption
-	cfg := policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious, MinimumConfidence: 0.7}
+	cfg := policy.EngineConfig{BlockIfVerdict: scanner.VerdictMalicious, QuarantineIfVerdict: scanner.VerdictSuspicious, MinimumConfidence: 0.7, Mode: o.mode}
 	if o.required {
 		crit := map[string]scanner.Criticality{"guarddog": scanner.CriticalityRequired}
 		opts = append(opts, scanner.WithRetry(1, time.Millisecond), scanner.WithCriticality(crit))
@@ -164,6 +172,58 @@ func TestPyPIAdapter_HardQuarantine_CacheMissWithAllow_Returns403(t *testing.T) 
 	assert.Equal(t, "manual quarantine via API", reason)
 }
 
+// TestPyPIAdapter_ThreatFeedFirstFetch_AllowOverride_Returns403 pins security
+// invariant 1 on a first fetch: no artifact_status row exists yet, so only the
+// policy result can stop a project ALLOW override from serving a hard verdict.
+func TestPyPIAdapter_ThreatFeedFirstFetch_AllowOverride_Returns403(t *testing.T) {
+	f := setupSharedPyPI(t, sharedPyPIOpts{
+		scannerName: "builtin-threat-feed", allowA: true,
+		scanFn: func(_ context.Context, _ scanner.Artifact) (scanner.ScanResult, error) {
+			return scanner.ScanResult{ScannerID: "builtin-threat-feed", Verdict: scanner.VerdictMalicious, Confidence: 1}, nil
+		},
+	})
+	assert.Equal(t, http.StatusForbidden, f.get(t, f.projA), "the ALLOW override must not serve a threat-feed hit")
+	status, reason, _ := f.row(t)
+	assert.Equal(t, string(model.StatusQuarantined), status)
+	assert.True(t, model.IsHardQuarantine(reason), reason)
+
+	var served int
+	require.NoError(t, f.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE event_type = ? AND artifact_id = ?`,
+		string(model.EventServedUnderOverride), flaggedID).Scan(&served))
+	assert.Zero(t, served, "no SERVED_UNDER_OVERRIDE row for a refused request")
+	assert.Equal(t, http.StatusForbidden, f.get(t, f.projA), "second fetch stays blocked")
+}
+
+// TestPyPIAdapter_HardQuarantineClasses_FirstFetchWithAllow_Returns403 pins
+// every hard quarantine class on a cache miss: a project ALLOW override never
+// fetches and serves the artifact again.
+func TestPyPIAdapter_HardQuarantineClasses_FirstFetchWithAllow_Returns403(t *testing.T) {
+	for name, reason := range map[string]string{
+		"integrity":      model.HardQuarantinePrefixIntegrity + ": cached file SHA256 mismatch",
+		"tag mutability": model.HardQuarantinePrefixTagMutability + ": upstream digest changed",
+		"sandbox":        model.HardQuarantinePrefixSandbox + ": wrote to ~/.ssh",
+		"manual":         model.HardQuarantinePrefixManual + " via API",
+		"threat feed":    model.HardQuarantinePrefixThreatFeed + " verdict MALICIOUS meets block threshold",
+		"unknown":        "verdict MALICIOUS meets block threshold",
+		"empty":          "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setupSharedPyPI(t, sharedPyPIOpts{scanFn: gplClean, allowA: true})
+			now := time.Now().UTC()
+			_, err := f.db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+				VALUES (?, 'pypi', 'flagged', '1.0.0', '', '', 0, ?, ?, '')`, flaggedID, now, now)
+			require.NoError(t, err)
+			_, err = f.db.Exec(`INSERT INTO artifact_status (artifact_id, status, quarantine_reason, quarantined_at) VALUES (?, 'QUARANTINED', ?, ?)`, flaggedID, reason, now)
+			require.NoError(t, err)
+
+			assert.Equal(t, http.StatusForbidden, f.get(t, f.projA))
+			status, got, _ := f.row(t)
+			assert.Equal(t, string(model.StatusQuarantined), status)
+			assert.Equal(t, reason, got, "a later scan must not overwrite a hard quarantine")
+		})
+	}
+}
+
 // TestPyPIAdapter_ScanPendingCacheHit_DenyReturns403AndAuditsReason pins the
 // #395 review fixes: a project DENY override on a scan-pending cached row is a
 // block (403, not 503), and the BLOCKED audit reason tells a scan-pending
@@ -194,4 +254,43 @@ func TestPyPIAdapter_ScanPendingCacheHit_DenyReturns403AndAuditsReason(t *testin
 		reasons[r]++
 	}
 	assert.Equal(t, map[string]int{"scan pending (cached)": 1, "quarantined (cached)": 1}, reasons)
+}
+
+type sbomCapture struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (c *sbomCapture) Write(_ context.Context, artifactID, _ string, _ []byte, _ []string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ids = append(c.ids, artifactID)
+	return nil
+}
+
+func (c *sbomCapture) written() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ids...)
+}
+
+// TestPyPIAdapter_AllowWithWarning_PersistsSBOM pins that the
+// allow-with-warning path stores license metadata like the allow path: the
+// cache-hit license gates read it, and a soft license quarantine without it
+// blocks every project without an override.
+func TestPyPIAdapter_AllowWithWarning_PersistsSBOM(t *testing.T) {
+	w := &sbomCapture{}
+	adapter.SetSBOMWriter(w)
+	t.Cleanup(func() { adapter.SetSBOMWriter(nil) })
+	f := setupSharedPyPI(t, sharedPyPIOpts{
+		scannerName: "trivy", mode: policy.PolicyModePermissive,
+		scanFn: func(_ context.Context, _ scanner.Artifact) (scanner.ScanResult, error) {
+			return scanner.ScanResult{ScannerID: "trivy", Verdict: scanner.VerdictSuspicious, Confidence: 1,
+				Findings:    []scanner.Finding{{Severity: scanner.SeverityMedium, Description: "medium"}},
+				SBOMContent: []byte(`{"bomFormat":"CycloneDX"}`), SBOMFormat: "cyclonedx-json", Licenses: []string{"MIT"}}, nil
+		},
+	})
+	require.Equal(t, http.StatusOK, f.get(t, f.projA))
+	require.Eventually(t, func() bool { return len(w.written()) == 1 }, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{flaggedID}, w.written())
 }

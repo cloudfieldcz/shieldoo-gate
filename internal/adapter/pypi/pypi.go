@@ -675,6 +675,7 @@ func (a *PyPIAdapter) downloadScanServeWithCtx(w http.ResponseWriter, r *http.Re
 		}
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 
 	case policy.ActionQuarantine:

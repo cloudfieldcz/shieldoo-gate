@@ -676,7 +676,7 @@ When an admin triggers a rescan via `POST /api/v1/artifacts/{id}/rescan`, the ar
 
 Automatic periodic rescans of `CLEAN` or `SUSPICIOUS` artifacts are not performed — only explicitly requested rescans are processed.
 
-**Fail-open semantics:** Scanner errors preserve the current artifact status and never escalate to `QUARANTINED`. Cache misses skip the artifact and clear `rescan_due_at`.
+**Fail-open semantics:** Scanner errors preserve the current artifact status and never escalate to `QUARANTINED`. Cache misses skip the artifact and clear `rescan_due_at`. An artifact row with an empty `sha256` (typosquat synthetic row, migration-048 legacy stub) vouches for no bytes, so a cached blob under its ID counts as a cache miss too, never as an `INTEGRITY VIOLATION`.
 
 **Concurrency control:** Uses a semaphore to limit parallel scans to `max_concurrent`.
 

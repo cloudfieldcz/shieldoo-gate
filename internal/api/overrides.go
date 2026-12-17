@@ -185,6 +185,12 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	eco, err := scanner.CanonicalEcosystem(req.Ecosystem)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Ecosystem = string(eco)
 	if !s.requireProject(w, r, req.ProjectID) {
 		return
 	}
@@ -216,7 +222,7 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
+	ov, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
 		ProjectID: req.ProjectID, Ecosystem: req.Ecosystem, Name: req.Name, Version: version,
 		Scope: req.Scope, Kind: req.Kind, Reason: req.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
@@ -225,38 +231,44 @@ func (s *Server) handleCreateOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// An existing override is returned unchanged: no audit row, no alert.
 	artifactID := fmt.Sprintf("%s:%s:%s", req.Ecosystem, scanner.ArtifactIDNameSegment(scanner.Ecosystem(req.Ecosystem), req.Name), req.Version)
-	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		now, model.EventOverrideCreated, artifactID, req.ProjectID, req.Reason, userEmail)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to write audit log")
-		return
+	if ov.Created {
+		_, err = tx.ExecContext(r.Context(),
+			`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			now, model.EventOverrideCreated, artifactID, req.ProjectID, req.Reason, userEmail)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to write audit log")
+			return
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to commit transaction")
 		return
 	}
-	projectID := req.ProjectID
-	adapter.DispatchAlert(model.AuditEntry{
-		EventType:  model.EventOverrideCreated,
-		ArtifactID: artifactID,
-		ProjectID:  &projectID,
-		Reason:     req.Reason,
-		UserEmail:  userEmail,
-	})
+	if ov.Created {
+		projectID := req.ProjectID
+		adapter.DispatchAlert(model.AuditEntry{
+			EventType:  model.EventOverrideCreated,
+			ArtifactID: artifactID,
+			ProjectID:  &projectID,
+			Reason:     req.Reason,
+			UserEmail:  userEmail,
+		})
+	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":         overrideID,
+		"id":         ov.ID,
+		"created":    ov.Created,
 		"project_id": req.ProjectID,
 		"ecosystem":  req.Ecosystem,
 		"name":       req.Name,
 		"version":    version,
 		"scope":      req.Scope,
 		"kind":       req.Kind,
-		"reason":     req.Reason,
+		"reason":     ov.Reason,
 	})
 }
 
@@ -271,7 +283,8 @@ func (s *Server) handleRevokeOverride(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 
-	tx, err := s.db.BeginTxx(r.Context(), nil)
+	// Read-then-write: take the write lock first (SQLITE_BUSY_SNAPSHOT).
+	tx, err := beginOverrideWriteTx(r.Context(), s.db)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to begin transaction")
 		return
@@ -401,7 +414,7 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	overrideID, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
+	ov, err := upsertProjectOverride(r.Context(), tx, projectOverrideRow{
 		ProjectID: body.ProjectID, Ecosystem: artEco, Name: artName, Version: version,
 		Scope: body.Scope, Kind: "allow", Reason: body.Reason, CreatedBy: overrideAuthor(r), CreatedAt: now,
 	})
@@ -410,34 +423,40 @@ func (s *Server) handleCreateArtifactOverride(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	_, err = tx.ExecContext(r.Context(),
-		`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		now, model.EventOverrideCreated, id, body.ProjectID, body.Reason, userEmail)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to write audit log")
-		return
+	// An existing override is returned unchanged: no audit row, no alert.
+	if ov.Created {
+		_, err = tx.ExecContext(r.Context(),
+			`INSERT INTO audit_log (ts, event_type, artifact_id, project_id, reason, user_email)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			now, model.EventOverrideCreated, id, body.ProjectID, body.Reason, userEmail)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to write audit log")
+			return
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to commit transaction")
 		return
 	}
-	projectID := body.ProjectID
-	adapter.DispatchAlert(model.AuditEntry{
-		EventType:  model.EventOverrideCreated,
-		ArtifactID: id,
-		ProjectID:  &projectID,
-		Reason:     body.Reason,
-		UserEmail:  userEmail,
-	})
+	if ov.Created {
+		projectID := body.ProjectID
+		adapter.DispatchAlert(model.AuditEntry{
+			EventType:  model.EventOverrideCreated,
+			ArtifactID: id,
+			ProjectID:  &projectID,
+			Reason:     body.Reason,
+			UserEmail:  userEmail,
+		})
+	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":          overrideID,
+		"id":          ov.ID,
+		"created":     ov.Created,
 		"artifact_id": id,
 		"project_id":  body.ProjectID,
 		"scope":       body.Scope,
-		"reason":      body.Reason,
+		"reason":      ov.Reason,
 	})
 }
 
@@ -552,32 +571,48 @@ type projectOverrideRow struct {
 	CreatedAt time.Time
 }
 
-// upsertProjectOverride inserts a project override, or reuses the active,
-// unexpired row with the same key (the unique-active index prevents
-// duplicates; an expired row is revoked first). Returns the row ID.
-func upsertProjectOverride(ctx context.Context, tx *config.GateTx, o projectOverrideRow) (int64, error) {
+// upsertedOverride is the result of upsertProjectOverride.
+type upsertedOverride struct {
+	ID int64
+	// Created is false when an active, unexpired row with the same key
+	// already existed and was returned unchanged.
+	Created bool
+	// Reason is the stored reason: the request's on a new row, the existing
+	// row's otherwise.
+	Reason string
+}
+
+// upsertProjectOverride inserts a project override, or returns the active,
+// unexpired row with the same key unchanged (the unique-active index prevents
+// duplicates; an expired row is revoked first).
+func upsertProjectOverride(ctx context.Context, tx *config.GateTx, o projectOverrideRow) (upsertedOverride, error) {
 	// Store the canonical name so policy lookups (which normalise the request
 	// name the same way) match regardless of the source spelling.
 	o.Name = scanner.CanonicalPackageName(scanner.Ecosystem(o.Ecosystem), o.Name)
 	o.Version = scanner.CanonicalVersion(scanner.Ecosystem(o.Ecosystem), o.Version)
 	// An expired row on the same key must not be reused (#422).
 	if err := revokeExpiredOverrideSlot(ctx, tx, o, o.CreatedBy, o.CreatedAt); err != nil {
-		return 0, err
+		return upsertedOverride{}, err
 	}
-	if _, err := tx.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO policy_overrides (ecosystem, name, version, scope, project_id, kind, reason, created_by, created_at, revoked)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
 		 ON CONFLICT DO NOTHING`,
-		o.Ecosystem, o.Name, o.Version, o.Scope, o.ProjectID, o.Kind, o.Reason, o.CreatedBy, o.CreatedAt); err != nil {
-		return 0, fmt.Errorf("inserting project override: %w", err)
+		o.Ecosystem, o.Name, o.Version, o.Scope, o.ProjectID, o.Kind, o.Reason, o.CreatedBy, o.CreatedAt)
+	if err != nil {
+		return upsertedOverride{}, fmt.Errorf("inserting project override: %w", err)
 	}
-	var id int64
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return upsertedOverride{}, fmt.Errorf("inserting project override: %w", err)
+	}
+	out := upsertedOverride{Created: inserted > 0}
 	if err := tx.QueryRowxContext(ctx,
-		`SELECT id FROM policy_overrides
+		`SELECT id, reason FROM policy_overrides
 		 WHERE project_id = ? AND ecosystem = ? AND `+policy.OverrideNameColumn(scanner.Ecosystem(o.Ecosystem))+` = ?
 		   AND `+policy.OverrideVersionColumn(scanner.Ecosystem(o.Ecosystem))+` = ? AND scope = ? AND kind = ? AND revoked = FALSE`,
-		o.ProjectID, o.Ecosystem, o.Name, o.Version, o.Scope, o.Kind).Scan(&id); err != nil {
-		return 0, fmt.Errorf("resolving project override: %w", err)
+		o.ProjectID, o.Ecosystem, o.Name, o.Version, o.Scope, o.Kind).Scan(&out.ID, &out.Reason); err != nil {
+		return upsertedOverride{}, fmt.Errorf("resolving project override: %w", err)
 	}
-	return id, nil
+	return out, nil
 }

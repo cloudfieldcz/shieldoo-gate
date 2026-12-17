@@ -60,6 +60,18 @@ func TestHandleRescanQuarantined_HardQuarantine_IsSkipped(t *testing.T) {
 	assert.Equal(t, "PENDING_SCAN", artifactStatus(t, db, "pypi:soft:1.0"))
 }
 
+// A reason is soft only with the exact lower-case prefix (model.IsHardQuarantine);
+// SQLite LIKE ignores ASCII case, so the bulk rescan must not use it.
+func TestHandleRescanQuarantined_UpperCaseSoftPrefix_IsHardAndSkipped(t *testing.T) {
+	srv, db := newTestServer(t)
+	insertTestArtifact(t, db, "pypi:hard:1.0", "pypi", "hard", "1.0")
+	insertQuarantinedStatus(t, db, "pypi:hard:1.0", "SOFT QUARANTINE: verdict MALICIOUS meets block threshold")
+
+	resp := doJSON(t, srv, http.MethodPost, "/api/v1/admin/rescan-quarantined", nil)
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	assert.Equal(t, "QUARANTINED", artifactStatus(t, db, "pypi:hard:1.0"))
+}
+
 // A release cannot help a project with an active DENY override for the
 // artifact: DENY wins over ALLOW, so the handler refuses with 409 instead of
 // reporting a release that does not take effect.

@@ -107,3 +107,56 @@ func TestCheckCacheHitLicensePolicy_RepeatedBlock_AuditsOncePerInterval(t *testi
 	require.True(t, adapter.CheckCacheHitLicensePolicy(httptest.NewRecorder(), f.strict, f.eng, f.db, "npm:left-pad:1.3.0"))
 	assert.Equal(t, 2, countAudit(t, f.db, model.EventLicenseBlocked), "another artifact audits")
 }
+
+// insertSoftLicenseQuarantine stores a cached pypi artifact with a soft
+// license quarantine from the global policy and no sbom_metadata row.
+func insertSoftLicenseQuarantine(t *testing.T, f licenseGateFixture, id string) *model.ArtifactStatus {
+	t.Helper()
+	now := time.Now().UTC()
+	_, err := f.db.Exec(`INSERT INTO artifacts (id, ecosystem, name, version, upstream_url, sha256, size_bytes, cached_at, last_accessed_at, storage_path)
+		VALUES (?, 'pypi', 'gpl', '1.0', '', 'abc', 1, ?, ?, '')`, id, now, now)
+	require.NoError(t, err)
+	return &model.ArtifactStatus{ArtifactID: id, Status: model.StatusQuarantined,
+		QuarantineReason: model.SoftLicenseReason(`license "GPL-3.0-only" blocked by global policy`)}
+}
+
+// A soft license quarantine is served to a project without an override only
+// when that project's license policy evaluated stored licenses and allowed
+// them. Missing license metadata keeps it blocked: the lax project inherits
+// the global GPL block, which the gate cannot check without the licenses.
+func TestQuarantineBlocks_SoftLicenseNoMetadata_LaxProject_Blocks(t *testing.T) {
+	f := setupLicenseGate(t)
+	st := insertSoftLicenseQuarantine(t, f, "pypi:gpl:1.0")
+	assert.True(t, adapter.QuarantineBlocks(f.lax, f.db, f.eng, "pypi:gpl:1.0", st))
+	assert.True(t, adapter.QuarantineBlocks(f.strict, f.db, f.eng, "pypi:gpl:1.0", st))
+}
+
+func TestQuarantineBlocks_SoftLicenseWithMetadata_ProjectPolicyDecides(t *testing.T) {
+	f := setupLicenseGate(t)
+	st := insertSoftLicenseQuarantine(t, f, "pypi:gpl:1.0")
+	require.NoError(t, f.store.WriteLicensesOnly(context.Background(), "pypi:gpl:1.0", []string{"GPL-3.0-only"}, "test"))
+	assert.True(t, adapter.QuarantineBlocks(f.lax, f.db, f.eng, "pypi:gpl:1.0", st), "lax inherits the global GPL block")
+
+	now := time.Now().UTC()
+	res, err := f.db.Exec(`INSERT INTO projects (label, display_name, description, created_at, created_via, enabled) VALUES ('gplok', '', '', ?, 'test', 1)`, now)
+	require.NoError(t, err)
+	id, _ := res.LastInsertId()
+	_, err = f.db.Exec(`INSERT INTO project_license_policy (project_id, mode, blocked_json, warned_json, allowed_json, unknown_action, updated_at, updated_by)
+		VALUES (?, 'override', '[]', '[]', '[]', 'allow', ?, 'test')`, id, now)
+	require.NoError(t, err)
+	ok := project.WithContext(context.Background(), &project.Project{ID: id, Label: "gplok"})
+	assert.False(t, adapter.QuarantineBlocks(ok, f.db, f.eng, "pypi:gpl:1.0", st), "a project whose policy allows GPL is served")
+}
+
+// An sbom_metadata row with an empty license list means the licenses were
+// evaluated and none were found: the project's own policy decides. Only a
+// missing row keeps the quarantine blocking.
+func TestQuarantineBlocks_SoftLicenseEmptyLicenseList_LaxProjectServed(t *testing.T) {
+	f := setupLicenseGate(t)
+	st := insertSoftLicenseQuarantine(t, f, "pypi:gpl:1.0")
+	_, err := f.db.Exec(`INSERT INTO sbom_metadata (artifact_id, format, blob_path, size_bytes, component_count, licenses_json, generated_at, generator)
+		VALUES ('pypi:gpl:1.0', 'cyclonedx-json', '', 0, 0, '[]', ?, 'trivy')`, time.Now().UTC())
+	require.NoError(t, err)
+	assert.False(t, adapter.QuarantineBlocks(f.lax, f.db, f.eng, "pypi:gpl:1.0", st), "evaluated, no licenses: lax policy serves")
+	assert.True(t, adapter.QuarantineBlocks(f.strict, f.db, f.eng, "pypi:gpl:1.0", st), "an allowlist admits no unknown license")
+}

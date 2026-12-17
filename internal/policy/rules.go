@@ -58,6 +58,12 @@ type PolicyResult struct {
 	// error, not a decision about the artifact. Callers that persist a
 	// verdict (license re-evaluation) skip such results.
 	LookupFailed bool
+
+	// LicenseMetadataMissing is set by EvaluateLicensesOnly when the license
+	// policy applied but no sbom_metadata row is stored (or no SBOM store is
+	// configured), so Action came from the missing-metadata rule, not from
+	// evaluated licenses. A row with an empty license list does not set it.
+	LicenseMetadataMissing bool
 }
 
 // SharedAction returns the project-independent action: BaseAction when set,

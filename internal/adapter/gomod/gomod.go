@@ -468,8 +468,7 @@ func gomodArtifactID(modulePath, version string) string {
 
 // blockIfTyposquat runs the typosquat scanner on modulePath before any
 // upstream call. Returns true if the request was blocked (response already
-// written with HTTP 410 Gone — the GOPROXY convention for "module not
-// available, do not retry"). Returns false if the path is clean, no scanner
+// written with HTTP 403, like every Go module block). Returns false if the path is clean, no scanner
 // is registered, or an active policy override permits the request.
 //
 // Synthetic typosquat rows always carry version="*" — typosquat detection
@@ -513,11 +512,9 @@ func (a *GoModAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, 
 		log.Error().Err(err).Str("artifact", artifactID).Msg("typosquat pre-scan: failed to persist block record")
 	}
 
-	// 410 Gone is the GOPROXY convention for "this module is not available
-	// — do not retry credentials". Appropriate for typosquat blocks: it tells
-	// the Go client to give up immediately rather than churning through
-	// auth retries.
-	adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
+	// 403, not 404/410: on 404 and 410 the go command tries the next
+	// GOPROXY entry (GOPROXY=gate,direct would fetch from the origin).
+	adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 		Error:    "blocked",
 		Artifact: artifactID,
 		Reason:   "typosquatting detected",
@@ -534,7 +531,7 @@ func (a *GoModAdapter) blockIfTyposquat(w http.ResponseWriter, r *http.Request, 
 
 // typosquatBlockReason returns the rich admin-only description used in audit
 // log entries — keeps the popular-package name in the audit trail while the
-// public 410 response stays generic.
+// public 403 response stays generic.
 func typosquatBlockReason(result scanner.ScanResult) string {
 	if len(result.Findings) > 0 {
 		return "typosquat pre-scan: " + result.Findings[0].Description
@@ -561,7 +558,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			a.refuseCachedHit(w, r, artifactID, status)
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification — FAIL-CLOSED. Unlocked cache hit:
@@ -613,7 +610,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if adapter.QuarantineBlocks(r.Context(), a.db, a.policyEngine, artifactID, status) {
-			a.refuseCachedHit(w, r, artifactID, status)
+			adapter.RefuseCachedHit(w, r, a.db, a.policyEngine, artifactID, status)
 			return
 		}
 		// SHA256 integrity verification on race-condition cache hit.
@@ -743,7 +740,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			UserAgent:  r.UserAgent(),
 			Reason:     policyResult.Reason,
 		})
-		adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
+		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "blocked",
 			Artifact: artifactID,
 			Reason:   policyResult.Reason,
@@ -765,6 +762,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		}
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 
 	case policy.ActionQuarantine:
@@ -776,7 +774,7 @@ func (a *GoModAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 			UserAgent:  r.UserAgent(),
 			Reason:     policyResult.Reason,
 		})
-		adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
+		adapter.WriteJSONError(w, http.StatusForbidden, adapter.ErrorResponse{
 			Error:    "quarantined",
 			Artifact: artifactID,
 			Reason:   policyResult.Reason,
@@ -885,27 +883,3 @@ func downloadToTempAuthed(ctx context.Context, rawURL, authHeader string, client
 	return tmp.Name(), size, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// refuseCachedHit answers a cache hit that adapter.QuarantineBlocks refused:
-// 503 + Retry-After for a scan-pending refusal, else 410 Gone (Go convention
-// for blocked modules), and writes the BLOCKED audit row with
-// adapter.CachedRefusalReason, like adapter.RefuseCachedHit.
-func (a *GoModAdapter) refuseCachedHit(w http.ResponseWriter, r *http.Request, artifactID string, status *model.ArtifactStatus) {
-	pending := adapter.ScanPendingRefusal(r.Context(), a.policyEngine, artifactID, status)
-	if pending {
-		// Transient scanner outage: 503 + Retry-After, not a block.
-		adapter.WriteScanPending(w, a.policyEngine, artifactID)
-	} else {
-		adapter.WriteJSONError(w, http.StatusGone, adapter.ErrorResponse{
-			Error:    "quarantined",
-			Artifact: artifactID,
-			Reason:   status.QuarantineReason,
-		})
-	}
-	_ = adapter.WriteAuditLogCtx(r.Context(), a.db, model.AuditEntry{
-		EventType:  model.EventBlocked,
-		ArtifactID: artifactID,
-		ClientIP:   r.RemoteAddr,
-		UserAgent:  r.UserAgent(),
-		Reason:     adapter.CachedRefusalReason(pending),
-	})
-}

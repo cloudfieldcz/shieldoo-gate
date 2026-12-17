@@ -623,6 +623,12 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 	unlock := adapter.ArtifactLocker.Lock(artifactID)
 	defer unlock()
 
+	// Re-check the GAV row under the lock: a version-scoped quarantine may
+	// have landed while this request waited.
+	if adapter.RefuseGAVHardQuarantine(w, r, a.db, legacyGAV, artifactID) {
+		return
+	}
+
 	// Detach from the HTTP request context — see PyPI adapter for rationale.
 	pctx, pcancel := adapter.PipelineContextFrom(r.Context())
 	defer pcancel()
@@ -802,6 +808,7 @@ func (a *MavenAdapter) downloadScanServe(w http.ResponseWriter, r *http.Request,
 		}
 		http.ServeFile(w, r, tmpPath)
 		adapter.TriggerAsyncScan(r.Context(), scanArtifact, tmpPath, a.db, a.policyEngine)
+		adapter.TriggerAsyncSBOMWrite(r.Context(), artifactID, scanResults)
 		return
 
 	case policy.ActionQuarantine:
