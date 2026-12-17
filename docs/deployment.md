@@ -354,7 +354,7 @@ SQL migration `046_rescan_extra_index_artifacts.sql` does this automatically:
 - It sets them to `PENDING_SCAN` with reason `scan pending: required scanner unavailable` and writes one `RESCAN_QUEUED` audit row each. As during a scanner outage, the row blocks serving until the rescan has a verdict, unless the project holds an ALLOW override. Hard quarantines and already pending rows are not changed.
 - It drops the tag-mutability history rows keyed on `npm` or `nuget` for a name@version that also exists under a namespaced ecosystem. The history is now kept per index; the next cache hit records a fresh first digest.
 - The rescan scheduler starts a cycle at startup and drains every due batch in one cycle, so the backlog does not wait for `rescan.interval`. For artifacts without any scan result the rescan also runs the AI scanner, which a rescan normally skips.
-- An artifact that is no longer in the cache stays `PENDING_SCAN` until the next request fetches and scans it again; the scheduler retries it once per `rescan.interval`.
+- An artifact that is no longer in the cache stays `PENDING_SCAN` until the next request fetches and scans it again; the scheduler retries it every `min(rescan.interval, 5m)`. A row whose rescan hits a scanner outage is retried on the same schedule, so an outage during the startup cycle does not keep it blocked for a full interval. A Maven or Go rescan reuses the licenses stored on fetch (effective POM, module zip), so license decisions match a fresh fetch.
 
 No operator action is needed. To follow progress, count the remaining rows:
 

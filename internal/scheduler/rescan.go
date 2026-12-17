@@ -3,6 +3,9 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -124,7 +127,10 @@ func (s *RescanScheduler) Stop() {
 
 // run is the main loop: tick or notify, run cycle, repeat.
 func (s *RescanScheduler) run(ctx context.Context) {
-	ticker := time.NewTicker(s.interval)
+	// Tick at the retry delay, not only at the interval, so rows pushed back
+	// after a failed attempt are retried on time. A tick with nothing due is
+	// one cheap SELECT.
+	ticker := time.NewTicker(s.retryDelay())
 	defer ticker.Stop()
 
 	for {
@@ -238,11 +244,11 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 			// request fetches and scans it again. Retry after one interval,
 			// not on every cycle.
 			log.Warn().Str("artifact", art.ID).Msg("rescan scheduler: artifact not in cache, skipping")
-			s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
+			s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
 			return
 		}
 		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: cache get error, skipping")
-		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
+		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
 		return
 	}
 
@@ -266,6 +272,11 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 		SHA256:      art.SHA256,
 		SizeBytes:   art.SizeBytes,
 		UpstreamURL: art.UpstreamURL,
+		// Licenses an adapter found outside the scanners (Maven effective
+		// POM, Go module zip) and stored as licenses-only sbom_metadata. A
+		// fresh fetch passes them as ExtraLicenses; the rescan rebuilds them
+		// from the stored row so the license policy sees the same input.
+		ExtraLicenses: s.storedExtraLicenses(ctx, art.ID),
 	}
 
 	// 3. Scan with all applicable scanners, excluding AI scanner (its results
@@ -279,7 +290,7 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	scanReport, scanErr := s.scanEngine.ScanAll(ctx, scanArtifact, exclude...)
 	if scanErr != nil {
 		log.Error().Err(scanErr).Str("artifact", art.ID).Msg("rescan scheduler: scan error, preserving current status")
-		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
+		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
 		return
 	}
 	results := scanReport.Results
@@ -319,7 +330,7 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	// The stored status comes from the shared verdict (ADR-023).
 	sharedAction, sharedReason := decision.SharedAction()
 	if sharedAction == policy.ActionRetryLater {
-		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
+		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.retryDelay()))
 		return
 	}
 
@@ -395,6 +406,43 @@ func (s *RescanScheduler) hasScanResults(ctx context.Context, artifactID string)
 		return true
 	}
 	return n > 0
+}
+
+// storedExtraLicenses returns the adapter-found licenses of the artifact:
+// the licenses_json of a licenses-only sbom_metadata row (written by
+// adapter.TriggerAsyncLicenseWrite for the Maven effective POM and Go module
+// zips). Nil when there is none or it cannot be read.
+func (s *RescanScheduler) storedExtraLicenses(ctx context.Context, artifactID string) []string {
+	var raw string
+	err := s.db.GetContext(ctx, &raw,
+		`SELECT licenses_json FROM sbom_metadata WHERE artifact_id = ? AND format = 'licenses-only'`, artifactID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Warn().Err(err).Str("artifact", artifactID).Msg("rescan scheduler: reading stored licenses failed")
+		}
+		return nil
+	}
+	var licenses []string
+	if err := json.Unmarshal([]byte(raw), &licenses); err != nil {
+		log.Warn().Err(err).Str("artifact", artifactID).Msg("rescan scheduler: stored licenses are not a JSON list")
+		return nil
+	}
+	return licenses
+}
+
+// maxRetryDelay caps how long a failed rescan attempt (scanner outage, cache
+// miss or cache error) waits before the next try. rescan.interval defaults to
+// 24h; a row queued with a blocking reason must not wait that long because
+// the bridge was not ready during one cycle.
+const maxRetryDelay = 5 * time.Minute
+
+// retryDelay is the wait before a failed attempt is retried:
+// min(rescan.interval, maxRetryDelay).
+func (s *RescanScheduler) retryDelay() time.Duration {
+	if s.interval < maxRetryDelay {
+		return s.interval
+	}
+	return maxRetryDelay
 }
 
 // updateRescanDueAt sets the next rescan time for an artifact.
