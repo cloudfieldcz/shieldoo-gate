@@ -66,7 +66,25 @@ for arg in "$@"; do
   esac
 done
 
+# Scanner-bridge + gate logs and the scanner health map. A dead bridge does not
+# stop the gate from becoming "ready" — it only shows up as a "Scanner Degraded"
+# banner in the dashboard screenshot — so dump these on every failure.
+dump_stack_diagnostics() {
+  echo "ui-e2e: scanner health:" >&2
+  curl -s "${GATE_HOST_HEALTH}" >&2 || true
+  echo >&2
+  echo "ui-e2e: scanner-bridge state + logs:" >&2
+  docker compose "${COMPOSE[@]}" ps -a scanner-bridge >&2 || true
+  docker compose "${COMPOSE[@]}" logs --tail=200 scanner-bridge >&2 || true
+  echo "ui-e2e: shieldoo-gate logs:" >&2
+  docker compose "${COMPOSE[@]}" logs --tail=120 shieldoo-gate >&2 || true
+}
+
 cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    dump_stack_diagnostics
+  fi
   if [ "${KEEP_STACK}" = "true" ]; then
     echo "ui-e2e: leaving gate stack running (--keep). Tear down with:"
     echo "  docker compose ${COMPOSE[*]} down -v --remove-orphans"
@@ -102,10 +120,10 @@ for _ in $(seq 1 150); do
   sleep 2
 done
 if ! curl -sf "${GATE_HOST_HEALTH}" >/dev/null 2>&1; then
-  echo "ui-e2e: gate did not become ready — dumping gate logs:" >&2
-  docker compose "${COMPOSE[@]}" logs --tail=120 shieldoo-gate >&2 || true
-  exit 1
+  echo "ui-e2e: gate did not become ready" >&2
+  exit 1  # cleanup trap dumps gate + bridge logs
 fi
+echo "ui-e2e: scanner health at start: $(curl -s "${GATE_HOST_HEALTH}")"
 
 echo "=== ui-e2e: running Playwright in the pinned container ==="
 # Architecture is pinned via the amd64 image digest above (PW_IMAGE), not a
