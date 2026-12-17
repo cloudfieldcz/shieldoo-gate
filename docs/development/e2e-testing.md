@@ -171,11 +171,15 @@ fetches of small public npm/PyPI/Maven/NuGet packages and Docker manifests, a
 vulnerability component with CVE ignores), adds the legacy row shapes only old
 code wrote (direct SQL: non-canonical override names, mixed-case NuGet ids,
 internal and colliding pull-through Docker ids, unmarked soft-quarantine
-reasons), then starts an image built from the current branch on the **same
+reasons, extra-index artifacts cached without scanner results), then starts an image built from the current branch on the **same
 database**. It checks that the pending SQL and Go data migrations ran (rows,
 audit rows written by the migrations, 041 replication markers, 044 soft
-marking, rewritten artifact ids for 047–051), that overrides keep their
-per-project scope and quarantines keep blocking through the proxy (hard stays
+marking, rewritten artifact ids for 047–051, SQL 046 queueing unscanned
+extra-index artifacts as blocked `PENDING_SCAN` with one `RESCAN_QUEUED` audit
+row each (incl. soft-quarantined ones) while scanned, hard-quarantined and
+base-ecosystem rows stay as they were and base-keyed npm/NuGet tag history
+of extra-index packages is dropped, SQL 047 adding
+`artifact_status.rescan_attempts`), that overrides keep their per-project scope and quarantines keep blocking through the proxy (hard stays
 hard for every project; a legacy manual quarantine with a NULL reason is a hard
 quarantine: 403 plus a `BLOCKED` audit row per request, a 503 fails the run),
 and that restarting the new gate changes nothing
