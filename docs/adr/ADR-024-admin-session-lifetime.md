@@ -35,11 +35,19 @@ Two goals pull against each other:
    the keyboard".
 3. **Absolute lifetime cap.** New `auth.session_max_lifetime` (default `12h`). Every
    expiry the store computes, at create and on refresh, is
-   `min(now + session_ttl, created_at + session_max_lifetime)`. Once the cap is reached,
-   refresh still answers 200 but no longer extends the session; the next request after
-   the cap gets 401 and the UI starts a fresh login. The refreshed cookie `MaxAge`
-   follows the new server-side expiry, so the browser drops the cookie at the same
-   time.
+   `min(now + session_ttl, created_at + session_max_lifetime)`. Near the cap, refresh
+   still answers 200 but cannot extend the session past it; at or after the cap both
+   refresh and every other request get 401 and the UI starts a fresh login. The
+   refreshed cookie `MaxAge` follows the new server-side expiry, so the browser drops
+   the cookie at the same time.
+   The cap is also enforced **on every read**, not only when `expires_at` is written:
+   `Validate` and `Refresh` treat a session as expired at the earlier of the stored
+   `expires_at` and `created_at + session_max_lifetime`, delete it, and answer 401. So
+   a row stored before this ADR, or before an operator shortened
+   `session_max_lifetime`, cannot outlive the configured cap. A still-live row with an
+   over-long `expires_at` is clamped to the cap on its next request. The janitor sweep
+   removes rows past either limit. `created_at` is `NOT NULL`; a row whose `created_at`
+   is unusable (zero) fails closed and counts as expired.
 4. **No schema change.** `sessions.created_at` (migration 038) is the anchor for the
    cap, so this works the same on SQLite and PostgreSQL.
 
@@ -70,6 +78,8 @@ Two goals pull against each other:
 ## Consequences
 
 - An active operator stays signed in for up to `session_max_lifetime` from login.
+- Upgrading, or shortening `session_max_lifetime`, signs out every session older than
+  the (new) cap on its next request.
 - An idle session (closed tab, or an open tab nobody touches) ends `session_ttl` after
   the last input, give or take the one-minute refresh throttle.
 - At most one `/auth/refresh` call per minute per active tab; each is one `UPDATE` on
