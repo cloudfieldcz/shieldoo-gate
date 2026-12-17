@@ -201,3 +201,94 @@ func TestRescanScheduler_RunCycle_StuckBatchDoesNotStarveLaterRows(t *testing.T)
 
 	assert.Equal(t, model.StatusClean, getArtifactStatus(t, db, "npm:z-cached:1.0").Status)
 }
+
+// hookScanner runs a hook during Scan (e.g. another replica writing the
+// status) and returns CLEAN.
+type hookScanner struct {
+	namedScanner
+	hook func()
+}
+
+func (h *hookScanner) Scan(ctx context.Context, a scanner.Artifact) (scanner.ScanResult, error) {
+	h.hook()
+	return h.namedScanner.Scan(ctx, a)
+}
+
+// A status written by another replica or path while the rescan runs (here a
+// hard quarantine) wins: the rescan writes no status, no scan results and no
+// audit row of its own.
+func TestRescanScheduler_ConcurrentQuarantine_NotOverwrittenNoResultsNoAudit(t *testing.T) {
+	for _, verdict := range []scanner.Verdict{scanner.VerdictClean, scanner.VerdictMalicious} {
+		t.Run(string(verdict), func(t *testing.T) {
+			db := setupTestDB(t)
+			tmpPath := createTempFile(t)
+			const id = "npm__private:pkg:1.0"
+			insertTestArtifact(t, db, id, "npm__private", "pkg", "1.0", model.StatusPendingScan, nil)
+			const hard = "manual quarantine via API"
+			hs := &hookScanner{namedScanner: namedScanner{name: "stub", ecos: []scanner.Ecosystem{scanner.EcosystemNPM}}}
+			hs.hook = func() {
+				_, err := db.Exec(`UPDATE artifact_status SET status = 'QUARANTINED', quarantine_reason = ? WHERE artifact_id = ?`, hard, id)
+				require.NoError(t, err)
+			}
+			vs := &verdictOverride{Scanner: hs, verdict: verdict}
+			engine := scanner.NewEngine([]scanner.Scanner{vs}, 30*time.Second, 0)
+
+			NewRescanScheduler(db, &stubCacheStore{paths: map[string]string{id: tmpPath}}, engine, newCleanPolicy(), rescanCfg(10)).runCycle(context.Background())
+
+			st := getArtifactStatus(t, db, id)
+			assert.Equal(t, model.StatusQuarantined, st.Status)
+			assert.Equal(t, hard, st.QuarantineReason)
+			assert.Empty(t, scannerNamesFor(t, db, id), "no scan results written for a row the rescan did not update")
+			var audits int
+			require.NoError(t, db.Get(&audits, `SELECT COUNT(*) FROM audit_log WHERE artifact_id = ? AND event_type IN ('SCANNED', 'QUARANTINED', 'ALLOWED_WITH_WARNING')`, id))
+			assert.Equal(t, 0, audits)
+		})
+	}
+}
+
+// verdictOverride wraps a scanner and replaces its verdict.
+type verdictOverride struct {
+	scanner.Scanner
+	verdict scanner.Verdict
+}
+
+func (v *verdictOverride) Scan(ctx context.Context, a scanner.Artifact) (scanner.ScanResult, error) {
+	r, err := v.Scanner.Scan(ctx, a)
+	r.Verdict = v.verdict
+	return r, err
+}
+
+// countingCache counts Get calls.
+type countingCache struct {
+	stubCacheStore
+	gets int
+}
+
+func (c *countingCache) Get(ctx context.Context, id string) (string, error) {
+	c.gets++
+	return c.stubCacheStore.Get(ctx, id)
+}
+
+// A row whose rescan_due_at lies in the future is not picked up. A row that
+// stays pending (evicted from the cache) is pushed back by one interval, so
+// the next cycle (startup, a queued manual rescan) does not retry it.
+func TestRescanScheduler_RespectsRescanDueAt_BacksOffCacheMiss(t *testing.T) {
+	db := setupTestDB(t)
+	future := time.Now().UTC().Add(time.Hour)
+	insertTestArtifact(t, db, "npm:later:1.0", "npm", "later", "1.0", model.StatusPendingScan, &future)
+	insertTestArtifact(t, db, "npm:gone:1.0", "npm", "gone", "1.0", model.StatusPendingScan, nil)
+	s := &namedScanner{name: "stub", ecos: []scanner.Ecosystem{scanner.EcosystemNPM}}
+	engine := scanner.NewEngine([]scanner.Scanner{s}, 30*time.Second, 0)
+	cs := &countingCache{}
+	sched := NewRescanScheduler(db, cs, engine, newCleanPolicy(), rescanCfg(10))
+
+	sched.runCycle(context.Background())
+	assert.Equal(t, 1, cs.gets, "only the due row is attempted")
+	st := getArtifactStatus(t, db, "npm:gone:1.0")
+	assert.Equal(t, model.StatusPendingScan, st.Status)
+	require.NotNil(t, st.RescanDueAt)
+	assert.True(t, st.RescanDueAt.After(time.Now().UTC()), "evicted row is pushed back")
+
+	sched.runCycle(context.Background())
+	assert.Equal(t, 1, cs.gets, "the evicted row is not retried in the next cycle")
+}

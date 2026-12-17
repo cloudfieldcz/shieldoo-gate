@@ -148,8 +148,9 @@ func (s *RescanScheduler) run(ctx context.Context) {
 func (s *RescanScheduler) runCycle(ctx context.Context) {
 	total := 0
 	afterID := ""
+	dueBy := time.Now().UTC()
 	for ctx.Err() == nil {
-		artifacts, err := s.selectArtifacts(ctx, afterID)
+		artifacts, err := s.selectArtifacts(ctx, afterID, dueBy)
 		if err != nil {
 			log.Error().Err(err).Msg("rescan scheduler: failed to select artifacts")
 			return
@@ -195,19 +196,22 @@ func (s *RescanScheduler) runBatch(ctx context.Context, artifacts []artifactRow)
 }
 
 // selectArtifacts queries up to batchSize artifacts queued for rescan
-// (PENDING_SCAN) with an ID greater than afterID ("" starts at the first),
-// in ID order. Only queued rescans are processed; automatic periodic rescans
+// (PENDING_SCAN) that are due by dueBy (rescan_due_at NULL or not later) and
+// have an ID greater than afterID ("" starts at the first), in ID order. A
+// row that failed its last attempt carries rescan_due_at one interval ahead,
+// so it is not retried on every cycle. Only queued rescans are processed; automatic periodic rescans
 // of CLEAN/SUSPICIOUS artifacts are not performed.
-func (s *RescanScheduler) selectArtifacts(ctx context.Context, afterID string) ([]artifactRow, error) {
+func (s *RescanScheduler) selectArtifacts(ctx context.Context, afterID string, dueBy time.Time) ([]artifactRow, error) {
 	var rows []artifactRow
 	err := s.db.SelectContext(ctx, &rows,
 		`SELECT a.id, a.ecosystem, a.name, a.version, a.sha256, a.storage_path, a.size_bytes, a.upstream_url
 		 FROM artifacts a
 		 JOIN artifact_status s ON a.id = s.artifact_id
 		 WHERE s.status = 'PENDING_SCAN' AND a.id > ?
+		   AND (s.rescan_due_at IS NULL OR s.rescan_due_at <= ?)
 		 ORDER BY a.id
 		 LIMIT ?`,
-		afterID, s.batchSize,
+		afterID, dueBy, s.batchSize,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("rescan scheduler: selecting artifacts: %w", err)
@@ -230,12 +234,15 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 	}
 	if err != nil {
 		if err == cache.ErrNotFound {
-			// Artifact evicted from cache. Clear rescan_due_at, skip.
+			// Artifact evicted from cache: it stays pending until the next
+			// request fetches and scans it again. Retry after one interval,
+			// not on every cycle.
 			log.Warn().Str("artifact", art.ID).Msg("rescan scheduler: artifact not in cache, skipping")
-			s.clearRescanDueAt(art.ID)
+			s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
 			return
 		}
 		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: cache get error, skipping")
+		s.updateRescanDueAt(art.ID, time.Now().UTC().Add(s.interval))
 		return
 	}
 
@@ -316,119 +323,64 @@ func (s *RescanScheduler) rescanArtifact(ctx context.Context, art artifactRow) {
 		return
 	}
 
-	// 4b. Refresh SBOM + license metadata. The serve path persists
-	// sbom_metadata only on a fresh proxy fetch; without this a rescan would
-	// re-run the scanner but leave sbom_metadata.licenses_json stale, so
-	// corrected license extraction (e.g. NuGet nuspec → SPDX) would never
-	// reach the admin UI or the cache-hit license gate (EvaluateLicensesOnly).
-	// Synchronous so the refresh is committed before we return. No-op when no
-	// scanner produced SBOM content or no writer is configured.
+	// 5. Update the status, then (only when this rescan wrote it) the SBOM
+	// metadata, scan results and audit row. Each UPDATE matches only a
+	// PENDING_SCAN row, so a status another replica or path wrote meanwhile
+	// (a hard quarantine, a fresh fetch, another rescan) is never
+	// overwritten; RowsAffected tells whether this rescan owns the outcome.
+	now := time.Now().UTC()
+	var (
+		update string
+		args   []any
+		event  model.EventType
+		reason string
+	)
+	switch sharedAction {
+	case policy.ActionQuarantine, policy.ActionBlock:
+		update = `UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ?, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
+		args = []any{string(model.StatusQuarantined), sharedReason, now, art.ID}
+		event = model.EventQuarantined
+		reason = fmt.Sprintf("reclassified during scheduled rescan: %s", sharedReason)
+	case policy.ActionAllowWithWarning:
+		update = `UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
+		args = []any{string(model.StatusClean), art.ID}
+		event = model.EventAllowedWithWarning
+		reason = fmt.Sprintf("scheduled rescan: %s", decision.Reason)
+	default:
+		update = `UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`
+		args = []any{string(model.StatusClean), art.ID}
+		event = model.EventScanned
+		reason = fmt.Sprintf("scheduled rescan: %s", decision.Reason)
+	}
+
+	res, err := s.db.Exec(update, args...)
+	if err != nil {
+		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to update status")
+		return
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		log.Info().Str("artifact", art.ID).
+			Msg("rescan scheduler: status changed during the rescan, keeping it (no results or audit written)")
+		return
+	}
+
+	// Refresh SBOM + license metadata. The serve path persists sbom_metadata
+	// only on a fresh proxy fetch; without this a rescan would re-run the
+	// scanner but leave sbom_metadata.licenses_json stale, so corrected license
+	// extraction (e.g. NuGet nuspec → SPDX) would never reach the admin UI or
+	// the cache-hit license gate (EvaluateLicensesOnly). No-op when no scanner
+	// produced SBOM content or no writer is configured.
 	if err := adapter.WriteSBOMForResults(ctx, art.ID, results); err != nil {
 		log.Warn().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: SBOM metadata refresh failed")
 	}
-
-	// 5. Update status + scan results + audit log in a transaction.
-	now := time.Now().UTC()
-
-	tx, err := s.db.Beginx()
-	if err != nil {
-		log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to begin transaction")
-		return
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	// Each UPDATE matches only a PENDING_SCAN row, so a hard quarantine
-	// written during the rescan is never overwritten.
-	switch sharedAction {
-	case policy.ActionQuarantine, policy.ActionBlock:
-		// Reclassify as quarantined.
-		_, err = tx.Exec(
-			`UPDATE artifact_status SET status = ?, quarantine_reason = ?, quarantined_at = ?, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
-			string(model.StatusQuarantined), sharedReason, now, art.ID,
-		)
-		if err != nil {
-			log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to update status to quarantined")
-			return
-		}
-
-		if err := tx.Commit(); err != nil {
-			log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: commit failed")
-			return
-		}
-
-		// Persist scan results (outside transaction, non-critical).
-		_ = adapter.InsertScanResults(s.db, art.ID, results)
-
-		// Audit log: quarantined (triggers alert automatically via hook).
-		_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
-			EventType:  model.EventQuarantined,
-			ArtifactID: art.ID,
-			Reason:     fmt.Sprintf("reclassified during scheduled rescan: %s", sharedReason),
-		})
-
-	case policy.ActionAllowWithWarning:
-		// Artifact is servable but has warnings — update status to CLEAN with explicit audit trail.
-		_, err = tx.Exec(
-			`UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
-			string(model.StatusClean), art.ID,
-		)
-		if err != nil {
-			log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to update status to clean (allow with warning)")
-			return
-		}
-
-		if err := tx.Commit(); err != nil {
-			log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: commit failed")
-			return
-		}
-
-		// Persist scan results (outside transaction, non-critical).
-		_ = adapter.InsertScanResults(s.db, art.ID, results)
-
-		// Audit log: allowed with warning (explicit entry for audit trail).
-		_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
-			EventType:  model.EventAllowedWithWarning,
-			ArtifactID: art.ID,
-			Reason:     fmt.Sprintf("scheduled rescan: %s", decision.Reason),
-		})
-
-	default:
-		// ActionAllow: update status to CLEAN (no automatic next rescan).
-		_, err = tx.Exec(
-			`UPDATE artifact_status SET status = ?, quarantine_reason = '', quarantined_at = NULL, rescan_due_at = NULL WHERE artifact_id = ? AND status = 'PENDING_SCAN'`,
-			string(model.StatusClean), art.ID,
-		)
-		if err != nil {
-			log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: failed to update status to clean")
-			return
-		}
-
-		if err := tx.Commit(); err != nil {
-			log.Error().Err(err).Str("artifact", art.ID).Msg("rescan scheduler: commit failed")
-			return
-		}
-
-		// Persist scan results (outside transaction, non-critical).
-		_ = adapter.InsertScanResults(s.db, art.ID, results)
-
-		// Audit log: scanned.
-		_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
-			EventType:  model.EventScanned,
-			ArtifactID: art.ID,
-			Reason:     fmt.Sprintf("scheduled rescan: %s", decision.Reason),
-		})
-	}
-}
-
-// clearRescanDueAt removes the rescan_due_at for an artifact (e.g., evicted from cache).
-func (s *RescanScheduler) clearRescanDueAt(artifactID string) {
-	_, err := s.db.Exec(
-		`UPDATE artifact_status SET rescan_due_at = NULL WHERE artifact_id = ?`,
-		artifactID,
-	)
-	if err != nil {
-		log.Error().Err(err).Str("artifact", artifactID).Msg("rescan scheduler: failed to clear rescan_due_at")
-	}
+	// Persist scan results (non-critical).
+	_ = adapter.InsertScanResults(s.db, art.ID, results)
+	// A QUARANTINED row triggers an alert automatically via the audit hook.
+	_ = adapter.WriteAuditLog(s.db, model.AuditEntry{
+		EventType:  event,
+		ArtifactID: art.ID,
+		Reason:     reason,
+	})
 }
 
 // hasScanResults reports whether any scanner has stored a result for the

@@ -62,8 +62,8 @@ the same scanner set and criticality as `npm`. Each scanner receives the base ec
 (`Artifact.StoredEcosystem()`); external lookups and the scanner bridge see only base names.
 `version-diff` picks its baseline on `StoredEcosystem()`, so it never diffs across indexes. An
 ecosystem that does not map to a known base ecosystem fails closed (`scan-engine` terminal error,
-always required). Before this change the engine compared the exact ecosystem string, so an
-extra-index artifact matched no scanner; SQL migration `046_rescan_extra_index_artifacts` queues those cached artifacts for a rescan.
+always required). SQL migration `046_rescan_extra_index_artifacts` re-queues cached extra-index
+artifacts that have no scan results for scanning.
 See [Scanners: extra-index artifacts](../scanners.md#extra-index-artifacts-namespaced-ecosystems).
 
 ### 3. Metadata rewrite is per-ecosystem and **fail-closed** — never a byte regex over adversarial markup

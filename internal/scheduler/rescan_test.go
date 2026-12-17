@@ -161,7 +161,7 @@ func TestRescanScheduler_SelectsOnlyPendingScan(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	artifacts, err := sched.selectArtifacts(ctx, "")
+	artifacts, err := sched.selectArtifacts(ctx, "", time.Now().UTC())
 	require.NoError(t, err)
 	require.Len(t, artifacts, 1)
 	assert.Equal(t, "pypi:pending-pkg:1.0", artifacts[0].ID)
@@ -185,7 +185,7 @@ func TestRescanScheduler_SkipsNonPendingScan(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	artifacts, err := sched.selectArtifacts(ctx, "")
+	artifacts, err := sched.selectArtifacts(ctx, "", time.Now().UTC())
 	require.NoError(t, err)
 	assert.Len(t, artifacts, 0)
 }
@@ -321,8 +321,9 @@ func TestRescanScheduler_CacheMiss_SkipsArtifact(t *testing.T) {
 	// Status should remain PENDING_SCAN (not quarantined on cache miss).
 	status := getArtifactStatus(t, db, "pypi:pkg:1.0")
 	assert.Equal(t, model.StatusPendingScan, status.Status)
-	// rescan_due_at should be cleared (artifact evicted from cache).
-	assert.Nil(t, status.RescanDueAt)
+	// rescan_due_at is pushed back one interval, so the row is not retried every cycle.
+	require.NotNil(t, status.RescanDueAt)
+	assert.True(t, status.RescanDueAt.After(time.Now().UTC()))
 }
 
 // A row with an empty sha256 (typosquat synthetic row, migration-048 legacy
@@ -346,7 +347,8 @@ func TestRescanScheduler_EmptySHA256_TreatedAsCacheMiss(t *testing.T) {
 	status := getArtifactStatus(t, db, "npm:types_ms:0.7.1")
 	assert.Equal(t, model.StatusPendingScan, status.Status)
 	assert.Equal(t, "soft quarantine: legacy", status.QuarantineReason, "no INTEGRITY VIOLATION quarantine")
-	assert.Nil(t, status.RescanDueAt)
+	require.NotNil(t, status.RescanDueAt, "retried after one interval")
+	assert.True(t, status.RescanDueAt.After(time.Now().UTC()))
 }
 
 func TestRescanScheduler_ClearsRescanDueAtAfterSuccess(t *testing.T) {

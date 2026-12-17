@@ -302,7 +302,9 @@ threat_feed:
 # Processes only queued rescans (PENDING_SCAN status, e.g. set via
 # POST /api/v1/artifacts/{id}/rescan). Automatic periodic rescans of
 # CLEAN/SUSPICIOUS artifacts are not performed. A cycle runs at startup,
-# every interval and on every queued rescan, and drains all pending batches.
+# every interval and on every queued rescan, and drains all due batches. A row
+# that stays pending (evicted from the cache, scan error) is retried after
+# one interval (rescan_due_at).
 # The AI scanner is excluded from rescans (deterministic for same content),
 # except for an artifact that has no scanner result yet.
 rescan:
