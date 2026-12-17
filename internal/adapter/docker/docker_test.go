@@ -109,14 +109,14 @@ func TestDockerAdapter_Manifest_CachedClean_ServesFromCache(t *testing.T) {
 		t.Fatal("upstream should not be called for cached manifests")
 	})
 
-	artifactID := "docker:docker_io_library_alpine:3.20"
+	artifactID := "docker:_pull_docker.io_slibrary_salpine:3.20"
 	manifestContent := `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`
 
 	// Pre-populate cache: write manifest file and insert DB records.
 	art := scanner.Artifact{
 		ID:        artifactID,
 		Ecosystem: scanner.EcosystemDocker,
-		Name:      "docker_io_library_alpine",
+		Name:      "_pull_docker.io_slibrary_salpine",
 		Version:   "3.20",
 	}
 	tmpFile := filepath.Join(t.TempDir(), "manifest.json")
@@ -156,13 +156,13 @@ func TestDockerAdapter_Manifest_QuarantinedImage_Returns403(t *testing.T) {
 		t.Fatal("upstream should not be called for quarantined manifests")
 	})
 
-	artifactID := "docker:docker_io_library_malicious:latest"
+	artifactID := "docker:_pull_docker.io_slibrary_smalicious:latest"
 
 	// Pre-populate cache with quarantined image.
 	art := scanner.Artifact{
 		ID:        artifactID,
 		Ecosystem: scanner.EcosystemDocker,
-		Name:      "docker_io_library_malicious",
+		Name:      "_pull_docker.io_slibrary_smalicious",
 		Version:   "latest",
 	}
 	tmpFile := filepath.Join(t.TempDir(), "manifest.json")
@@ -300,13 +300,13 @@ func TestDockerAdapter_Manifest_Cached_OCIIndex_PreservesContentType(t *testing.
 		t.Fatal("upstream should not be called for cached manifests")
 	})
 
-	artifactID := "docker:docker_io_library_redis:8-alpine"
+	artifactID := "docker:_pull_docker.io_slibrary_sredis:8-alpine"
 	manifestContent := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`
 
 	art := scanner.Artifact{
 		ID:        artifactID,
 		Ecosystem: scanner.EcosystemDocker,
-		Name:      "docker_io_library_redis",
+		Name:      "_pull_docker.io_slibrary_sredis",
 		Version:   "8-alpine",
 	}
 	tmpFile := filepath.Join(t.TempDir(), "manifest.json")
@@ -348,13 +348,13 @@ func TestDockerAdapter_HEAD_Manifest_Cached_ReturnsHeadersNoBody(t *testing.T) {
 		t.Fatal("upstream should not be called for cached manifest HEAD")
 	})
 
-	artifactID := "docker:docker_io_library_alpine:3.20"
+	artifactID := "docker:_pull_docker.io_slibrary_salpine:3.20"
 	manifestContent := `{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`
 
 	art := scanner.Artifact{
 		ID:        artifactID,
 		Ecosystem: scanner.EcosystemDocker,
-		Name:      "docker_io_library_alpine",
+		Name:      "_pull_docker.io_slibrary_salpine",
 		Version:   "3.20",
 	}
 	tmpFile := filepath.Join(t.TempDir(), "manifest.json")
@@ -396,11 +396,11 @@ func TestDockerAdapter_HEAD_Manifest_Quarantined_Returns403(t *testing.T) {
 		t.Fatal("upstream should not be called for quarantined manifest HEAD")
 	})
 
-	artifactID := "docker:docker_io_library_malicious:latest"
+	artifactID := "docker:_pull_docker.io_slibrary_smalicious:latest"
 	art := scanner.Artifact{
 		ID:        artifactID,
 		Ecosystem: scanner.EcosystemDocker,
-		Name:      "docker_io_library_malicious",
+		Name:      "_pull_docker.io_slibrary_smalicious",
 		Version:   "latest",
 	}
 	tmpFile := filepath.Join(t.TempDir(), "manifest.json")

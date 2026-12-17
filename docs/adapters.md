@@ -522,9 +522,14 @@ The `X-Shieldoo-Scanned: true` response header is set on all scanned manifest re
 
 ### Artifact ID Format
 
-<a id="docker-artifact-ids"></a>Artifact IDs use safe names: `docker:{safe_name}:{ref}`. For upstream images `safe_name` replaces dots and slashes with underscores. For example, `ghcr.io/org/image:latest` becomes `docker:ghcr_io_org_image:latest`.
+<a id="docker-artifact-ids"></a>Artifact IDs use safe names: `docker:{safe_name}:{ref}` (`docker.MakeSafeName`). Both schemes use one injective escaping: characters `[a-z0-9.-]` are kept, every other character is escaped with `_` and a code (`_` → `_u`, `/` → `_s`, `:` → `_c`, `@` → `_a`, uppercase `X` → `_xx`, anything else → `_h` + 6 hex digits). The output matches `^[a-z0-9._-]+$`, so it is a safe cache key on case-insensitive file systems too.
 
-Internal (pushed) images use an injective escaping (`model.DockerInternalSafeName`, #414): prefix `_push_`, characters `[a-z0-9.-]` kept, every other character escaped with `_` and a code (`_` → `_u`, `/` → `_s`, `:` → `_c`, `@` → `_a`, uppercase `X` → `_xx`, anything else → `_h` + 6 hex digits). `myteam/myapp:v1` becomes `docker:_push_myteam_smyapp:v1`. Two repositories therefore never share an artifact id or an `artifact_status` row: with the old `_internal_` scheme `team_a/app` and `team/a_app` mapped to the same id, so a clean push to one overwrote the other's quarantine. Data migration `050_docker_internal_artifact_ids` rewrites existing ids; overrides on pushed images use the new name.
+- **Upstream (pull-through) images** (`model.DockerUpstreamSafeName`, #415): prefix `_pull_` + escaped `registry/path`. `ghcr.io/org/image:latest` becomes `docker:_pull_ghcr.io_sorg_simage:latest`, `nginx:1.27` (Docker Hub) becomes `docker:_pull_docker.io_slibrary_snginx:1.27`.
+- **Internal (pushed) images** (`model.DockerInternalSafeName`, #414): prefix `_push_` + escaped name. `myteam/myapp:v1` becomes `docker:_push_myteam_smyapp:v1`.
+
+Two repositories therefore never share an artifact id, an `artifact_status` row, an override or a cache key. The legacy schemes replaced `/` with `_` (upstream: `docker_io_team_a_app`; internal: `_internal_team_a_app`), so `team_a/app` and `team/a_app` shared one id: a clean scan of one lifted the other's soft quarantine, and a pull of one could be served the other's cached manifest. `model.ParseDockerSafeName` turns a new safe name back into `registry` + `path` (used for the SBOM `pkg:oci` fallback); legacy names are not reversible.
+
+Data migrations `050_docker_internal_artifact_ids` and `051_docker_upstream_artifact_ids` rewrite existing ids (see [Data model](data-model.md#overview)); overrides use the new names. Docker overrides created through the API or UI must use the new safe name (for example `_pull_docker.io_slibrary_snginx`). **Cache:** the cache key derives from the artifact id, so cached manifests are not carried over. The first pull of every upstream image after the upgrade is a cache miss that re-fetches and re-scans it (see [Upgrade notes](deployment.md#docker-pull-through-artifact-ids-415)).
 
 ### Image Size Surfacing
 

@@ -33,3 +33,49 @@ func TestDockerInternalSafeName_Output_IsCacheKeySafe(t *testing.T) {
 	assert.Equal(t, "_push_myteam_smyapp", DockerInternalSafeName("myteam/myapp"))
 	assert.Equal(t, "_internal_myteam_myapp", LegacyDockerInternalSafeName("myteam/myapp"))
 }
+
+func TestDockerUpstreamSafeName_CollidingLegacyNames_AreDistinct(t *testing.T) {
+	pairs := [][4]string{
+		{"docker.io", "team_a/app", "docker.io", "team/a_app"},
+		{"docker.io", "library/a/b", "docker.io", "library/a_b"},
+		{"ghcr.io", "Org/app", "ghcr.io", "org/app"},
+		{"my.reg:5000", "a/b", "my.reg_5000", "a/b"},
+	}
+	for _, p := range pairs {
+		assert.NotEqual(t, DockerUpstreamSafeName(p[0], p[1]), DockerUpstreamSafeName(p[2], p[3]), "%v", p)
+	}
+	assert.Equal(t, LegacyDockerUpstreamSafeName("docker.io", "team_a/app"), LegacyDockerUpstreamSafeName("docker.io", "team/a_app"), "the legacy scheme collides")
+}
+
+func TestDockerUpstreamSafeName_Output_IsCacheKeySafeAndDisjoint(t *testing.T) {
+	safe := regexp.MustCompile(`^[a-z0-9._\-]+$`)
+	for _, ref := range [][2]string{{"docker.io", "library/nginx"}, {"ghcr.io", "Org/App_v2"}, {"localhost:5000", "x/y"}} {
+		got := DockerUpstreamSafeName(ref[0], ref[1])
+		assert.Regexp(t, safe, got, ref)
+		assert.Regexp(t, `^_pull_`, got, ref)
+		assert.NotEqual(t, LegacyDockerUpstreamSafeName(ref[0], ref[1]), got)
+	}
+	assert.Equal(t, "_pull_docker.io_slibrary_snginx", DockerUpstreamSafeName("docker.io", "library/nginx"))
+	assert.Equal(t, "docker_io_library_nginx", LegacyDockerUpstreamSafeName("docker.io", "library/nginx"))
+	assert.Equal(t, "localhost_5000_x_y", LegacyDockerUpstreamSafeName("localhost:5000", "x/y"))
+}
+
+func TestParseDockerSafeName_RoundTrip_ReturnsRepository(t *testing.T) {
+	for _, ref := range [][2]string{{"docker.io", "library/nginx"}, {"ghcr.io", "Org/App_v2"}, {"localhost:5000", "a/b@c"}, {"x.io", "é/z"}} {
+		reg, path, ok := ParseDockerSafeName(DockerUpstreamSafeName(ref[0], ref[1]))
+		assert.True(t, ok, ref)
+		assert.Equal(t, ref[0], reg)
+		assert.Equal(t, ref[1], path)
+	}
+	reg, path, ok := ParseDockerSafeName(DockerInternalSafeName("Team_a/app"))
+	assert.True(t, ok)
+	assert.Equal(t, "", reg)
+	assert.Equal(t, "Team_a/app", path)
+}
+
+func TestParseDockerSafeName_LegacyOrMalformed_NotOK(t *testing.T) {
+	for _, s := range []string{"docker_io_library_nginx", "_internal_a_b", "_pull_", "_pull_docker.io", "_pull_a_q", "_pull_a_sb_", "_pull_a_sb_xA", "_pull_a_sb_h00zz00", ""} {
+		_, _, ok := ParseDockerSafeName(s)
+		assert.False(t, ok, s)
+	}
+}

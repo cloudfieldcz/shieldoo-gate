@@ -275,6 +275,34 @@ per-file ID of the file named in its `upstream_url`. Expect after the upgrade:
   and delete the legacy artifact and its per-file copy (`DELETE /api/v1/artifacts/{id}`)
   for false ones; the next fetch re-scans the files.
 
+### Docker: pull-through artifact IDs (#415)
+
+Pull-through Docker artifact IDs now use an injective name
+(`docker:_pull_docker.io_slibrary_snginx:1.27` instead of
+`docker:docker_io_library_nginx:1.27`, see
+[Docker artifact ids](adapters.md#docker-artifact-ids)); before,
+`team_a/app` and `team/a_app` shared one ID, status and cache key. On startup
+data migration `051_docker_upstream_artifact_ids` moves the rows, statuses,
+overrides and tag history (see [Data model](data-model.md#overview)).
+Expect after the upgrade:
+
+- **Every upstream image is re-fetched and re-scanned once.** The cache key
+  derives from the artifact ID, so manifests cached under the old ID are not
+  read any more. The first pull of each image is slower and is scanned in full.
+  The old cache entries are orphaned and cost only storage (local cache:
+  directories `docker/docker_io_*`, `docker/ghcr_io_*` and so on, i.e. every
+  `docker/<name>` directory that does not start with `_`; object stores: the
+  matching `docker/<name>/…` keys). Delete them with the gate stopped if the
+  space matters.
+- Quarantines are kept, a hard quarantine still blocks the pull. For a real
+  collision (two repositories that shared one legacy ID) the quarantine is
+  copied to both, and an ALLOW override on the shared name is revoked
+  (`OVERRIDE_REVOKED`, `user_email = migration:051`): re-create it for the
+  intended repository.
+- Docker overrides, allowlist entries and scripts that name a Docker artifact
+  must use the new name (`docker:_pull_…`). Synthetic typosquat rows of the
+  old form stay as history; the typosquat check re-evaluates the new name.
+
 ### Object-store cache: orphaned keys after the key-derivation fix
 
 Cache keys in the S3, Azure Blob and GCS backends are now derived from the

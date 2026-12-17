@@ -112,11 +112,11 @@ func TestDockerAdapter_TyposquatBlock_PersistsArtifactRow(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, w.Code)
 
 	// Synthetic ID uses the safe-name (not the user-facing path) and version="*".
-	artifactID := "docker:docker_io_library_nginxx:*"
+	artifactID := "docker:_pull_docker.io_slibrary_snginxx:*"
 
 	var name, version string
 	require.NoError(t, db.QueryRow(`SELECT name, version FROM artifacts WHERE id = ?`, artifactID).Scan(&name, &version))
-	assert.Equal(t, "docker_io_library_nginxx", name)
+	assert.Equal(t, "_pull_docker.io_slibrary_snginxx", name)
 	assert.Equal(t, "*", version, "typosquat synthetic rows always carry version=*")
 
 	var status, reason string
@@ -145,7 +145,7 @@ func TestDockerAdapter_TyposquatOverride_PackageScopeOverride(t *testing.T) {
 	projID, _ := projRes.LastInsertId()
 	res, err := db.Exec(
 		`INSERT INTO policy_overrides (project_id, ecosystem, name, version, scope, reason, created_by, created_at, revoked)
-		 VALUES (?, 'docker', 'docker_io_library_nginxx', '', 'package', 'manual release', 'test', ?, 0)`, projID, now)
+		 VALUES (?, 'docker', '_pull_docker.io_slibrary_snginxx', '', 'package', 'manual release', 'test', ?, 0)`, projID, now)
 	require.NoError(t, err)
 	overrideID, err := res.LastInsertId()
 	require.NoError(t, err)
@@ -167,7 +167,7 @@ func TestDockerAdapter_TyposquatOverride_PackageScopeOverride(t *testing.T) {
 		`SELECT COALESCE(metadata_json,'') FROM audit_log
 		  WHERE artifact_id = ? AND event_type = 'SERVED'
 		  ORDER BY id DESC LIMIT 1`,
-		"docker:docker_io_library_nginxx:*",
+		"docker:_pull_docker.io_slibrary_snginxx:*",
 	).Scan(&metadataJSON)
 	require.NoError(t, err)
 	assert.Contains(t, metadataJSON, fmt.Sprintf(`"override_id":%d`, overrideID))

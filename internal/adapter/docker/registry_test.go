@@ -131,8 +131,8 @@ func TestRegistryResolver_IsPushAllowed_MultiLevelInternal(t *testing.T) {
 	assert.True(t, r.IsPushAllowed("myteam/subteam/myapp"))
 }
 
-func TestMakeSafeName_ReplacesSlashesAndDots(t *testing.T) {
-	assert.Equal(t, "ghcr_io_cloudfieldcz_cf-powers", docker.MakeSafeName("ghcr.io", "cloudfieldcz/cf-powers"))
-	assert.Equal(t, "docker_io_library_nginx", docker.MakeSafeName("docker.io", "library/nginx"))
+func TestMakeSafeName_EscapesInjectively(t *testing.T) {
+	assert.Equal(t, "_pull_ghcr.io_scloudfieldcz_scf-powers", docker.MakeSafeName("ghcr.io", "cloudfieldcz/cf-powers"))
+	assert.Equal(t, "_pull_docker.io_slibrary_snginx", docker.MakeSafeName("docker.io", "library/nginx"))
 	assert.Equal(t, "_push_myteam_smyapp", docker.MakeSafeName("", "myteam/myapp"))
 }
