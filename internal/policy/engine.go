@@ -755,6 +755,7 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 
 	// Load licenses from sbom_metadata.
 	var licenses []string
+	metaFound := false
 	if e.sbomStore != nil {
 		meta, err := e.sbomStore.GetMetadata(ctx, artifactID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -774,6 +775,7 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		}
 		if meta != nil {
 			licenses = meta.Licenses()
+			metaFound = true
 		}
 	}
 
@@ -782,7 +784,9 @@ func (e *Engine) EvaluateLicensesOnly(ctx context.Context, artifactID string) Po
 		if r.Action == "" {
 			r.Action = ActionAllow
 		}
-		r.LicenseMetadataMissing = true
+		// Only a missing sbom_metadata row means the licenses were never
+		// evaluated; an empty list is an evaluation that found none.
+		r.LicenseMetadataMissing = !metaFound
 		return r
 	}
 

@@ -265,6 +265,7 @@ Work through this list for the release that ships per-project overrides (epic #3
 - Hard quarantines block every project, also on the first fetch. A project ALLOW override lifts only a soft quarantine. See [Shared status and the quarantine gate](policy.md#shared-status-and-the-quarantine-gate).
 - Releases need a `project_id`. A release no longer applies to other projects. See [Upgrading to ADR-023](policy.md#upgrading-to-adr-023).
 - A soft license quarantine without license metadata blocks every project without an ALLOW override. See [Shared status and the quarantine gate](policy.md#shared-status-and-the-quarantine-gate).
+- With a strict global license policy, the first license re-evaluation turns `CLEAN` artifacts without license metadata into soft license quarantines, so a project with a lax license policy loses them until their license metadata exists (re-fetch or rescan) or the project adds an ALLOW override. See [License re-evaluation and the upgrade note](policy.md#artifacts-without-license-data).
 - A cached artifact that waits for a required scanner answers `503` + `Retry-After` under `on_scan_error: quarantine`. Every other refusal answers `403`. See [Shared status and the quarantine gate](policy.md#shared-status-and-the-quarantine-gate).
 - Blocked Go modules answer `403`, not `410`. Invalid Go versions answer `404`. See [Go modules](#go-modules-refusals-and-invalid-versions).
 - NuGet artifact IDs are lowercase. Non-normalised NuGet versions (`1.0`, `1.0.0.0`) answer `404`. See [NuGet canonical IDs](#nuget-canonical-artifact-ids).

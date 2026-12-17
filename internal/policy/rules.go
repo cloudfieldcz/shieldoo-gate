@@ -60,8 +60,9 @@ type PolicyResult struct {
 	LookupFailed bool
 
 	// LicenseMetadataMissing is set by EvaluateLicensesOnly when the license
-	// policy applied but no license metadata is stored, so Action came from
-	// the missing-metadata rule, not from evaluated licenses.
+	// policy applied but no sbom_metadata row is stored (or no SBOM store is
+	// configured), so Action came from the missing-metadata rule, not from
+	// evaluated licenses. A row with an empty license list does not set it.
 	LicenseMetadataMissing bool
 }
 

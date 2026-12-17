@@ -147,3 +147,16 @@ func TestQuarantineBlocks_SoftLicenseWithMetadata_ProjectPolicyDecides(t *testin
 	ok := project.WithContext(context.Background(), &project.Project{ID: id, Label: "gplok"})
 	assert.False(t, adapter.QuarantineBlocks(ok, f.db, f.eng, "pypi:gpl:1.0", st), "a project whose policy allows GPL is served")
 }
+
+// An sbom_metadata row with an empty license list means the licenses were
+// evaluated and none were found: the project's own policy decides. Only a
+// missing row keeps the quarantine blocking.
+func TestQuarantineBlocks_SoftLicenseEmptyLicenseList_LaxProjectServed(t *testing.T) {
+	f := setupLicenseGate(t)
+	st := insertSoftLicenseQuarantine(t, f, "pypi:gpl:1.0")
+	_, err := f.db.Exec(`INSERT INTO sbom_metadata (artifact_id, format, blob_path, size_bytes, component_count, licenses_json, generated_at, generator)
+		VALUES ('pypi:gpl:1.0', 'cyclonedx-json', '', 0, 0, '[]', ?, 'trivy')`, time.Now().UTC())
+	require.NoError(t, err)
+	assert.False(t, adapter.QuarantineBlocks(f.lax, f.db, f.eng, "pypi:gpl:1.0", st), "evaluated, no licenses: lax policy serves")
+	assert.True(t, adapter.QuarantineBlocks(f.strict, f.db, f.eng, "pypi:gpl:1.0", st), "an allowlist admits no unknown license")
+}
