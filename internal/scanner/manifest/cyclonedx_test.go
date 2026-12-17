@@ -102,6 +102,8 @@ func TestEcosystemFromPurl_AllSupportedEcosystems(t *testing.T) {
 		"pkg:rpm/almalinux/bash@5":   "AlmaLinux",
 		"pkg:rpm/rocky/bash@5":       "Rocky Linux",
 		"pkg:rpm/redhat/openssl@1":   "RPM",
+		"pkg:deb/kali/bash@5":        "DEB",
+		"pkg:apk/postmarketos/x@1":   "APK",
 		// Adversarial: empty / malformed inputs.
 		"":               "",
 		"not-a-purl":     "",

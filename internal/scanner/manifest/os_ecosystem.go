@@ -13,20 +13,40 @@ import (
 // the release has to be derived from the SBOM.
 
 // osReleaseEcosystems are the OS ecosystems that OSV only answers with a
-// release suffix. "RPM" stands for rpm distributions we cannot map to an OSV
-// ecosystem (Red Hat needs a CPE, which an SBOM does not carry).
+// release suffix (true) and the generic package types of distributions with
+// no OSV mapping at all (false): "RPM" (Red Hat, CentOS, Fedora, Amazon
+// Linux, SUSE — Red Hat needs a CPE, which an SBOM does not carry), "APK"
+// and "DEB" (derivatives such as postmarketos, kali, linuxmint).
 var osReleaseEcosystems = map[string]bool{
 	"Alpine":      true,
 	"Debian":      true,
 	"Ubuntu":      true,
 	"AlmaLinux":   true,
 	"Rocky Linux": true,
-	"RPM":         true,
+	"RPM":         false,
+	"APK":         false,
+	"DEB":         false,
 }
 
 // IsOSEcosystem reports whether eco is an OS ecosystem that needs a release
-// to be queried on OSV.
-func IsOSEcosystem(eco string) bool { return osReleaseEcosystems[eco] }
+// to be queried on OSV, or an OS package type OSV cannot be queried for.
+func IsOSEcosystem(eco string) bool {
+	_, ok := osReleaseEcosystems[eco]
+	return ok
+}
+
+// IsUnsupportedOSEcosystem reports whether eco is an OS package type with no
+// OSV ecosystem at all, so no SBOM data can make it queryable.
+func IsUnsupportedOSEcosystem(eco string) bool {
+	supported, ok := osReleaseEcosystems[eco]
+	return ok && !supported
+}
+
+// sourceKeyedEcosystems are the OS ecosystems whose OSV records are keyed by
+// source package. AlmaLinux and Rocky Linux records are keyed by binary rpm
+// name (openssl-libs), and syft's rpm "upstream" qualifier is a src.rpm file
+// name, so rpm packages are always queried by their own name.
+var sourceKeyedEcosystems = map[string]bool{"Alpine": true, "Debian": true, "Ubuntu": true}
 
 var (
 	reMajorMinor = regexp.MustCompile(`^v?(\d+)\.(\d+)`)
@@ -114,19 +134,56 @@ func distroRelease(distro string) string {
 	return distro
 }
 
-// osvNameFromPurl returns the package name OSV indexes an OS package under.
-// Alpine, Debian and Ubuntu advisories are keyed by source package, which
-// syft/Trivy record in the "upstream" qualifier ("openssl", "glibc@2.35").
-func osvNameFromPurl(p purlParts, name string) string {
-	if p.qualifiers == nil {
-		return name
+// Trivy CycloneDX properties carrying the source package of an OS package.
+const (
+	trivySrcName    = "aquasecurity:trivy:SrcName"
+	trivySrcVersion = "aquasecurity:trivy:SrcVersion"
+	trivySrcRelease = "aquasecurity:trivy:SrcRelease"
+	trivySrcEpoch   = "aquasecurity:trivy:SrcEpoch"
+)
+
+// osvQueryNameVersion returns the name and version to query OSV with for an
+// OS package of base ecosystem eco.
+//
+// Alpine, Debian and Ubuntu advisories are keyed by source package, so the
+// source name and version are used when the SBOM records them: syft writes
+// the purl qualifier "upstream=<src>" or "upstream=<src>@<srcversion>" (the
+// version only when it differs from the binary's, e.g. binNMU "+b1"), Trivy
+// writes the aquasecurity:trivy:SrcName / SrcVersion / SrcRelease / SrcEpoch
+// properties. Without source data the binary name and version are used.
+//
+// rpm ecosystems use the binary name. OSV compares rpm versions with the
+// epoch, so a purl "epoch" qualifier is folded into a version that lacks one
+// (without it, already fixed advisories match).
+func osvQueryNameVersion(eco string, p purlParts, c cdxComponent) (string, string) {
+	name, version := c.Name, c.Version
+	if !sourceKeyedEcosystems[eco] {
+		if epoch := p.qualifiers.Get("epoch"); epoch != "" && epoch != "0" && !strings.Contains(version, ":") {
+			version = epoch + ":" + version
+		}
+		return name, version
 	}
-	up := p.qualifiers.Get("upstream")
-	if i := strings.IndexByte(up, '@'); i >= 0 {
-		up = up[:i]
+	if up := strings.TrimSpace(p.qualifiers.Get("upstream")); up != "" {
+		srcName, srcVersion, _ := strings.Cut(up, "@")
+		if srcName = strings.TrimSpace(srcName); srcName != "" {
+			name = srcName
+			if srcVersion = strings.TrimSpace(srcVersion); srcVersion != "" {
+				version = srcVersion
+			}
+			return name, version
+		}
 	}
-	if up = strings.TrimSpace(up); up != "" {
-		return up
+	if src := c.property(trivySrcName); src != "" {
+		name = src
+		if v := c.property(trivySrcVersion); v != "" {
+			if r := c.property(trivySrcRelease); r != "" {
+				v += "-" + r
+			}
+			if e := c.property(trivySrcEpoch); e != "" && e != "0" {
+				v = e + ":" + v
+			}
+			version = v
+		}
 	}
-	return name
+	return name, version
 }

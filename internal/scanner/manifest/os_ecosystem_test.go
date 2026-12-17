@@ -143,3 +143,57 @@ func TestParseCycloneDXComponents_E2EDockerFixture_AlpineV310(t *testing.T) {
 	}
 	assert.True(t, found)
 }
+
+// Query name/version per generator shape: syft upstream with and without a
+// source version, Trivy Src* properties, rpm keyed by binary name.
+func TestParseCycloneDXComponents_OSQueryNameVersion_PerGeneratorShape(t *testing.T) {
+	body := []byte(`{"bomFormat":"CycloneDX","components":[
+	  {"type":"library","name":"libc-bin","version":"2.36-9+deb12u4+b1","purl":"pkg:deb/debian/libc-bin@2.36-9+deb12u4+b1?upstream=glibc%402.36-9%2Bdeb12u4&distro=debian-12"},
+	  {"type":"library","name":"libssl3","version":"3.0.11-1~deb12u2","purl":"pkg:deb/debian/libssl3@3.0.11-1~deb12u2?upstream=openssl&distro=debian-12"},
+	  {"type":"library","name":"zlib1g","version":"1:1.2.13.dfsg-1","purl":"pkg:deb/debian/zlib1g@1:1.2.13.dfsg-1?distro=debian-12.5",
+	   "properties":[{"name":"aquasecurity:trivy:SrcName","value":"zlib"},{"name":"aquasecurity:trivy:SrcVersion","value":"1.2.13.dfsg"},
+	                 {"name":"aquasecurity:trivy:SrcRelease","value":"1"},{"name":"aquasecurity:trivy:SrcEpoch","value":"1"}]},
+	  {"type":"library","name":"libcrypto3","version":"3.3.1-r0","purl":"pkg:apk/alpine/libcrypto3@3.3.1-r0?distro=3.20.3",
+	   "properties":[{"name":"aquasecurity:trivy:SrcName","value":"openssl"},{"name":"aquasecurity:trivy:SrcVersion","value":"3.3.1-r0"}]},
+	  {"type":"library","name":"openssl-libs","version":"1:3.0.7-24.el9","purl":"pkg:rpm/almalinux/openssl-libs@1:3.0.7-24.el9?upstream=openssl-3.0.7-24.el9.src.rpm&distro=almalinux-9.4"},
+	  {"type":"library","name":"openssl-libs","version":"3.0.7-24.el9","purl":"pkg:rpm/rocky/openssl-libs@3.0.7-24.el9?epoch=1&distro=rocky-9.3"}
+	]}`)
+	got, err := ParseCycloneDXComponents(body)
+	require.NoError(t, err)
+	require.Len(t, got, 6)
+	want := []struct{ eco, name, version string }{
+		{"Debian:12", "glibc", "2.36-9+deb12u4"},
+		{"Debian:12", "openssl", "3.0.11-1~deb12u2"},
+		{"Debian:12", "zlib", "1:1.2.13.dfsg-1"},
+		{"Alpine:v3.20", "openssl", "3.3.1-r0"},
+		{"AlmaLinux:9", "openssl-libs", "1:3.0.7-24.el9"},
+		{"Rocky Linux:9", "openssl-libs", "1:3.0.7-24.el9"}, // epoch from the purl qualifier
+	}
+	for i, w := range want {
+		assert.Equal(t, w.eco, got[i].OSVEcosystem, "component %d", i)
+		assert.Equal(t, w.name, got[i].OSVName, "component %d", i)
+		assert.Equal(t, w.version, got[i].OSVVersion, "component %d", i)
+	}
+	assert.Equal(t, "libc-bin", got[0].Name)
+	assert.Equal(t, "2.36-9+deb12u4+b1", got[0].Version)
+}
+
+// Derivatives are not queried against their parent distro's releases.
+func TestParseCycloneDXComponents_DistroDerivatives_UnsupportedNotQueried(t *testing.T) {
+	body := []byte(`{"bomFormat":"CycloneDX","components":[
+	  {"type":"library","name":"bash","version":"5.2","purl":"pkg:deb/kali/bash@5.2?distro=kali-2024.1"},
+	  {"type":"library","name":"bash","version":"5.2","purl":"pkg:deb/linuxmint/bash@5.2?distro=linuxmint-21"},
+	  {"type":"library","name":"musl","version":"1.2","purl":"pkg:apk/postmarketos/musl@1.2?distro=postmarketos-24.06"}
+	]}`)
+	got, err := ParseCycloneDXComponents(body)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	for _, c := range got {
+		assert.Empty(t, c.OSVEcosystem, c.Purl)
+		assert.True(t, IsUnsupportedOSEcosystem(c.Ecosystem), c.Ecosystem)
+	}
+	assert.Equal(t, "DEB", got[0].Ecosystem)
+	assert.Equal(t, "APK", got[2].Ecosystem)
+	assert.False(t, IsUnsupportedOSEcosystem("Alpine"))
+	assert.False(t, IsUnsupportedOSEcosystem("PyPI"))
+}

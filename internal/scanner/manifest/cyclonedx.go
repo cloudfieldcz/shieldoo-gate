@@ -14,11 +14,27 @@ type cycloneDXDoc struct {
 }
 
 type cdxComponent struct {
-	Type    string `json:"type"`
-	Name    string `json:"name"`
-	Group   string `json:"group"`
-	Version string `json:"version"`
-	Purl    string `json:"purl"`
+	Type       string        `json:"type"`
+	Name       string        `json:"name"`
+	Group      string        `json:"group"`
+	Version    string        `json:"version"`
+	Purl       string        `json:"purl"`
+	Properties []cdxProperty `json:"properties"`
+}
+
+type cdxProperty struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// property returns the value of the first property called name, or "".
+func (c cdxComponent) property(name string) string {
+	for _, p := range c.Properties {
+		if p.Name == name {
+			return strings.TrimSpace(p.Value)
+		}
+	}
+	return ""
 }
 
 // CycloneDXComponent is a normalized component view for OSV/Trivy lookups.
@@ -34,13 +50,18 @@ type CycloneDXComponent struct {
 	// be derived from the purl distro qualifier or the SBOM's
 	// operating-system component.
 	OSVEcosystem string
-	// OSVName is the package name to query OSV with: the purl "upstream"
-	// (source package) qualifier for OS packages when present, else Name.
-	OSVName string
+	// OSVName / OSVVersion are the package name and version to query OSV
+	// with. For Alpine, Debian and Ubuntu, whose OSV records are keyed by
+	// source package, they are the source package (syft's purl "upstream"
+	// qualifier or Trivy's aquasecurity:trivy:SrcName / SrcVersion
+	// properties) when the SBOM carries one. Otherwise Name / Version.
+	OSVName    string
+	OSVVersion string
 }
 
 // ParseCycloneDXComponents returns a list of normalized components from an in-memory SBOM.
-// Operating systems, files, and other non-package types are filtered out.
+// Components without a name or version are dropped; operating-system components are
+// returned like any other (their purl, if any, decides the ecosystem).
 func ParseCycloneDXComponents(body []byte) ([]CycloneDXComponent, error) {
 	var doc cycloneDXDoc
 	if err := json.Unmarshal(body, &doc); err != nil {
@@ -75,6 +96,7 @@ func ParseCycloneDXComponents(body []byte) ([]CycloneDXComponent, error) {
 			Purl:         c.Purl,
 			OSVEcosystem: eco,
 			OSVName:      c.Name,
+			OSVVersion:   c.Version,
 		}
 		if IsOSEcosystem(eco) {
 			p, _ := parsePurl(c.Purl)
@@ -83,7 +105,7 @@ func ParseCycloneDXComponents(body []byte) ([]CycloneDXComponent, error) {
 				release = osReleases[p.namespace]
 			}
 			comp.OSVEcosystem = OSVEcosystemFor(eco, release)
-			comp.OSVName = osvNameFromPurl(p, c.Name)
+			comp.OSVName, comp.OSVVersion = osvQueryNameVersion(eco, p, c)
 		}
 		out = append(out, comp)
 	}
@@ -123,19 +145,28 @@ func EcosystemFromPurl(purl string) string {
 		return "Go"
 	case "nuget":
 		return "NuGet"
+	// OS packages: only distributions OSV indexes under their own ecosystem
+	// are mapped. Derivatives (kali, linuxmint, raspbian, postmarketos, …)
+	// would be queried against their parent's releases with the derivative's
+	// version numbers, so they get the generic APK / DEB type and are skipped.
 	case "apk":
 		switch ns {
+		case "alpine":
+			return "Alpine"
 		case "wolfi":
 			return "Wolfi"
 		case "chainguard":
 			return "Chainguard"
 		}
-		return "Alpine"
+		return "APK"
 	case "deb":
-		if ns == "ubuntu" {
+		switch ns {
+		case "debian":
+			return "Debian"
+		case "ubuntu":
 			return "Ubuntu"
 		}
-		return "Debian"
+		return "DEB"
 	case "rpm":
 		switch ns {
 		case "almalinux":
